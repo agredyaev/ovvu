@@ -107,8 +107,10 @@ impl<S: AsRef<str>> Tokens<S> {
             .any(|s| s == PLAN_SCOPE)
     }
     fn usable(&self) -> bool {
-        self.enabled()
-            && self.token_type.as_ref().eq_ignore_ascii_case("bearer")
+        self.enabled() && self.well_formed()
+    }
+    fn well_formed(&self) -> bool {
+        self.token_type.as_ref().eq_ignore_ascii_case("bearer")
             && !self.access_token.as_ref().is_empty()
             && self
                 .access_token
@@ -122,7 +124,7 @@ impl<S: AsRef<str>> Tokens<S> {
 #[derive(Deserialize)]
 struct Identity {
     sub: String,
-    nonce: String,
+    nonce: Option<String>,
     aud: Audience,
     iat: u64,
     #[serde(default)]
@@ -328,6 +330,13 @@ fn get(a: &ureq::Agent, url: &str, token: Option<&str>) -> io::Result<Vec<u8>> {
     body(q.call().map_err(|_| error("HTTPS GET failed"))?)
 }
 fn validate_identity(token: &str, jwks: &[u8], client: &str, nonce: &str) -> io::Result<Identity> {
+    let claims = verified_identity(token, jwks, client)?;
+    if claims.nonce.as_deref() != Some(nonce) {
+        return Err(error("ID token identity or nonce invalid"));
+    }
+    Ok(claims)
+}
+fn verified_identity(token: &str, jwks: &[u8], client: &str) -> io::Result<Identity> {
     jwt_backend()?;
     let header = decode_header(token).map_err(|_| error("invalid ID token header"))?;
     if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
@@ -356,7 +365,6 @@ fn validate_identity(token: &str, jwks: &[u8], client: &str, nonce: &str) -> io:
     };
     if claims.sub.is_empty()
         || !correct_audience
-        || claims.nonce != nonce
         || claims.iat > now()?.saturating_add(5)
         || claims.azp.as_deref().is_some_and(|azp| azp != client)
     {
@@ -440,28 +448,199 @@ fn expires_soon(expires_at: u64) -> io::Result<bool> {
 fn parse_profile(bytes: &[u8]) -> io::Result<Profile<Borrowed<'_>>> {
     serde_json::from_slice(bytes).map_err(|_| error("invalid protected profile"))
 }
-fn connected(local: &Local<'_>) -> io::Result<(Box<str>, u64)> {
+fn connected_with(
+    local: &Local<'_>,
+    renew: impl FnOnce(Profile<Borrowed<'_>>) -> io::Result<(Box<str>, u64)>,
+) -> io::Result<(Box<str>, u64)> {
     let bytes = local
         .read("connection.json")?
         .ok_or_else(|| error("sign in with ChatGPT first"))?;
     let p = parse_profile(&bytes)?;
-    if p.host.as_ref() != local.host()? || !p.tokens.usable() || expires_soon(p.expires_at)? {
+    if p.host.as_ref() != local.host()? || !p.tokens.usable() {
         return Err(error(
-            "connection expired or plan usage not granted; sign in again",
+            "connection invalid or plan usage not granted; sign in again",
         ));
     }
+    if expires_soon(p.expires_at)? {
+        return renew(p);
+    }
+    Ok(live_token(p))
+}
+fn live_token(p: Profile<Borrowed<'_>>) -> (Box<str>, u64) {
     // Only the live credential becomes owned; escaped strings use Serde's
     // normal Cow fallback. The full file buffer is dropped before networking.
     let token = match p.tokens.access_token.0 {
         std::borrow::Cow::Borrowed(s) => Box::<str>::from(s),
         std::borrow::Cow::Owned(s) => s.into_boxed_str(),
     };
-    Ok((token, p.expires_at))
+    (token, p.expires_at)
+}
+// All refresh operations run under the existing exclusive Local lock. The
+// rotating credential is replaced on disk before a live access token is exposed.
+fn refresh_form(p: &Profile<Borrowed<'_>>) -> io::Result<String> {
+    let client = p.client_id.as_ref();
+    if !client.starts_with("oaiapp_")
+        || client.len() <= 7
+        || client.len() > 256
+        || !client
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || p.subject.as_ref().is_empty()
+    {
+        return Err(error("invalid saved OAuth registration"));
+    }
+    Ok(form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("grant_type", "refresh_token"),
+            ("client_id", client),
+            ("refresh_token", p.tokens.refresh_token.as_ref()),
+            ("resource", RESOURCE),
+        ])
+        .finish())
+}
+fn refresh_result(
+    local: &Local<'_>,
+    mut p: Profile<Borrowed<'_>>,
+    status: u16,
+    bytes: &[u8],
+    jwks: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<(Box<str>, u64)> {
+    if status != 200 {
+        #[derive(Deserialize)]
+        struct Failure<'a> {
+            error: &'a str,
+        }
+        let code = serde_json::from_slice::<Failure<'_>>(bytes)
+            .ok()
+            .map(|f| f.error);
+        if matches!(status, 400 | 401)
+            && matches!(
+                code,
+                Some(
+                    "invalid_grant"
+                        | "invalid_refresh_token"
+                        | "token_expired"
+                        | "refresh_token_expired"
+                        | "refresh_token_invalidated"
+                        | "refresh_token_reused"
+                )
+            )
+        {
+            // Preserve the host and validated account/client mapping, not unusable tokens.
+            let empty = || Borrowed("".into());
+            p.tokens = Tokens {
+                id_token: empty(),
+                access_token: empty(),
+                refresh_token: empty(),
+                token_type: empty(),
+                scope: empty(),
+                expires_in: 0,
+            };
+            p.expires_at = 0;
+            local.save(&p)?;
+            return Err(error("refresh token no longer valid; sign in again"));
+        }
+        return Err(
+            if matches!(status, 400 | 401) && code == Some("invalid_client") {
+                error("OAuth client rejected; check registration")
+            } else {
+                error("OAuth refresh not confirmed; credentials preserved; no automatic retry")
+            },
+        );
+    }
+    let mut tokens: Tokens<Borrowed<'_>> = serde_json::from_slice(bytes)
+        .map_err(|_| error("invalid refresh response; sign in again"))?;
+    if !tokens.well_formed()
+        || tokens.expires_in <= 30
+        || tokens.refresh_token.as_ref() == p.tokens.refresh_token.as_ref()
+    {
+        return Err(error(
+            "refresh response missing replacement credentials; sign in again",
+        ));
+    }
+    let expires_at = now()?
+        .checked_add(tokens.expires_in)
+        .ok_or_else(|| error("invalid OAuth expiry"))?;
+    let identity = verified_identity(tokens.id_token.as_ref(), &jwks()?, p.client_id.as_ref())?;
+    if identity.sub != p.subject.as_ref() {
+        return Err(error("refreshed account identity mismatch"));
+    }
+    // A refreshed ID token can omit nonce. If present, compare to the
+    // original nonce in the already-validated protected sign-in token.
+    if let Some(nonce) = identity.nonce.as_deref() {
+        #[derive(Deserialize)]
+        struct Original {
+            nonce: String,
+        }
+        let payload = p
+            .tokens
+            .id_token
+            .as_ref()
+            .split('.')
+            .nth(1)
+            .ok_or_else(|| error("missing original ID token nonce"))?;
+        let decoded = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| error("invalid original ID token payload"))?;
+        let original: Original = serde_json::from_slice(&decoded)
+            .map_err(|_| error("missing original ID token nonce"))?;
+        if original.nonce != nonce {
+            return Err(error("refreshed ID token nonce mismatch"));
+        }
+    } else {
+        // Retain the original validated ID token for future nonce checks and
+        // reauthorization hints, rather than adding a second stored field.
+        tokens.id_token = p.tokens.id_token;
+    }
+    let replacement = Profile {
+        client_id: p.client_id,
+        subject: p.subject,
+        host: p.host,
+        expires_at,
+        tokens,
+    };
+    local.save(&replacement)?;
+    if !replacement.tokens.enabled() || expires_soon(expires_at)? {
+        return Err(error(
+            "renewed credentials not ready for ChatGPT plan usage; sign in again",
+        ));
+    }
+    Ok(live_token(replacement))
+}
+fn connected(local: &Local<'_>, a: &ureq::Agent) -> io::Result<(Box<str>, u64)> {
+    connected_with(local, |p| {
+        let form = refresh_form(&p)?;
+        let mut response = a
+            .post(TOKEN)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(form.as_bytes())
+            .map_err(|_| {
+                error("OAuth refresh not confirmed; credentials preserved; no automatic retry")
+            })?;
+        drop(form);
+        let status = response.status().as_u16();
+        let bytes = if status == 200 {
+            body(response)?
+        } else {
+            let mut bytes = Vec::new();
+            response
+                .body_mut()
+                .as_reader()
+                .take(16385)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 16384 {
+                return Err(error("OAuth refresh error exceeds budget"));
+            }
+            bytes
+        };
+        refresh_result(local, p, status, &bytes, || get(a, JWKS, None))
+    })
 }
 pub fn list(dir: &Path) -> io::Result<()> {
     let local = Local::open(dir, false)?;
-    let (access_token, _) = connected(&local)?;
-    let b = get(&agent(), MODELS_URL, Some(&access_token))?;
+    let a = agent();
+    let (access_token, _) = connected(&local, &a)?;
+    let b = get(&a, MODELS_URL, Some(&access_token))?;
     super::models(&b, |slug, name| {
         println!("{slug:?} {name:?}");
         Ok(())
@@ -592,8 +771,8 @@ impl<'a> Connection<'a> {
             return Err(error("invalid model identifier"));
         }
         let local = Local::open(dir, false)?;
-        let (access_token, expires_at) = connected(&local)?;
         let agent = agent();
+        let (access_token, expires_at) = connected(&local, &agent)?;
         let mut listed = false;
         super::models(&get(&agent, MODELS_URL, Some(&access_token))?, |slug, _| {
             listed |= slug == model;
@@ -1029,6 +1208,128 @@ mod tests {
             bad[key] = value;
             assert!(validate_identity(&sign(&bad), &jwks, "oaiapp_fixture", "nonce").is_err());
         }
+        // Reuse the same signed fixture for renewal, including the OIDC
+        // refresh case where the new token omits the original browser nonce.
+        let path = std::env::temp_dir().join(format!("ovvu-renewal-{}", opaque().unwrap()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let local = Local::open(&path, true).unwrap();
+        let mut p = fixture_profile(local.host().unwrap(), 2048);
+        p.subject = "subject".into();
+        p.tokens.id_token = valid.clone();
+        p.tokens.refresh_token = "old+refresh&fixture".into();
+        local.save(&p).unwrap();
+        assert_eq!(
+            connected_with(&local, |_| panic!("fresh profile must not renew"))
+                .unwrap()
+                .0
+                .as_ref(),
+            p.tokens.access_token
+        );
+        p.expires_at = t.saturating_sub(1);
+        local.save(&p).unwrap();
+        let prior = local.read("connection.json").unwrap().unwrap();
+        let parsed = parse_profile(&prior).unwrap();
+        let form = refresh_form(&parsed).unwrap();
+        assert_eq!(
+            form_urlencoded::parse(form.as_bytes()).collect::<Vec<_>>(),
+            vec![
+                ("grant_type".into(), "refresh_token".into()),
+                ("client_id".into(), "oaiapp_fixture".into()),
+                ("refresh_token".into(), "old+refresh&fixture".into()),
+                ("resource".into(), RESOURCE.into()),
+            ]
+        );
+        assert!(Local::open(&path, false).is_err());
+        let response = |token: &str, scope: &str, refresh: &str, expires: u64| {
+            serde_json::to_vec(&serde_json::json!({"id_token":token,"access_token":"new-access","refresh_token":refresh,"token_type":"Bearer","scope":scope,"expires_in":expires})).unwrap()
+        };
+        let apply = |status, bytes: &[u8]| {
+            connected_with(&local, |profile| {
+                refresh_result(&local, profile, status, bytes, || Ok(jwks.clone()))
+            })
+        };
+        for (key, value) in [
+            ("sub", serde_json::json!("different-subject")),
+            ("aud", serde_json::json!("oaiapp_other")),
+            ("nonce", serde_json::json!("wrong-nonce")),
+            ("iss", serde_json::json!("https://example.invalid")),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert!(apply(200, &response(&sign(&bad), SCOPES, "new-refresh", 3600)).is_err());
+            assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+        }
+        for bad in [
+            response(&valid, SCOPES, p.tokens.refresh_token.as_str(), 3600),
+            response(&valid, SCOPES, "new-refresh", 30),
+            response("invalid.jwt", SCOPES, "new-refresh", 3600),
+            b"{}".to_vec(),
+        ] {
+            assert!(apply(200, &bad).is_err());
+            assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+        }
+        for (status, error) in [
+            (503, "invalid_grant"),
+            (429, "temporarily_unavailable"),
+            (400, "invalid_client"),
+            (401, "unknown_error"),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({"error":error})).unwrap();
+            assert!(apply(status, &body).is_err());
+            assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+        }
+        assert!(connected_with(&local, |_| Err(error("fixture network failure"))).is_err());
+        assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+        let mut no_nonce = good.clone();
+        no_nonce.as_object_mut().unwrap().remove("nonce");
+        let renewed = sign(&no_nonce);
+        assert!(validate_identity(&renewed, &jwks, "oaiapp_fixture", "nonce").is_err());
+        let (access, expiry) =
+            apply(200, &response(&renewed, SCOPES, "new-refresh", 3600)).unwrap();
+        assert_eq!(access.as_ref(), "new-access");
+        assert!(!expires_soon(expiry).unwrap());
+        let saved = local.profile().unwrap().unwrap();
+        assert_eq!(saved.tokens.refresh_token, "new-refresh");
+        assert_eq!(saved.tokens.id_token, valid);
+        assert_eq!(saved.expires_at, expiry);
+        assert_eq!(fixture_connected(&local).unwrap().0.as_ref(), "new-access");
+        // Scope reduction is durable but never permits inference or another refresh.
+        local.write("connection.json", &prior).unwrap();
+        assert!(apply(200, &response(&valid, "openid", "new-refresh", 3600)).is_err());
+        let disabled = local.profile().unwrap().unwrap();
+        assert_eq!(disabled.tokens.refresh_token, "new-refresh");
+        assert!(!disabled.tokens.enabled());
+        assert!(connected_with(&local, |_| panic!("disabled profile must not renew")).is_err());
+        // Known terminal refresh errors clear tokens and keep the registration.
+        for code in [
+            "invalid_grant",
+            "invalid_refresh_token",
+            "token_expired",
+            "refresh_token_expired",
+            "refresh_token_invalidated",
+            "refresh_token_reused",
+        ] {
+            local.write("connection.json", &prior).unwrap();
+            let body = serde_json::to_vec(&serde_json::json!({"error":code})).unwrap();
+            assert!(apply(400, &body).is_err());
+            let saved = local.profile().unwrap().unwrap();
+            assert_eq!(saved.client_id, p.client_id);
+            assert_eq!(saved.subject, p.subject);
+            assert_eq!(saved.host, p.host);
+            assert_eq!(saved.expires_at, 0);
+            assert!(
+                saved.tokens.access_token.is_empty()
+                    && saved.tokens.refresh_token.is_empty()
+                    && saved.tokens.id_token.is_empty()
+            );
+            assert!(connected_with(&local, |_| panic!("cleared profile must not renew")).is_err());
+        }
         let (prefix, signature) = valid.rsplit_once('.').unwrap();
         let mut bytes = URL_SAFE_NO_PAD.decode(signature).unwrap();
         bytes[0] ^= 1;
@@ -1127,6 +1428,10 @@ mod tests {
         }
     }
 
+    fn fixture_connected(local: &Local<'_>) -> io::Result<(Box<str>, u64)> {
+        connected_with(local, |_| Err(error("expired fixture; no network")))
+    }
+
     fn legacy_connected(local: &Local<'_>) -> io::Result<Profile> {
         let p = local
             .profile()?
@@ -1174,7 +1479,7 @@ mod tests {
         local.save(&p).unwrap();
         let bytes = local.read("connection.json").unwrap().unwrap();
         let full = legacy_connected(&local).unwrap();
-        let (token, expiry) = connected(&local).unwrap();
+        let (token, expiry) = fixture_connected(&local).unwrap();
         assert_eq!(token.as_ref(), full.tokens.access_token);
         assert_eq!(expiry, full.expires_at);
         assert_eq!(local.read("connection.json").unwrap().unwrap(), bytes);
@@ -1228,7 +1533,7 @@ mod tests {
             }
             local.save(&p).unwrap();
             assert!(legacy_connected(&local).is_err());
-            assert!(connected(&local).is_err());
+            assert!(fixture_connected(&local).is_err());
         }
     }
 
@@ -1271,7 +1576,10 @@ mod tests {
         let b: Profile<Borrowed<'_>> = serde_json::from_str(&escaped).unwrap();
         assert!(matches!(b.subject.0, Cow::Owned(_)));
         assert!(matches!(b.tokens.access_token.0, Cow::Owned(_)));
-        assert_eq!(connected(&local).unwrap().0.as_ref(), p.tokens.access_token);
+        assert_eq!(
+            fixture_connected(&local).unwrap().0.as_ref(),
+            p.tokens.access_token
+        );
         // All fields required by the old schema remain required, including
         // fields not needed at inference time.
         for key in ["client_id", "subject", "host", "expires_at", "tokens"] {
@@ -1281,7 +1589,7 @@ mod tests {
                 .write("connection.json", &serde_json::to_vec(&bad).unwrap())
                 .unwrap();
             assert!(legacy_connected(&local).is_err());
-            assert!(connected(&local).is_err());
+            assert!(fixture_connected(&local).is_err());
         }
         for key in [
             "id_token",
@@ -1307,13 +1615,13 @@ mod tests {
                     .write("connection.json", &serde_json::to_vec(&bad).unwrap())
                     .unwrap();
                 assert!(legacy_connected(&local).is_err());
-                assert!(connected(&local).is_err());
+                assert!(fixture_connected(&local).is_err());
             }
         }
         local
             .write("connection.json", b"{\"host\":\"x\",\"host\":\"y\"}")
             .unwrap();
-        assert!(connected(&local).is_err());
+        assert!(fixture_connected(&local).is_err());
     }
 
     #[test]
@@ -1376,7 +1684,7 @@ mod tests {
                 std::hint::black_box(&c);
             }
             "new" => {
-                let (access_token, expires_at) = connected(&local).unwrap();
+                let (access_token, expires_at) = fixture_connected(&local).unwrap();
                 let c = Connection {
                     _lock: local.into_lock(),
                     access_token,
