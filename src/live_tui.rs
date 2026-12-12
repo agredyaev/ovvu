@@ -120,6 +120,46 @@ impl View<'_> {
     }
 }
 
+// Keep short UTF-8 fragments in the existing one-slot handoff. No
+// returned-buffer queue, retained pool, or change to durable frame boundaries.
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+enum Delta {
+    Inline { len: u8, bytes: [u8; 22] },
+    Heap(Box<str>),
+}
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+impl Delta {
+    const EMPTY: Self = Self::Inline {
+        len: 0,
+        bytes: [0; 22],
+    };
+    fn new(text: &str) -> Self {
+        if text.len() <= 22 {
+            let mut bytes = [0; 22];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            Self::Inline {
+                len: text.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(text.into())
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(text) => text.len(),
+        }
+    }
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, bytes } => std::str::from_utf8(&bytes[..usize::from(*len)])
+                .expect("inline UTF-8 copied from str"),
+            Self::Heap(text) => text,
+        }
+    }
+}
+
 // One scoped worker and one bounded handoff. No detached work. The UI
 // alone commits deltas, and never claims cancellation from dropping a stream.
 #[cfg(all(unix, feature = "chatgpt-plan"))]
@@ -136,7 +176,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
     mut geometry: impl FnMut() -> io::Result<(usize, usize)>,
 ) -> io::Result<bool> {
     std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel::<String>(1);
+        let (tx, rx) = mpsc::sync_channel::<Delta>(1);
         let worker = std::thread::Builder::new()
             .name("ovvu-text".into())
             .spawn_scoped(scope, move || {
@@ -144,7 +184,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                     if text.is_empty() {
                         return Ok(());
                     }
-                    tx.send(text.to_owned())
+                    tx.send(Delta::new(text))
                         .map_err(|_| io::Error::other("local stream closed"))
                 })
             })?;
@@ -162,7 +202,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                 // stop after 64 KiB (one final whole event may cross it).
                 let mut remaining = 16;
                 while remaining != 0 {
-                    let mut owned: [String; BATCH] = std::array::from_fn(|_| String::new());
+                    let mut owned: [Delta; BATCH] = std::array::from_fn(|_| Delta::EMPTY);
                     let mut times = [0; BATCH];
                     let (mut n, mut bytes) = (0, 0usize);
                     let mut deadline: Option<std::time::Instant> = None;
@@ -205,7 +245,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                         }
                     }
                     if n == 1 {
-                        runtime.receive(turn, times[0], ProviderEvent::Delta(&owned[0]))?;
+                        runtime.receive(turn, times[0], ProviderEvent::Delta(owned[0].as_str()))?;
                     } else if n > 1 {
                         let records: [(u64, &str); BATCH] =
                             std::array::from_fn(|i| (times[i], owned[i].as_str()));
@@ -216,7 +256,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                         COMMIT_GROUPS.with(|g| g.set(g.get() + 1));
                     }
                     for text in &owned[..n] {
-                        view.event(Kind::TextDelta, text);
+                        view.event(Kind::TextDelta, text.as_str());
                     }
                     dirty |= n != 0;
                     remaining -= n;
@@ -772,6 +812,24 @@ mod tests {
                     fs::metadata(&tmp.0).unwrap().len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inline_delta_roundtrips_exact_utf8_at_capacity_boundary() {
+        assert!(std::mem::size_of::<Delta>() <= std::mem::size_of::<String>());
+        for text in [
+            "",
+            "abc",
+            "0123456789012345678901",
+            "01234567890123456789012",
+            "012345678901234567890123",
+            "Привет 👋",
+            "界界界界界界界界",
+        ] {
+            let d = Delta::new(text);
+            assert_eq!(d.as_str(), text);
+            assert_eq!(matches!(d, Delta::Inline { .. }), text.len() <= 22);
         }
     }
 
