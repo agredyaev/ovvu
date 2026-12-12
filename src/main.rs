@@ -2660,7 +2660,7 @@ fn run() -> io::Result<()> {
             if args.next().is_some() {
                 return Err(usage());
             }
-            let mut out = io::BufWriter::new(io::stdout().lock());
+            let mut out = terminal::output();
             if command == "frame" {
                 let mut screen = Screen::new(width, rows)?;
                 let mut transcript = Transcript::default();
@@ -2688,7 +2688,7 @@ fn run() -> io::Result<()> {
             if args.next().is_some() {
                 return Err(usage());
             }
-            let mut out = io::BufWriter::new(io::stdout().lock());
+            let mut out = terminal::output();
             journal::visit(path, |e| {
                 if query.as_ref().is_none_or(|q| e.text.contains(q)) {
                     // Debug escaping prevents untrusted journal text from emitting terminal escapes.

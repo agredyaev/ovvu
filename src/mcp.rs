@@ -131,15 +131,6 @@ struct ListParams<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ListPage<'a> {
-    #[serde(borrow)]
-    tools: Vec<Tool<'a>>,
-    #[serde(borrow)]
-    next_cursor: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Tool<'a> {
     #[serde(borrow)]
     name: Cow<'a, str>,
@@ -305,6 +296,100 @@ fn response_result(id: u64, bytes: &[u8]) -> io::Result<&RawValue> {
         _ => Err(invalid("expected exactly one result or error")),
     }
 }
+// Decode directly into the exclusive discovery transaction. No row array
+// or extra scan of tools. Malformed envelope, element, or later page
+// rolls back every appended row before the caller can observe it.
+struct ToolRows<'a> {
+    catalog: &'a mut Catalog,
+    namespace: &'a str,
+    qualified: &'a mut String,
+}
+impl<'de> serde::de::Visitor<'de> for ToolRows<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a bounded tools array")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        use serde::de::Error;
+        while let Some(tool) = seq.next_element::<Tool<'de>>()? {
+            if tool.name.is_empty() || !object(tool.input_schema) {
+                return Err(A::Error::custom("invalid tool metadata"));
+            }
+            self.qualified.clear();
+            self.qualified.push_str(self.namespace);
+            self.qualified.push('.');
+            self.qualified.push_str(&tool.name);
+            self.catalog
+                .add_discovered(
+                    EntryKind::Tool,
+                    self.qualified,
+                    &tool.description,
+                    tool.input_schema.get(),
+                )
+                .map_err(A::Error::custom)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ToolRows<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "camelCase")]
+enum PageField {
+    Tools,
+    NextCursor,
+    #[serde(other)]
+    Ignore,
+}
+
+struct PageRows<'a>(ToolRows<'a>);
+impl<'de> serde::de::Visitor<'de> for PageRows<'_> {
+    type Value = Option<Cow<'de, str>>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a tool discovery page")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let mut tools = Some(self.0);
+        let mut cursor = None;
+        while let Some(field) = map.next_key()? {
+            match field {
+                PageField::Tools => map.next_value_seed(
+                    tools
+                        .take()
+                        .ok_or_else(|| A::Error::duplicate_field("tools"))?,
+                )?,
+                PageField::NextCursor => {
+                    if cursor.is_some() {
+                        return Err(A::Error::duplicate_field("nextCursor"));
+                    }
+                    cursor = Some(map.next_value()?);
+                }
+                PageField::Ignore => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        if tools.is_some() {
+            return Err(A::Error::missing_field("tools"));
+        }
+        Ok(cursor.flatten())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        seq.next_element_seed(self.0)?
+            .ok_or_else(|| A::Error::invalid_length(0, &"two page fields"))?;
+        seq.next_element()?
+            .ok_or_else(|| A::Error::invalid_length(1, &"two page fields"))
+    }
+}
+
 impl Rpc {
     /// Build catalog rows directly from bounded pages. Namespace is an
     /// immutable caller-assigned endpoint alias, not authority. Names are
@@ -331,25 +416,22 @@ impl Rpc {
                     },
                     &mut exchange,
                 )?;
-                let page: ListPage<'_> = parse(result.get().as_bytes())?;
-                for tool in page.tools {
-                    if tool.name.is_empty() || !object(tool.input_schema) {
-                        return Err(invalid("invalid tool metadata"));
-                    }
-                    qualified.clear();
-                    qualified.push_str(namespace);
-                    qualified.push('.');
-                    qualified.push_str(&tool.name);
-                    catalog
-                        .add_discovered(
-                            EntryKind::Tool,
-                            &qualified,
-                            &tool.description,
-                            tool.input_schema.get(),
-                        )
-                        .map_err(io::Error::other)?;
-                }
-                match page.next_cursor {
+                let mut decoder = serde_json::Deserializer::from_str(result.get());
+                let next_cursor = decoder
+                    .deserialize_struct(
+                        "ListPage",
+                        &["tools", "nextCursor"],
+                        PageRows(ToolRows {
+                            catalog,
+                            namespace,
+                            qualified: &mut qualified,
+                        }),
+                    )
+                    .map_err(|_| invalid("invalid tool discovery page"))?;
+                decoder
+                    .end()
+                    .map_err(|_| invalid("invalid tool discovery page"))?;
+                match next_cursor {
                     None => {
                         catalog.validate_discovered().map_err(io::Error::other)?;
                         return Ok(catalog.len() - start);
@@ -438,6 +520,44 @@ mod tests {
         )
         .unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn streaming_discovery_rolls_back_partial_rows_and_duplicate_envelope() {
+        for tools in [
+            r#"[{"name":"new","inputSchema":{}},{"name":"bad","inputSchema":[] }]"#,
+            r#"[{"name":"new","inputSchema":{}},{"name":"bad"}]"#,
+            r#"[{"name":"new","inputSchema":{}},{"name":"existing","inputSchema":{}}]"#,
+            r#"{"name":"new","inputSchema":{}}"#,
+        ] {
+            let mut catalog = Catalog::default();
+            catalog
+                .add(EntryKind::Tool, "local.existing", "", "{}")
+                .unwrap();
+            let wire = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":{tools}}}}}"#);
+            assert!(
+                Rpc::default()
+                    .discover(&mut catalog, "local", |_, r| {
+                        r.extend_from_slice(wire.as_bytes());
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(catalog.name(0), Some("local.existing"));
+        }
+        let mut catalog = Catalog::default();
+        assert!(
+            Rpc::default()
+                .discover(&mut catalog, "local", |_, r| {
+                    r.extend_from_slice(
+                        br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"tools":[]}}"#,
+                    );
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(catalog.is_empty());
     }
 
     #[test]

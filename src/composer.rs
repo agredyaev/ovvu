@@ -1,6 +1,6 @@
 //! Bounded UTF-8 editor with grapheme navigation and escaped ASCII projection.
 //! No terminal cell-width assumptions.
-use crate::matrix::{Screen, Style, visible_chars};
+use crate::matrix::{Screen, Style, printable_ascii, visible_chars};
 use std::io;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
@@ -143,8 +143,8 @@ impl Editor {
         self.paint_mode(screen, false);
     }
 
-    /// Compact view uses whitespace in the existing separator row.
-    pub fn paint_mode(&self, screen: &mut Screen, quiet: bool) {
+    #[cfg(test)]
+    fn paint_reference(&self, screen: &mut Screen, quiet: bool) {
         let (width, rows) = screen.size();
         let top = top(rows);
         let height = rows - 1 - top;
@@ -185,6 +185,81 @@ impl Editor {
                 col += 1;
             }
         });
+        // End of line or draft: the cursor may be on an unoccupied cell.
+        // Set the style without replacing a glyph already drawn there.
+        screen.cursor_at(top + cursor_row - first, cursor_col + 2 + pad);
+    }
+
+    /// Compact view uses whitespace in the existing separator row.
+    pub fn paint_mode(&self, screen: &mut Screen, quiet: bool) {
+        let (width, rows) = screen.size();
+        let top = top(rows);
+        let height = rows - 1 - top;
+        let pad = padding(width);
+        let width = width - 2 - 2 * pad;
+        if quiet && rows >= 8 {
+            screen.clear_row(top - 1);
+        } else {
+            divider(screen, "");
+        }
+        let ascii = self
+            .text
+            .split('\n')
+            .all(|line| printable_ascii(line.as_bytes()));
+        let (cursor_row, cursor_col) = if ascii {
+            ascii_position(&self.text[..self.cursor], width)
+        } else {
+            position(&self.text[..self.cursor], width)
+        };
+        let first = cursor_row.saturating_sub(height - 1);
+        screen.clear_rows(top, rows - 1);
+        screen.paint(
+            top,
+            pad,
+            "> ",
+            if quiet {
+                Style::DraftArrow
+            } else {
+                Style::Muted
+            },
+        );
+        let draft_style = if quiet { Style::Muted } else { Style::Normal };
+        if ascii {
+            let mut row = 0;
+            let end = first + height;
+            for line in self.text.split('\n') {
+                let count = line.len().div_ceil(width).max(1);
+                if row + count > first {
+                    let skip = first.saturating_sub(row);
+                    for i in skip..count.min(end.saturating_sub(row)) {
+                        let start = i * width;
+                        let bytes = &line.as_bytes()[start..line.len().min(start + width)];
+                        screen.put_span(top + row + i - first, 2 + pad, bytes, draft_style);
+                    }
+                }
+                row += count;
+                if row >= end {
+                    break;
+                }
+            }
+        } else {
+            let (mut row, mut col) = (0, 0);
+            visible_chars(&self.text, |c| {
+                if c == '\n' {
+                    row += 1;
+                    col = 0;
+                } else {
+                    if col == width {
+                        row += 1;
+                        col = 0;
+                    }
+                    if (first..first + height).contains(&row) {
+                        screen.put_char(top + row - first, col + 2 + pad, c, draft_style);
+                    }
+                    col += 1;
+                }
+            });
+        }
         // End of line or draft: the cursor may be on an unoccupied cell.
         // Set the style without replacing a glyph already drawn there.
         screen.cursor_at(top + cursor_row - first, cursor_col + 2 + pad);
@@ -242,6 +317,20 @@ fn offset_at_column(line: &str, col: usize) -> usize {
         .map_or(line.len(), |(i, _)| i)
 }
 
+// A terminated line consumes at least one row. An exact-width
+// unterminated prefix leaves the cursor on the next (possibly empty) row.
+fn ascii_position(text: &str, width: usize) -> (usize, usize) {
+    let mut row = 0;
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        if lines.peek().is_none() {
+            return (row + line.len() / width, line.len() % width);
+        }
+        row += line.len().div_ceil(width).max(1);
+    }
+    unreachable!("split always yields a line")
+}
+
 fn position(text: &str, width: usize) -> (usize, usize) {
     let (mut row, mut col) = (0, 0);
     visible_chars(text, |c| {
@@ -266,6 +355,54 @@ fn position(text: &str, width: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bulk_ascii_paint_matches_reference_at_every_cursor() {
+        for (w, h) in [(12, 4), (13, 8), (40, 12), (120, 40), (240, 80)] {
+            let width = w - 2 - 2 * padding(w);
+            let drafts = [
+                String::new(),
+                "a".repeat(width * 4 + 1),
+                format!(
+                    "{}\\n{}\\n\\n{}",
+                    "x".repeat(width),
+                    "y".repeat(width * 2),
+                    "z".repeat(width + 1)
+                ),
+                "abc\\nПривет 👋\\nxyz".into(),
+            ];
+            for text in drafts {
+                let text = text.replace("\\n", "\n");
+                let mut e = Editor::default();
+                e.insert(&text).unwrap();
+                for quiet in [false, true] {
+                    let mut a = Screen::new(w, h).unwrap();
+                    let mut b = Screen::new(w, h).unwrap();
+                    let mut x = Vec::new();
+                    let mut y = Vec::new();
+                    for cursor in text
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(text.len()))
+                    {
+                        e.cursor = cursor;
+                        e.paint_reference(&mut a, quiet);
+                        e.paint_mode(&mut b, quiet);
+                        x.clear();
+                        y.clear();
+                        a.draw(&mut x).unwrap();
+                        b.draw(&mut y).unwrap();
+                        assert_eq!(
+                            x,
+                            y,
+                            "{w}x{h} quiet={quiet} cursor={cursor} bytes={}",
+                            text.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn cursor_boundaries_match_full_segmentation() {
         for text in [

@@ -4,6 +4,38 @@ use std::io;
 #[cfg(unix)]
 use std::io::Write;
 
+// stdout is borrowed from the process. Do not initialize std's line
+// buffer beneath the explicitly buffered, single-owner rendering path.
+#[cfg(unix)]
+struct Output;
+#[cfg(unix)]
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // SAFETY: the slice is valid for this synchronous write; fd 1 is
+        // borrowed, never closed or replaced here.
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn output() -> impl io::Write {
+    #[cfg(unix)]
+    {
+        io::BufWriter::new(Output)
+    }
+    #[cfg(not(unix))]
+    {
+        io::BufWriter::new(io::stdout().lock())
+    }
+}
+
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -289,7 +321,7 @@ impl Terminal {
         }
         let guard = Self { saved };
         // Any setup failure drops the guard and restores the terminal.
-        let mut out = io::stdout().lock();
+        let mut out = Output;
         out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?2004h")?;
         out.flush()?;
         Ok(guard)
@@ -304,7 +336,7 @@ impl Drop for Terminal {
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.saved);
         }
-        let mut out = io::stdout().lock();
+        let mut out = Output;
         let _ = out.write_all(b"\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
     }

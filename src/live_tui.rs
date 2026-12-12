@@ -352,7 +352,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
         model,
     };
     view.shell.path(session, path);
-    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut out = terminal::output();
     let mut scratch = String::new();
     view.replay(&mut runtime, session)?;
     view.draw(runtime.phase(session)?, None, &mut out)?;
