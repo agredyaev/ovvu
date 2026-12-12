@@ -279,6 +279,56 @@ impl Screen {
         }
     }
 
+    pub(crate) fn clear_region_row(&mut self, row: usize, left: usize, right: usize) {
+        let start = row * self.width;
+        self.glyphs[start + left..start + right].fill(b' ');
+        let stride = self.style_stride();
+        self.styles[row * stride + left / 2..row * stride + right.div_ceil(2)].fill(0);
+    }
+
+    /// Normalize a transient transcript ring once, without touching chrome
+    /// or the last emitted plane. Three reversals rotate whole row spans.
+    pub(crate) fn rotate_region(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        offset: usize,
+    ) {
+        if offset == 0 {
+            return;
+        }
+        let stride = self.style_stride();
+        let width = self.width;
+        if left == 0 && right == width {
+            self.glyphs[top * width..bottom * width].rotate_left(offset * width);
+            self.styles[top * stride..bottom * stride].rotate_left(offset * stride);
+            if let Some(p) = self.unicode.as_mut() {
+                p[top * width..bottom * width].rotate_left(offset * width);
+            }
+            return;
+        }
+        for (mut a, mut b) in [(top, top + offset), (top + offset, bottom), (top, bottom)] {
+            while a < b {
+                b -= 1;
+                if a >= b {
+                    break;
+                }
+                let (x, y) = self.glyphs.split_at_mut(b * width);
+                x[a * width + left..a * width + right].swap_with_slice(&mut y[left..right]);
+                let (x, y) = self.styles.split_at_mut(b * stride);
+                x[a * stride + left / 2..a * stride + right.div_ceil(2)]
+                    .swap_with_slice(&mut y[left / 2..right.div_ceil(2)]);
+                if let Some(p) = self.unicode.as_mut() {
+                    let (x, y) = p.split_at_mut(b * width);
+                    x[a * width + left..a * width + right].swap_with_slice(&mut y[left..right]);
+                }
+                a += 1;
+            }
+        }
+    }
+
     /// Scroll the desired plane only, leaving the last emitted plane intact.
     /// The fixed transcript region is [top, bottom), with bottom exclusive.
     pub(crate) fn scroll_rows(&mut self, top: usize, bottom: usize) {

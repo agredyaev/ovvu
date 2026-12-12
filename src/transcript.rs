@@ -2,7 +2,7 @@
 //! current-token scratch, no retained transcript or paragraph. Streaming
 //! Markdown source highlighting, not a CommonMark parser.
 use crate::{
-    journal::Kind,
+    journal::{Event, Kind},
     matrix::{MAX_ROWS, MAX_WIDTH, Screen, Style, printable_ascii, visible_chars},
     viewport::{ascii_bytes, label},
 };
@@ -114,12 +114,34 @@ trait Target {
     fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style);
 }
 
+#[derive(Clone, Copy)]
+enum Scroll {
+    Copy,
+    Ring(u8),
+}
+
 struct Live<'a> {
     screen: &'a mut Screen,
     top: usize,
     bottom: usize,
     left: usize,
     edge: usize,
+    scroll: Scroll,
+}
+
+impl Live<'_> {
+    fn physical(&self, row: u8) -> usize {
+        let row = usize::from(row);
+        let Scroll::Ring(origin) = self.scroll else {
+            return row;
+        };
+        let r = row + usize::from(origin);
+        if r >= self.bottom {
+            r - (self.bottom - self.top)
+        } else {
+            r
+        }
+    }
 }
 
 impl Target for Live<'_> {
@@ -130,7 +152,15 @@ impl Target for Live<'_> {
         if row == 0 {
             self.top as u8
         } else if usize::from(row) >= self.bottom - 1 {
-            if self.left == 0 {
+            if let Scroll::Ring(origin) = &mut self.scroll {
+                let row = self.top + usize::from(*origin);
+                self.screen
+                    .clear_region_row(row, self.left, self.left + self.edge);
+                *origin += 1;
+                if usize::from(*origin) == self.bottom - self.top {
+                    *origin = 0;
+                }
+            } else if self.left == 0 {
                 self.screen.scroll_left(self.top, self.bottom, self.edge);
             } else {
                 self.screen
@@ -142,16 +172,24 @@ impl Target for Live<'_> {
         }
     }
     fn put(&mut self, row: u8, col: u8, byte: u8, style: Style) {
-        self.screen
-            .put_ascii(usize::from(row), self.left + usize::from(col), byte, style);
+        self.screen.put_ascii(
+            self.physical(row),
+            self.left + usize::from(col),
+            byte,
+            style,
+        );
     }
     fn put_char(&mut self, row: u8, col: u8, c: char, style: Style) {
         self.screen
-            .put_char(usize::from(row), self.left + usize::from(col), c, style);
+            .put_char(self.physical(row), self.left + usize::from(col), c, style);
     }
     fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style) {
-        self.screen
-            .put_span(usize::from(row), self.left + usize::from(col), bytes, style);
+        self.screen.put_span(
+            self.physical(row),
+            self.left + usize::from(col),
+            bytes,
+            style,
+        );
     }
 }
 
@@ -651,6 +689,42 @@ impl Transcript {
         }
     }
 
+    /// One scan, one existing desired plane. Circular addressing is local
+    /// to replay; normalize before exposing the screen to the caller.
+    pub fn replay(
+        &mut self,
+        screen: &mut Screen,
+        region: (usize, usize, usize, usize),
+        detail: Detail,
+        visit: impl FnOnce(&mut dyn FnMut(Event<'_>) -> std::io::Result<()>) -> std::io::Result<u64>,
+    ) -> std::io::Result<u64> {
+        let (top, bottom, left, edge) = region;
+        check_region(screen, top, bottom, left, edge);
+        let mut target = Live {
+            screen,
+            top,
+            bottom,
+            left,
+            edge,
+            scroll: Scroll::Ring(0),
+        };
+        let result = visit(&mut |event| {
+            self.push_to(&mut target, event.kind, event.text, detail);
+            Ok(())
+        });
+        target.screen.rotate_region(
+            top,
+            bottom,
+            left,
+            left + edge,
+            match target.scroll {
+                Scroll::Ring(n) => usize::from(n),
+                Scroll::Copy => 0,
+            },
+        );
+        result
+    }
+
     /// Finalize a read-only projection at end of a durable stream.
     /// Call only when no subsequent adjacent delta will be supplied.
     pub fn finish(
@@ -668,6 +742,7 @@ impl Transcript {
                 bottom,
                 left,
                 edge,
+                scroll: Scroll::Copy,
             },
             detail,
         );
@@ -725,6 +800,7 @@ impl Transcript {
                 bottom,
                 left,
                 edge,
+                scroll: Scroll::Copy,
             },
             kind,
             text,
@@ -887,6 +963,61 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_ring_matches_incremental_projection_and_continuation() {
+        for (w, h, region) in [
+            (13, 5, (1, 4, 0, 13)),
+            (120, 40, (1, 39, 0, 120)),
+            (160, 32, (3, 27, 6, 88)),
+        ] {
+            for detail in [Detail::Full, Detail::Compact] {
+                let mut a = Screen::new(w, h).unwrap();
+                let mut b = Screen::new(w, h).unwrap();
+                for s in [&mut a, &mut b] {
+                    s.paint(0, 0, "Header", Style::Heading);
+                    s.paint(h - 1, 0, "Footer", Style::Muted);
+                }
+                let mut t = Transcript::default();
+                let mut r = Transcript::default();
+                let text = "plain \u{416} # text\n```rust\nlet a = 1;\n```\n".repeat(90);
+                let events = [
+                    (Kind::TurnStarted, "prompt"),
+                    (Kind::TextDelta, text.as_str()),
+                    (Kind::TextDelta, "pending"),
+                ];
+                for (kind, text) in events {
+                    t.push_offset(&mut a, region, kind, text, detail);
+                }
+                r.replay(&mut b, region, detail, |f| {
+                    for (i, (kind, text)) in events.into_iter().enumerate() {
+                        f(Event {
+                            sequence: i as u64,
+                            timestamp_ms: 0,
+                            kind,
+                            text,
+                        })?;
+                    }
+                    Ok(events.len() as u64)
+                })
+                .unwrap();
+                let mut x = Vec::new();
+                let mut y = Vec::new();
+                a.draw(&mut x).unwrap();
+                b.draw(&mut y).unwrap();
+                assert_eq!(x, y);
+                t.push_offset(&mut a, region, Kind::TextDelta, " continuation", detail);
+                r.push_offset(&mut b, region, Kind::TextDelta, " continuation", detail);
+                t.finish(&mut a, region, detail);
+                r.finish(&mut b, region, detail);
+                x.clear();
+                y.clear();
+                a.draw(&mut x).unwrap();
+                b.draw(&mut y).unwrap();
+                assert_eq!(x, y);
+            }
+        }
+    }
+
     #[test]
     fn transcript_has_bounded_word_scratch() {
         assert_eq!(std::mem::size_of::<Transcript>(), 68);

@@ -599,10 +599,7 @@ fn editor_replay(
     }
     editor_status(screen, runtime, active)?;
     *transcript = Transcript::default();
-    runtime.visit(active, |event| {
-        transcript.push_offset(screen, region, event.kind, event.text, shell.detail);
-        Ok(())
-    })?;
+    transcript.replay(screen, region, shell.detail, |f| runtime.visit(active, f))?;
     // Preserve the pending token when resuming an adjacent live delta.
     // Terminal/incomplete recovered histories are final read-only views.
     if !matches!(runtime.phase(active)?, Phase::Running | Phase::Cancelling) {
@@ -2668,9 +2665,8 @@ fn run() -> io::Result<()> {
                 let mut screen = Screen::new(width, rows)?;
                 let mut transcript = Transcript::default();
                 paint_chrome(&mut screen, "Read-only journal preview");
-                journal::visit(path, |event| {
-                    transcript.push(&mut screen, event.kind, event.text);
-                    Ok(())
+                transcript.replay(&mut screen, (1, rows - 1, 0, width), Detail::Full, |f| {
+                    journal::visit(path, f)
                 })?;
                 screen.draw(&mut out)?;
             } else {
