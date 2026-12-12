@@ -1,0 +1,346 @@
+//! Bounded UTF-8 editor with grapheme navigation and escaped ASCII projection.
+//! No terminal cell-width assumptions.
+use crate::matrix::{Screen, Style, visible_chars};
+use std::io;
+use unicode_segmentation::UnicodeSegmentation;
+
+const MAX_DRAFT: usize = 4096;
+
+#[derive(Default)]
+pub struct Editor {
+    text: String,
+    cursor: usize,
+}
+
+/// One transcript row minimum, one header and footer. Three composer rows
+/// on taller screens, one on compact screens. Geometry is never retained.
+pub fn top(rows: usize) -> usize {
+    assert!(rows >= 4);
+    rows - 1 - if rows >= 8 { 3 } else { 1 }
+}
+
+/// Responsive outer gutter in even cells (packed style plane boundaries).
+pub fn padding(width: usize) -> usize {
+    match width {
+        160.. => 6,
+        120.. => 4,
+        40.. => 2,
+        _ => 0,
+    }
+}
+
+/// One top margin and one gap below the header on roomy terminals.
+pub fn conversation_top(rows: usize, quiet: bool) -> usize {
+    if quiet && rows >= 24 { 3 } else { 1 }
+}
+
+/// The separator owns a row, not a row of transcript or trusted approval.
+pub fn transcript_bottom(rows: usize) -> usize {
+    top(rows) - usize::from(rows >= 8)
+}
+
+pub fn divider(screen: &mut Screen, label: &str) {
+    let (width, rows) = screen.size();
+    if rows < 8 {
+        return;
+    }
+    let row = top(rows) - 1;
+    let pad = padding(width);
+    screen.clear_row(row);
+    screen.horizontal_rule(row, pad, width - pad);
+    if !label.is_empty() && label.len() + 4 <= width - 2 * pad {
+        screen.paint(row, pad + 1, " ", Style::Normal);
+        screen.paint(row, pad + 2, label, Style::Heading);
+        screen.paint(row, pad + 2 + label.len(), " ", Style::Normal);
+    }
+}
+
+impl Editor {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub fn insert(&mut self, text: &str) -> io::Result<()> {
+        if text.len() > MAX_DRAFT - self.text.len()
+            || !text.chars().all(|c| c == '\n' || !c.is_control())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "draft exceeds UTF-8 fixture limits or contains controls",
+            ));
+        }
+        self.text.insert_str(self.cursor, text);
+        self.cursor = boundary_at_or_after(&self.text, self.cursor + text.len());
+        Ok(())
+    }
+
+    /// Normalized mock editing commands, not physical key codes.
+    pub fn edit(&mut self, command: &str) -> io::Result<()> {
+        match command {
+            "left" => self.cursor = previous_boundary(&self.text, self.cursor),
+            "right" => self.cursor = next_boundary(&self.text, self.cursor),
+            "up" | "down" => {
+                let start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+                let col = self.text[start..self.cursor].graphemes(true).count();
+                if command == "up" && start != 0 {
+                    let end = start - 1;
+                    let previous = self.text[..end].rfind('\n').map_or(0, |i| i + 1);
+                    self.cursor = previous + offset_at_column(&self.text[previous..end], col);
+                } else if command == "down"
+                    && let Some(n) = self.text[self.cursor..].find('\n')
+                {
+                    let next = self.cursor + n + 1;
+                    let len = self.text[next..]
+                        .find('\n')
+                        .unwrap_or(self.text.len() - next);
+                    self.cursor = next + offset_at_column(&self.text[next..next + len], col);
+                }
+            }
+            "home" => {
+                self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+            }
+            "end" => {
+                self.cursor += self.text[self.cursor..]
+                    .find('\n')
+                    .unwrap_or(self.text.len() - self.cursor);
+            }
+            "backspace" if self.cursor > 0 => {
+                let previous = previous_boundary(&self.text, self.cursor);
+                self.text.replace_range(previous..self.cursor, "");
+                self.cursor = boundary_at_or_after(&self.text, previous);
+            }
+            "delete" if self.cursor < self.text.len() => {
+                let next = next_boundary(&self.text, self.cursor);
+                self.text.replace_range(self.cursor..next, "");
+                self.cursor = boundary_at_or_after(&self.text, self.cursor);
+            }
+            "backspace" | "delete" => {}
+            "newline" => self.insert("\n")?,
+            "clear" => self.clear(),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unknown edit command",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hide(&self, screen: &mut Screen) {
+        let (_, rows) = screen.size();
+        screen.clear_rows(top(rows), rows - 1);
+    }
+
+    /// Cursor-centered scrolling is derived from the draft and width. A
+    /// second bounded scan paints only the visible rows directly into Screen.
+    pub fn paint(&self, screen: &mut Screen) {
+        self.paint_mode(screen, false);
+    }
+
+    /// Compact view uses whitespace in the existing separator row.
+    pub fn paint_mode(&self, screen: &mut Screen, quiet: bool) {
+        let (width, rows) = screen.size();
+        let top = top(rows);
+        let height = rows - 1 - top;
+        let pad = padding(width);
+        let width = width - 2 - 2 * pad;
+        if quiet && rows >= 8 {
+            screen.clear_row(top - 1);
+        } else {
+            divider(screen, "");
+        }
+        let (cursor_row, cursor_col) = position(&self.text[..self.cursor], width);
+        let first = cursor_row.saturating_sub(height - 1);
+        screen.clear_rows(top, rows - 1);
+        screen.paint(
+            top,
+            pad,
+            "> ",
+            if quiet {
+                Style::DraftArrow
+            } else {
+                Style::Muted
+            },
+        );
+        let draft_style = if quiet { Style::Muted } else { Style::Normal };
+        let (mut row, mut col) = (0, 0);
+        visible_chars(&self.text, |c| {
+            if c == '\n' {
+                row += 1;
+                col = 0;
+            } else {
+                if col == width {
+                    row += 1;
+                    col = 0;
+                }
+                if (first..first + height).contains(&row) {
+                    screen.put_char(top + row - first, col + 2 + pad, c, draft_style);
+                }
+                col += 1;
+            }
+        });
+        // End of line or draft: the cursor may be on an unoccupied cell.
+        // Set the style without replacing a glyph already drawn there.
+        screen.cursor_at(top + cursor_row - first, cursor_col + 2 + pad);
+    }
+}
+
+// Derive boundaries from the canonical text, including context across edits.
+fn previous_boundary(text: &str, cursor: usize) -> usize {
+    if text.is_ascii() {
+        return cursor.saturating_sub(1);
+    }
+    text.grapheme_indices(true)
+        .take_while(|(i, _)| *i < cursor)
+        .last()
+        .map_or(0, |(i, _)| i)
+}
+fn next_boundary(text: &str, cursor: usize) -> usize {
+    if text.is_ascii() {
+        return (cursor + 1).min(text.len());
+    }
+    text.grapheme_indices(true)
+        .find(|(i, _)| *i > cursor)
+        .map_or(text.len(), |(i, _)| i)
+}
+fn boundary_at_or_after(text: &str, cursor: usize) -> usize {
+    if cursor == text.len() || text.is_ascii() {
+        return cursor;
+    }
+    text.grapheme_indices(true)
+        .find(|(i, _)| *i >= cursor)
+        .map_or(text.len(), |(i, _)| i)
+}
+fn offset_at_column(line: &str, col: usize) -> usize {
+    if line.is_ascii() {
+        return col.min(line.len());
+    }
+    line.grapheme_indices(true)
+        .nth(col)
+        .map_or(line.len(), |(i, _)| i)
+}
+
+fn position(text: &str, width: usize) -> (usize, usize) {
+    let (mut row, mut col) = (0, 0);
+    visible_chars(text, |c| {
+        if c == '\n' {
+            row += 1;
+            col = 0;
+        } else {
+            if col == width {
+                row += 1;
+                col = 0;
+            }
+            col += 1;
+        }
+    });
+    if col == width {
+        (row + 1, 0)
+    } else {
+        (row, col)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn editing_preserves_exact_multiline_draft() {
+        let mut e = Editor::default();
+        e.insert("abc").unwrap();
+        e.edit("left").unwrap();
+        e.insert("X").unwrap();
+        e.edit("delete").unwrap();
+        e.edit("newline").unwrap();
+        e.insert("next").unwrap();
+        e.edit("home").unwrap();
+        e.edit("backspace").unwrap();
+        e.edit("end").unwrap();
+        assert_eq!(e.text(), "abXnext");
+        e.edit("home").unwrap();
+        e.edit("left").unwrap();
+        e.edit("delete").unwrap();
+        assert_eq!(e.text(), "bXnext");
+        e.clear();
+        assert!(e.text().is_empty());
+        assert_eq!(e.cursor, 0);
+    }
+
+    #[test]
+    fn rejected_insert_is_atomic() {
+        let mut e = Editor::default();
+        e.insert("ok").unwrap();
+        for bad in ["\x1b[2J", "\u{85}", "\r", "\t", &"x".repeat(MAX_DRAFT)] {
+            assert!(e.insert(bad).is_err());
+            assert_eq!(e.text(), "ok");
+            assert_eq!(e.cursor, 2);
+        }
+        e.insert(&"x".repeat(MAX_DRAFT - 2)).unwrap();
+        assert!(e.insert("x").is_err());
+        assert_eq!(e.text().len(), MAX_DRAFT);
+    }
+
+    #[test]
+    fn cursor_wrap_and_newline_are_consistent() {
+        assert_eq!(position("1234", 4), (1, 0));
+        assert_eq!(position("1234\n", 4), (1, 0));
+        assert_eq!(position("12345", 4), (1, 1));
+        assert_eq!(position("1234\n\n", 4), (2, 0));
+        assert_eq!(top(4), 2);
+        assert_eq!(top(8), 4);
+    }
+
+    #[test]
+    fn narrow_cursor_alone_does_not_reduce_aligned_editor() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<Editor>(), 32);
+            assert_eq!(std::mem::size_of::<(String, u16)>(), 32);
+        }
+    }
+    #[test]
+    fn vertical_motion_derives_column_without_metadata() {
+        let mut e = Editor::default();
+        e.insert("abcd\nx\n1234").unwrap();
+        e.edit("home").unwrap();
+        e.edit("right").unwrap();
+        e.edit("up").unwrap();
+        assert_eq!(e.cursor, 6);
+        e.edit("up").unwrap();
+        assert_eq!(e.cursor, 1);
+        e.edit("down").unwrap();
+        assert_eq!(e.cursor, 6);
+        e.edit("down").unwrap();
+        assert_eq!(e.cursor, 8);
+    }
+    #[test]
+    fn unicode_edits_whole_graphemes_and_preserves_bytes() {
+        let mut e = Editor::default();
+        e.insert("Привет e\u{301}👩\u{200d}💻").unwrap();
+        e.edit("left").unwrap();
+        assert_eq!(&e.text[e.cursor..], "👩\u{200d}💻");
+        e.edit("backspace").unwrap();
+        assert_eq!(e.text(), "Привет 👩\u{200d}💻");
+        e.edit("delete").unwrap();
+        assert_eq!(e.text(), "Привет ");
+        e.insert("ñ").unwrap();
+        assert_eq!(e.text(), "Привет ñ");
+        e.clear();
+        e.insert("👩💻").unwrap();
+        e.edit("left").unwrap();
+        e.insert("\u{200d}").unwrap();
+        assert_eq!(e.cursor, e.text.len());
+        e.edit("backspace").unwrap();
+        assert!(e.text().is_empty());
+        assert_eq!(position("Ж", 12), (0, 1));
+        assert_eq!(position("é", 12), (0, 1));
+        assert_eq!(position("I’m", 12), (0, 3));
+        assert_eq!(position("—", 12), (0, 1));
+    }
+}

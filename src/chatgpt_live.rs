@@ -1,0 +1,1440 @@
+//! Explicit, local, text-only SIWC smoke client. No Codex or provider CLI.
+//! The default build does not link TLS, OAuth or JWT dependencies.
+use super::{MODELS_URL, Message, PLAN_SCOPE, RESPONSES_URL, Role};
+#[cfg(test)]
+use crate::provider_support::opaque;
+use crate::provider_support::{Local, agent, body, jwt_backend, now, random};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use ring::digest;
+#[cfg(test)]
+use ring::rand::SystemRandom;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const ISSUER: &str = "https://auth.openai.com";
+const AUTHORIZE: &str = "https://auth.openai.com/api/accounts/authorize";
+const TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
+const JWKS: &str = "https://auth.openai.com/.well-known/jwks.json";
+const RESOURCE: &str = "https://api.openai.com/v1";
+const SCOPES: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+const CLIENT: &str = "dynamic_agent_client";
+const CALLBACK: &str = "/auth/callback";
+const USAGE: &str = "https://chatgpt.com/settings/usage";
+
+fn error(s: &'static str) -> io::Error {
+    io::Error::other(s)
+}
+fn host_id() -> io::Result<String> {
+    let mut b = random::<16>()?;
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    let mut s = String::from("urn:uuid:");
+    use std::fmt::Write as _;
+    for (i, x) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        write!(&mut s, "{x:02x}").expect("String");
+    }
+    Ok(s)
+}
+impl Local<'_> {
+    fn host(&self) -> io::Result<String> {
+        if let Some(b) = self.read("host")? {
+            let s = String::from_utf8(b).map_err(|_| error("invalid host identifier"))?;
+            if !s.starts_with("urn:uuid:") || s.len() != 45 {
+                return Err(error("invalid host identifier"));
+            }
+            return Ok(s);
+        }
+        let s = host_id()?;
+        self.write("host", s.as_bytes())?;
+        Ok(s)
+    }
+    #[cfg(test)]
+    fn profile(&self) -> io::Result<Option<Profile>> {
+        self.read("connection.json")?
+            .map(|b| serde_json::from_slice(&b).map_err(|_| error("invalid protected profile")))
+            .transpose()
+    }
+    fn save<S: Serialize>(&self, p: &Profile<S>) -> io::Result<()> {
+        self.write(
+            "connection.json",
+            &serde_json::to_vec(p).map_err(|_| error("cannot encode protected profile"))?,
+        )
+    }
+}
+
+// One schema and one admission predicate; owned parsing is a test oracle.
+#[derive(Serialize, Deserialize)]
+struct Profile<S = String> {
+    client_id: S,
+    subject: S,
+    host: S,
+    expires_at: u64,
+    tokens: Tokens<S>,
+}
+#[derive(Serialize, Deserialize)]
+struct Tokens<S = String> {
+    id_token: S,
+    access_token: S,
+    refresh_token: S,
+    token_type: S,
+    scope: S,
+    expires_in: u64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct Borrowed<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+impl AsRef<str> for Borrowed<'_> {
+    fn as_ref(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+impl<S: AsRef<str>> Tokens<S> {
+    fn enabled(&self) -> bool {
+        self.scope
+            .as_ref()
+            .split_ascii_whitespace()
+            .any(|s| s == PLAN_SCOPE)
+    }
+    fn usable(&self) -> bool {
+        self.enabled()
+            && self.token_type.as_ref().eq_ignore_ascii_case("bearer")
+            && !self.access_token.as_ref().is_empty()
+            && self
+                .access_token
+                .as_ref()
+                .bytes()
+                .all(|b| b.is_ascii_graphic())
+            && !self.refresh_token.as_ref().is_empty()
+            && self.expires_in > 0
+    }
+}
+#[derive(Deserialize)]
+struct Identity {
+    sub: String,
+    nonce: String,
+    aud: Audience,
+    iat: u64,
+    #[serde(default)]
+    azp: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+// OAuth entropy is fixed-width; derive the textual wire form at use time.
+// Existing base64 and ring implementations handle all cryptographic encoding.
+fn encoded(bytes: &[u8]) -> [u8; 43] {
+    let mut out = [0; 43];
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .encode_slice(bytes, &mut out)
+            .expect("32-byte encoding"),
+        out.len()
+    );
+    out
+}
+fn ascii(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("ASCII protocol text")
+}
+struct Attempt {
+    state: [u8; 32],
+    nonce: [u8; 32],
+    verifier: [u8; 32],
+    port: u16,
+}
+impl Attempt {
+    fn new(port: u16) -> io::Result<Self> {
+        Ok(Self {
+            state: random()?,
+            nonce: random()?,
+            verifier: random()?,
+            port,
+        })
+    }
+    fn redirect<'b>(&self, out: &'b mut [u8; 64]) -> &'b str {
+        let mut tail = &mut out[..];
+        write!(&mut tail, "http://127.0.0.1:{}{CALLBACK}", self.port).expect("bounded redirect");
+        let n = 64 - tail.len();
+        ascii(&out[..n])
+    }
+    fn url(&self, host: &str, client: &str) -> String {
+        let state = encoded(&self.state);
+        let nonce = encoded(&self.nonce);
+        let verifier = encoded(&self.verifier);
+        let challenge = encoded(digest::digest(&digest::SHA256, &verifier).as_ref());
+        let mut redirect = [0; 64];
+        let mut url = String::with_capacity(512);
+        url.push_str(AUTHORIZE);
+        url.push('?');
+        let mut q = form_urlencoded::Serializer::for_suffix(url, AUTHORIZE.len() + 1);
+        q.extend_pairs([
+            ("client_id", client),
+            ("ext_agent_host_id", host),
+            ("response_type", "code"),
+            ("redirect_uri", self.redirect(&mut redirect)),
+            ("scope", SCOPES),
+            ("resource", RESOURCE),
+            ("state", ascii(&state)),
+            ("nonce", ascii(&nonce)),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", ascii(&challenge)),
+        ]);
+        if client == CLIENT {
+            q.append_pair("agent_name_hint", "ovvu");
+        }
+        q.finish()
+    }
+    fn callback(&self, target: &str, previous: &str) -> io::Result<(String, String)> {
+        let query = target
+            .strip_prefix("/auth/callback?")
+            .ok_or_else(|| error("invalid OAuth callback path"))?;
+        let mut code = None;
+        let mut state = None;
+        let mut client = None;
+        let mut denied = None;
+        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+            let dest = match k.as_ref() {
+                "code" => &mut code,
+                "state" => &mut state,
+                "client_id" => &mut client,
+                "error" => &mut denied,
+                _ => continue,
+            };
+            if dest.replace(v).is_some() {
+                return Err(error("duplicate OAuth callback field"));
+            }
+        }
+        if state.as_deref() != Some(ascii(&encoded(&self.state))) {
+            return Err(error("OAuth state mismatch"));
+        }
+        if denied.is_some() {
+            return Err(error("OAuth permission declined"));
+        }
+        let client = match client {
+            Some(c)
+                if c.starts_with("oaiapp_")
+                    && c.len() <= 256
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    && (previous == CLIENT || c == previous) =>
+            {
+                c.into_owned()
+            }
+            None if previous != CLIENT => previous.to_owned(),
+            _ => return Err(error("missing or mismatched OAuth client ID")),
+        };
+        let code = code
+            .filter(|s| !s.is_empty() && s.len() <= 8192)
+            .ok_or_else(|| error("missing OAuth code"))?;
+        Ok((client, code.into_owned()))
+    }
+}
+fn browser(url: &str) -> io::Result<()> {
+    let program = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    };
+    let status = Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(error("could not open system browser"));
+    }
+    Ok(())
+}
+fn target(s: &mut TcpStream) -> io::Result<String> {
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    if (&mut r).take(16_385).read_line(&mut line)? == 0
+        || line.len() > 16_384
+        || !line.ends_with("\r\n")
+    {
+        return Err(error("invalid OAuth HTTP request"));
+    }
+    let mut fields = line.trim_end_matches("\r\n").split(' ');
+    if fields.next() != Some("GET") {
+        return Err(error("invalid OAuth HTTP method"));
+    }
+    let target = fields
+        .next()
+        .ok_or_else(|| error("missing callback target"))?
+        .to_owned();
+    if !matches!(fields.next(), Some("HTTP/1.1" | "HTTP/1.0")) || fields.next().is_some() {
+        return Err(error("invalid OAuth HTTP version"));
+    }
+    Ok(target)
+}
+fn wait_callback(
+    listener: TcpListener,
+    attempt: &Attempt,
+    client: &str,
+) -> io::Result<(String, String)> {
+    listener.set_nonblocking(true)?;
+    let end = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < end {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let result = target(&mut stream).and_then(|t| attempt.callback(&t, client));
+                let body = if result.is_ok() {
+                    "Authorization received. Return to ovvu."
+                } else {
+                    "Authorization not accepted. Return to ovvu."
+                };
+                let status = if result.is_ok() {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                // Never accept another code after consuming the attempt.
+                return result;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error("OAuth callback timed out"))
+}
+fn get(a: &ureq::Agent, url: &str, token: Option<&str>) -> io::Result<Vec<u8>> {
+    let mut q = a.get(url);
+    if let Some(token) = token {
+        q = q.header("Authorization", format!("Bearer {token}"));
+    }
+    body(q.call().map_err(|_| error("HTTPS GET failed"))?)
+}
+fn validate_identity(token: &str, jwks: &[u8], client: &str, nonce: &str) -> io::Result<Identity> {
+    jwt_backend()?;
+    let header = decode_header(token).map_err(|_| error("invalid ID token header"))?;
+    if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
+        return Err(error("unsupported ID token algorithm"));
+    }
+    let kid = header.kid.ok_or_else(|| error("missing ID token key ID"))?;
+    let keys: JwkSet = serde_json::from_slice(jwks).map_err(|_| error("invalid OpenAI JWKS"))?;
+    let key = keys
+        .find(&kid)
+        .ok_or_else(|| error("unknown ID token signing key"))?;
+    let key = DecodingKey::from_jwk(key).map_err(|_| error("invalid ID token signing key"))?;
+    let mut validation = Validation::new(header.alg);
+    validation.set_issuer(&[ISSUER]);
+    validation.set_audience(&[client]);
+    validation.set_required_spec_claims(&["sub", "exp", "iss", "aud"]);
+    validation.leeway = 5;
+    validation.validate_nbf = true;
+    let claims = decode::<Identity>(token, &key, &validation)
+        .map_err(|_| error("ID token signature or claims invalid"))?
+        .claims;
+    let correct_audience = match &claims.aud {
+        Audience::One(a) => a == client,
+        Audience::Many(a) => {
+            a.iter().any(|v| v == client) && (a.len() == 1 || claims.azp.as_deref() == Some(client))
+        }
+    };
+    if claims.sub.is_empty()
+        || !correct_audience
+        || claims.nonce != nonce
+        || claims.iat > now()?.saturating_add(5)
+        || claims.azp.as_deref().is_some_and(|azp| azp != client)
+    {
+        return Err(error("ID token identity or nonce invalid"));
+    }
+    Ok(claims)
+}
+pub fn login(dir: &Path) -> io::Result<()> {
+    let local = Local::open(dir, true)?;
+    let prior_bytes = local.read("connection.json")?;
+    let prior = prior_bytes.as_deref().map(parse_profile).transpose()?;
+    let host = local.host()?;
+    if prior.as_ref().is_some_and(|p| p.host.as_ref() != host) {
+        return Err(error("profile host mismatch"));
+    }
+    // Only the returning identity is needed during browser interaction.
+    let prior = prior.map(|p| (p.client_id.0.into_owned(), p.subject.0.into_owned()));
+    drop(prior_bytes);
+    let previous = prior.as_ref().map_or(CLIENT, |p| p.0.as_str());
+    // Bind before opening the browser. In a restricted host this fails
+    // without initiating an authorization or sending credentials.
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let attempt = Attempt::new(listener.local_addr()?.port())?;
+    println!("Continue with ChatGPT — ovvu requests optional ChatGPT plan usage.");
+    browser(&attempt.url(&host, previous))?;
+    let (client, code) = wait_callback(listener, &attempt, previous)?;
+    let verifier = encoded(&attempt.verifier);
+    let mut redirect = [0; 64];
+    let form = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("grant_type", "authorization_code"),
+            ("client_id", &client),
+            ("code", &code),
+            ("code_verifier", ascii(&verifier)),
+            ("redirect_uri", attempt.redirect(&mut redirect)),
+            ("resource", RESOURCE),
+        ])
+        .finish();
+    let a = agent();
+    let response = a
+        .post(TOKEN)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(form.as_bytes())
+        .map_err(|_| error("OAuth code exchange failed; sign in again"))?;
+    let response_body = body(response)?;
+    let tokens: Tokens<Borrowed<'_>> = serde_json::from_slice(&response_body)
+        .map_err(|_| error("invalid OAuth token response"))?;
+    let identity = validate_identity(
+        tokens.id_token.as_ref(),
+        &get(&a, JWKS, None)?,
+        &client,
+        ascii(&encoded(&attempt.nonce)),
+    )?;
+    if prior
+        .as_ref()
+        .is_some_and(|p| p.1 != identity.sub || p.0 != client)
+    {
+        return Err(error("returning account identity mismatch"));
+    }
+    if !tokens.usable() {
+        return Err(error(
+            "ChatGPT plan usage not granted or token response invalid",
+        ));
+    }
+    let expires_at = now()?
+        .checked_add(tokens.expires_in)
+        .ok_or_else(|| error("invalid OAuth expiry"))?;
+    local.save(&Profile {
+        client_id: Borrowed(client.into()),
+        subject: Borrowed(identity.sub.into()),
+        host: Borrowed(host.into()),
+        expires_at,
+        tokens,
+    })?;
+    println!("Connected. Using ChatGPT plan. Manage usage: {USAGE}");
+    Ok(())
+}
+fn expires_soon(expires_at: u64) -> io::Result<bool> {
+    Ok(now()?.saturating_add(30) >= expires_at)
+}
+fn parse_profile(bytes: &[u8]) -> io::Result<Profile<Borrowed<'_>>> {
+    serde_json::from_slice(bytes).map_err(|_| error("invalid protected profile"))
+}
+fn connected(local: &Local<'_>) -> io::Result<(Box<str>, u64)> {
+    let bytes = local
+        .read("connection.json")?
+        .ok_or_else(|| error("sign in with ChatGPT first"))?;
+    let p = parse_profile(&bytes)?;
+    if p.host.as_ref() != local.host()? || !p.tokens.usable() || expires_soon(p.expires_at)? {
+        return Err(error(
+            "connection expired or plan usage not granted; sign in again",
+        ));
+    }
+    // Only the live credential becomes owned; escaped strings use Serde's
+    // normal Cow fallback. The full file buffer is dropped before networking.
+    let token = match p.tokens.access_token.0 {
+        std::borrow::Cow::Borrowed(s) => Box::<str>::from(s),
+        std::borrow::Cow::Owned(s) => s.into_boxed_str(),
+    };
+    Ok((token, p.expires_at))
+}
+pub fn list(dir: &Path) -> io::Result<()> {
+    let local = Local::open(dir, false)?;
+    let (access_token, _) = connected(&local)?;
+    let b = get(&agent(), MODELS_URL, Some(&access_token))?;
+    super::models(&b, |slug, name| {
+        println!("{slug:?} {name:?}");
+        Ok(())
+    })
+}
+fn responses_media_type(r: &ureq::http::Response<ureq::Body>) -> &'static str {
+    let value = r
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim);
+    match value {
+        Some(v) if v.eq_ignore_ascii_case("text/event-stream") => "text/event-stream",
+        Some(v) if v.eq_ignore_ascii_case("application/json") => "application/json",
+        Some(v) if v.eq_ignore_ascii_case("text/html") => "text/html",
+        Some(v) if v.eq_ignore_ascii_case("text/plain") => "text/plain",
+        Some(_) => "other",
+        None if !r.headers().contains_key("content-type") => "missing",
+        None => "invalid",
+    }
+}
+// Probe only a bounded prefix. Do not lose bytes or buffer the whole stream.
+fn sse_prefix(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    [b"data:".as_slice(), b"event:", b":", b"id:", b"retry:"]
+        .iter()
+        .any(|prefix| bytes.starts_with(prefix))
+}
+fn body_shape(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() {
+        "empty/unavailable"
+    } else if sse_prefix(bytes) {
+        "sse-prefix"
+    } else if bytes.starts_with(b"HTTP/") {
+        "nested-http"
+    } else if bytes.starts_with(&[0x1f, 0x8b]) {
+        "gzip"
+    } else if bytes.starts_with(b"<") {
+        "markup"
+    } else if bytes.starts_with(b"{") || bytes.starts_with(b"[") {
+        "json-like"
+    } else if std::str::from_utf8(bytes).is_ok() {
+        "utf8-other"
+    } else {
+        "binary/partial-utf8"
+    }
+}
+fn consume_smoke(
+    reader: impl BufRead,
+    mut delta: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut has_text = false;
+    super::stream(reader, |text| {
+        has_text |= !text.is_empty();
+        delta(text)
+    })?;
+    if !has_text {
+        return Err(error("Responses completed without text"));
+    }
+    Ok(())
+}
+
+// Never emit arbitrary response text or credentials. Only bounded protocol
+// identifiers, recognized body shape and status are reported.
+fn response_diagnostic(
+    status: u16,
+    media: &str,
+    request_id: Option<&str>,
+    body: &[u8],
+) -> io::Error {
+    #[derive(Deserialize)]
+    struct Failure<'a> {
+        #[serde(borrow)]
+        error: Option<FailureFields<'a>>,
+        detail: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct FailureFields<'a> {
+        code: Option<&'a str>,
+        param: Option<&'a str>,
+    }
+    fn identifier(s: Option<&str>) -> &str {
+        s.filter(|v| {
+            !v.is_empty()
+                && v.len() <= 100
+                && v.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
+                })
+        })
+        .unwrap_or("-")
+    }
+    let parsed = serde_json::from_slice::<Failure<'_>>(body).ok();
+    let (shape, code, param) = match parsed.as_ref() {
+        Some(Failure {
+            error: Some(fields),
+            ..
+        }) => ("error", identifier(fields.code), identifier(fields.param)),
+        Some(Failure {
+            detail: Some(_), ..
+        }) => ("detail", "-", "-"),
+        Some(_) => ("json-other", "-", "-"),
+        None => (body_shape(body), "-", "-"),
+    };
+    io::Error::other(format!(
+        "Responses HTTP {status}; content-type={media}; body={shape}; code={code}; param={param}; request-id={}; no automatic retry",
+        identifier(request_id)
+    ))
+}
+/// Validated, exclusively locked account and selected model. No credentials
+/// leave this module; the caller explicitly supplies the text conversation.
+pub struct Connection<'a> {
+    _lock: std::fs::File,
+    access_token: Box<str>,
+    expires_at: u64,
+    agent: ureq::Agent,
+    model: &'a str,
+}
+
+impl<'a> Connection<'a> {
+    pub fn open(dir: &Path, model: &'a str) -> io::Result<Self> {
+        if model.is_empty()
+            || model.len() > 256
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(error("invalid model identifier"));
+        }
+        let local = Local::open(dir, false)?;
+        let (access_token, expires_at) = connected(&local)?;
+        let agent = agent();
+        let mut listed = false;
+        super::models(&get(&agent, MODELS_URL, Some(&access_token))?, |slug, _| {
+            listed |= slug == model;
+            Ok(())
+        })?;
+        if !listed {
+            return Err(error("model not in account catalog"));
+        }
+        Ok(Self {
+            _lock: local.into_lock(),
+            access_token,
+            expires_at,
+            agent,
+            model,
+        })
+    }
+
+    /// Close this selected account's transport scope, including blocked reads.
+    /// The caller must persist cancellation intent first. This does not confirm
+    /// a remote terminal outcome and the closed Agent must not be reused.
+    pub fn shutdown(&self) {
+        self.agent.clone().shutdown();
+    }
+
+    pub fn prepare(&self, input: &[Message<'_>]) -> io::Result<Prepared<'_, 'a>> {
+        if expires_soon(self.expires_at)? {
+            return Err(error("connection expired; sign in again"));
+        }
+        let mut wire = Vec::new();
+        super::encode(self.model, input, &mut wire)?;
+        Ok(Prepared {
+            connection: self,
+            wire,
+        })
+    }
+
+    pub fn prepare_history(
+        &self,
+        prompt: &str,
+        visit: impl FnMut(
+            &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
+        ) -> io::Result<u64>,
+    ) -> io::Result<Prepared<'_, 'a>> {
+        let mut wire = Vec::new();
+        super::encode_history(self.model, prompt, &mut wire, visit)?;
+        if expires_soon(self.expires_at)? {
+            return Err(error("connection expired; sign in again"));
+        }
+        Ok(Prepared {
+            connection: self,
+            wire,
+        })
+    }
+
+    pub fn generate(
+        &self,
+        input: &[Message<'_>],
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.prepare(input)?.generate(emit)
+    }
+
+    fn send(&self, request: &[u8], mut emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        let mut response = self
+            .agent
+            .post(RESPONSES_URL)
+            .header("Authorization", format!("Bearer {}", self.access_token))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .send(request)
+            .map_err(|_| error("Responses request failed; no automatic retry"))?;
+        let status = response.status().as_u16();
+        let media = responses_media_type(&response);
+        let id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 100)
+            .map(str::to_owned);
+        let mut reader = BufReader::new(response.body_mut().as_reader());
+        if status == 200 && media == "text/event-stream" {
+            consume_smoke(reader, &mut emit)?;
+        } else if status == 200 && media == "missing" {
+            // Some direct-route responses may omit the media header. Only accept
+            // a recognized SSE prefix; use the same bounded parser and completion
+            // gate. Explicit incompatible Content-Type is still rejected.
+            let mut prefix = Vec::new();
+            std::io::Read::take(&mut reader, 256).read_until(b'\n', &mut prefix)?;
+            if !sse_prefix(&prefix) {
+                return Err(response_diagnostic(status, media, id.as_deref(), &prefix));
+            }
+            let prefix = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
+            consume_smoke(std::io::Cursor::new(prefix).chain(reader), &mut emit)?;
+        } else {
+            let mut diagnostic = Vec::new();
+            let _ = reader.take(16384).read_to_end(&mut diagnostic);
+            return Err(response_diagnostic(
+                status,
+                media,
+                id.as_deref(),
+                &diagnostic,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Encoded request bound to the exact validated connection. Owned wire only;
+/// no history copy or credentials leave the adapter.
+pub struct Prepared<'c, 'a> {
+    connection: &'c Connection<'a>,
+    wire: Vec<u8>,
+}
+impl Prepared<'_, '_> {
+    pub fn generate(self, emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        if expires_soon(self.connection.expires_at)? {
+            return Err(error("connection expired; sign in again"));
+        }
+        self.connection.send(&self.wire, emit)
+    }
+}
+
+pub fn test(dir: &Path, model: &str) -> io::Result<()> {
+    let connection = Connection::open(dir, model)?;
+    println!("Using ChatGPT plan. One explicit smoke request. Manage usage: {USAGE}");
+    let mut out = io::stdout().lock();
+    connection.generate(
+        &[Message {
+            role: Role::User,
+            content: "Say exactly: Hello, world!",
+        }],
+        |text| {
+            write!(out, "{}", text.escape_debug())?;
+            out.flush()
+        },
+    )?;
+    writeln!(out, "\nCompleted")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+    #[test]
+    fn response_errors_are_bounded_and_do_not_echo_messages() {
+        let diagnostic = response_diagnostic(403, "application/json", Some("req_fixture"), br#"{"error":{"code":"subscription_sharing_user_not_eligible","param":"model","message":"secret text"}}"#).to_string();
+        assert!(diagnostic.contains("HTTP 403"));
+        assert!(diagnostic.contains("code=subscription_sharing_user_not_eligible"));
+        assert!(diagnostic.contains("param=model"));
+        assert!(diagnostic.contains("request-id=req_fixture"));
+        assert!(!diagnostic.contains("secret text"));
+        let detail = response_diagnostic(
+            503,
+            "application/json",
+            Some("bad\nheader"),
+            br#"{"detail":"sensitive detail"}"#,
+        )
+        .to_string();
+        assert!(detail.contains("body=detail"));
+        assert!(!detail.contains("sensitive"));
+        assert!(detail.contains("request-id=-"));
+        assert!(
+            response_diagnostic(200, "text/html", None, b"<html>secret</html>")
+                .to_string()
+                .contains("body=markup")
+        );
+    }
+    #[test]
+    fn missing_content_type_requires_sse_and_completed_text() {
+        let wire = b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        assert!(sse_prefix(wire));
+        assert!(sse_prefix(b"data: {}"));
+        assert!(!sse_prefix(b"<html>not an event stream"));
+        assert!(!sse_prefix(b"HTTP/1.1 200 OK"));
+        assert!(!sse_prefix(b"{\"type\":\"response.completed\"}"));
+        let mut reader = std::io::Cursor::new(wire.as_slice());
+        let mut prefix = Vec::new();
+        std::io::Read::take(&mut reader, 256)
+            .read_until(b'\n', &mut prefix)
+            .unwrap();
+        let mut output = String::new();
+        consume_smoke(std::io::Cursor::new(prefix).chain(reader), |s| {
+            output.push_str(s);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(output, "Hello");
+        assert!(
+            consume_smoke(
+                std::io::Cursor::new(b"data: {\"type\":\"response.completed\"}\n\n"),
+                |_| Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            consume_smoke(
+                std::io::Cursor::new(
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n"
+                ),
+                |_| Ok(())
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn registration_uses_fresh_pkce_and_own_identity() {
+        let a = Attempt::new(1455).unwrap();
+        let b = Attempt::new(1455).unwrap();
+        assert_ne!(a.state, b.state);
+        assert_ne!(a.nonce, b.nonce);
+        assert_ne!(a.verifier, b.verifier);
+        let host = host_id().unwrap();
+        assert_eq!(host.len(), 45);
+        let url = a.url(&host, CLIENT);
+        let q: std::collections::HashMap<_, _> =
+            form_urlencoded::parse(url.split_once('?').unwrap().1.as_bytes())
+                .into_owned()
+                .collect();
+        assert_eq!(q["client_id"], CLIENT);
+        assert_eq!(q["agent_name_hint"], "ovvu");
+        assert_eq!(q["redirect_uri"], a.redirect(&mut [0; 64]));
+        assert_eq!(q["resource"], RESOURCE);
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(
+            q["code_challenge"],
+            URL_SAFE_NO_PAD.encode(
+                digest::digest(
+                    &digest::SHA256,
+                    URL_SAFE_NO_PAD.encode(a.verifier).as_bytes()
+                )
+                .as_ref()
+            )
+        );
+        assert!(q["scope"].split_ascii_whitespace().any(|s| s == PLAN_SCOPE));
+        assert!(!a.url(&host, "oaiapp_saved").contains("agent_name_hint"));
+    }
+    // Independent GEN97 URL construction, compiled only in tests.
+    fn legacy_pkce_url(a: &Attempt, host: &str, client: &str) -> (String, usize, usize) {
+        let state = URL_SAFE_NO_PAD.encode(a.state);
+        let nonce = URL_SAFE_NO_PAD.encode(a.nonce);
+        let verifier = URL_SAFE_NO_PAD.encode(a.verifier);
+        let redirect = format!("http://127.0.0.1:{}{CALLBACK}", a.port);
+        let challenge =
+            URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()).as_ref());
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([
+            ("client_id", client),
+            ("ext_agent_host_id", host),
+            ("response_type", "code"),
+            ("redirect_uri", &redirect),
+            ("scope", SCOPES),
+            ("resource", RESOURCE),
+            ("state", &state),
+            ("nonce", &nonce),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", &challenge),
+        ]);
+        if client == CLIENT {
+            q.append_pair("agent_name_hint", "ovvu");
+        }
+        let heap = state.capacity() + nonce.capacity() + verifier.capacity() + redirect.capacity();
+        (
+            format!("{AUTHORIZE}?{}", q.finish()),
+            std::mem::size_of::<[String; 4]>(),
+            heap,
+        )
+    }
+    #[test]
+    fn pkce_wire_is_identical_and_state_has_no_heap() {
+        for port in [1, 1455, 65535] {
+            let a = Attempt {
+                state: [1; 32],
+                nonce: [2; 32],
+                verifier: [3; 32],
+                port,
+            };
+            for client in [CLIENT, "oaiapp_fixture"] {
+                let (reference, stack, heap) = legacy_pkce_url(&a, "urn:uuid:fixture", client);
+                assert_eq!(a.url("urn:uuid:fixture", client), reference);
+                assert!(std::mem::size_of::<Attempt>() < stack + heap);
+            }
+            let state = URL_SAFE_NO_PAD.encode(a.state);
+            let valid = format!("{CALLBACK}?state={state}&client_id=oaiapp_test&code=a%2Bb");
+            assert_eq!(
+                a.callback(&valid, CLIENT).unwrap(),
+                ("oaiapp_test".into(), "a+b".into())
+            );
+            assert!(a.callback(&format!("{valid}&code=again"), CLIENT).is_err());
+        }
+    }
+    #[test]
+    #[ignore = "isolated offline allocation comparison, same entropy and exact URL"]
+    fn pkce_alloc_ab() {
+        let a = Attempt {
+            state: [1; 32],
+            nonce: [2; 32],
+            verifier: [3; 32],
+            port: 1455,
+        };
+        let host = "urn:uuid:00000000-0000-4000-8000-000000000001";
+        let (reference, old_stack, old_heap) = legacy_pkce_url(&a, host, CLIENT);
+        assert_eq!(reference, a.url(host, CLIENT));
+        for round in 0..6 {
+            for mode in if round % 2 == 0 {
+                ["old", "new"]
+            } else {
+                ["new", "old"]
+            } {
+                let before = crate::process::probe::snapshot();
+                let start = Instant::now();
+                for _ in 0..10000 {
+                    let wire = if mode == "old" {
+                        legacy_pkce_url(std::hint::black_box(&a), host, CLIENT).0
+                    } else {
+                        std::hint::black_box(&a).url(host, CLIENT)
+                    };
+                    assert_eq!(wire, reference);
+                    std::hint::black_box(wire);
+                }
+                let elapsed = start.elapsed().as_nanos();
+                let after = crate::process::probe::snapshot();
+                let (stack, heap) = if mode == "old" {
+                    (old_stack, old_heap)
+                } else {
+                    (std::mem::size_of::<Attempt>(), 0)
+                };
+                println!(
+                    "pkce_ab round={round} mode={mode} stack_bytes={stack} retained_heap={heap} iterations=10000 calls={} requested_bytes={} ns={elapsed}",
+                    after.0 - before.0,
+                    after.1 - before.1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn callback_requires_exact_state_and_issued_client() {
+        let a = Attempt::new(1455).unwrap();
+        let valid = format!(
+            "{CALLBACK}?state={}&client_id=oaiapp_test&code=sample",
+            ascii(&encoded(&a.state))
+        );
+        assert_eq!(
+            a.callback(&valid, CLIENT).unwrap(),
+            ("oaiapp_test".into(), "sample".into())
+        );
+        assert!(a.callback(&valid, "oaiapp_other").is_err());
+        assert!(
+            a.callback(&format!("{valid}&state=duplicate"), CLIENT)
+                .is_err()
+        );
+        assert!(
+            a.callback(&valid.replace(ascii(&encoded(&a.state)), "bad"), CLIENT)
+                .is_err()
+        );
+        assert!(
+            a.callback(
+                &format!("{CALLBACK}?state={}&code=sample", ascii(&encoded(&a.state))),
+                CLIENT
+            )
+            .is_err()
+        );
+        assert!(
+            a.callback(&format!("{valid}&error=access_denied"), CLIENT)
+                .is_err()
+        );
+    }
+    #[test]
+    fn no_plan_without_granted_scope_and_valid_bearer() {
+        let mut t: Tokens = Tokens {
+            id_token: "dummy".into(),
+            access_token: "dummy".into(),
+            refresh_token: "dummy".into(),
+            token_type: "Bearer".into(),
+            scope: "openid".into(),
+            expires_in: 3600,
+        };
+        assert!(!t.usable());
+        t.scope = SCOPES.into();
+        assert!(t.usable());
+        t.access_token = "bad\nheader".into();
+        assert!(!t.usable());
+    }
+    #[test]
+    fn rejects_unsigned_or_unknown_key_id_tokens() {
+        assert!(
+            validate_identity("not-a-token", br#"{"keys":[]}"#, "oaiapp_test", "nonce").is_err()
+        );
+    }
+    #[test]
+    fn verifies_actual_signed_id_token_and_rejects_wrong_claims() {
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let signer =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                .unwrap();
+        let public = signer.public_key().as_ref();
+        assert_eq!(public.len(), 65);
+        let jwks=serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"EC","crv":"P-256","kid":"fixture","alg":"ES256","use":"sig","x":URL_SAFE_NO_PAD.encode(&public[1..33]),"y":URL_SAFE_NO_PAD.encode(&public[33..])}]})).unwrap();
+        let t = now().unwrap();
+        let good = serde_json::json!({"iss":ISSUER,"aud":["oaiapp_fixture"],"sub":"subject","nonce":"nonce","iat":t,"exp":t+300});
+        let sign = |claims: &serde_json::Value| {
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":"fixture","typ":"JWT"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+            let data = format!("{header}.{payload}");
+            let sig = signer.sign(&rng, data.as_bytes()).unwrap();
+            format!("{data}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+        };
+        let valid = sign(&good);
+        // An octet JWK carrying the same public point must not be used as EC.
+        let wrong_family = serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"oct","kid":"fixture","k":URL_SAFE_NO_PAD.encode(public)}]})).unwrap();
+        assert!(validate_identity(&valid, &wrong_family, "oaiapp_fixture", "nonce").is_err());
+        assert_eq!(
+            validate_identity(&valid, &jwks, "oaiapp_fixture", "nonce")
+                .unwrap()
+                .sub,
+            "subject"
+        );
+        assert!(validate_identity(&valid, &jwks, "oaiapp_other", "nonce").is_err());
+        assert!(validate_identity(&valid, &jwks, "oaiapp_fixture", "other").is_err());
+        for (key, value) in [
+            ("iss", serde_json::json!("https://example.invalid")),
+            ("exp", serde_json::json!(t - 60)),
+            ("iat", serde_json::json!(t + 60)),
+            ("aud", serde_json::json!(["oaiapp_fixture", "oaiapp_other"])),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            assert!(validate_identity(&sign(&bad), &jwks, "oaiapp_fixture", "nonce").is_err());
+        }
+        let (prefix, signature) = valid.rsplit_once('.').unwrap();
+        let mut bytes = URL_SAFE_NO_PAD.decode(signature).unwrap();
+        bytes[0] ^= 1;
+        assert!(
+            validate_identity(
+                &format!("{prefix}.{}", URL_SAFE_NO_PAD.encode(bytes)),
+                &jwks,
+                "oaiapp_fixture",
+                "nonce"
+            )
+            .is_err()
+        );
+    }
+    // Independently generated synthetic RSA-2048 fixture; no real token/key.
+    fn rsa_fixture() -> (&'static str, Vec<u8>) {
+        const N: &str = "33KM5OjMLUVKOq7j9nhBYpiurVkmxxYyktUpLicPNjIuRIfGTkhcFfMVJMYlt0-KWpbZ1FDDOqTc2ZhapmFzVAvhD5VmAAqH_olirmrScy2cG-fNcMD9ODbEB55PTAlimESrsU__ydHL-0ZdoMiCeYSFQvo4pCNmTYHPURBq8v1NjRO313stG3K_N67IUpTaewuJdvEZTEhe_XjH6vflGxYYM0r6gmPVxyFkwLzZXSnLXNrfMFl3xYoJmBnsQ4NvzRb9rmbHqJHbBw-Y0LUxsxj-8j1lPHMfFSzngAoJeUSh_5Mzsr1QOFGoBQ0gA7tnjn4IhoasEtxQLxS3sCZ9wQ";
+        const TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS1maXh0dXJlIn0.eyJpc3MiOiJodHRwczovL2F1dGgub3BlbmFpLmNvbSIsImF1ZCI6Im9haWFwcF9maXh0dXJlIiwic3ViIjoic3ludGhldGljLXJzYSIsIm5vbmNlIjoibm9uY2UiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMH0.wD2xxNA8zOuJS4RuxsjFONCvtbdhMVn0A86fo28ZwFPIBm6xS7fQtNPadY9YRxuK-XeImqwcpPSOoaxOkedmHNnzYR5aNFGbQP7wF5dU57HC9lsqeXJZMYl0PGSZLJKiJwP-LRZy0Qlx08YktRnXRNu0LcVmY6GMnbo6eroBTouUZUJgNyKp-v3CrmEgSqw5XcafKM_OT7YsWqXGcF-qSCHRrK9nbZ6fqnjVhiuLGThxhNfRK5jSEGLiLK0-mG23fdr50URiIBB79r_3ELArPHiNMy_vWj64sft4zzNat2dhke7PdLsTMkbkkcmeFAe2dzZul1N8V6yv7_xy6PeBMw";
+        (TOKEN, serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"rsa-fixture","alg":"RS256","use":"sig","n":N,"e":"AQAB"}]})).unwrap())
+    }
+
+    #[test]
+    fn verifies_rs256_and_rejects_modified_signature_and_key() {
+        let (token, jwks) = rsa_fixture();
+        assert_eq!(
+            validate_identity(token, &jwks, "oaiapp_fixture", "nonce")
+                .unwrap()
+                .sub,
+            "synthetic-rsa"
+        );
+        let (prefix, sig) = token.rsplit_once('.').unwrap();
+        let mut bytes = URL_SAFE_NO_PAD.decode(sig).unwrap();
+        bytes[0] ^= 1;
+        let bad = format!("{prefix}.{}", URL_SAFE_NO_PAD.encode(bytes));
+        assert!(validate_identity(&bad, &jwks, "oaiapp_fixture", "nonce").is_err());
+        let mut bad_keys: serde_json::Value = serde_json::from_slice(&jwks).unwrap();
+        bad_keys["keys"][0]["n"] = serde_json::json!("AQ");
+        assert!(
+            validate_identity(
+                token,
+                &serde_json::to_vec(&bad_keys).unwrap(),
+                "oaiapp_fixture",
+                "nonce"
+            )
+            .is_err()
+        );
+        assert!(validate_identity(token, &jwks, "oaiapp_fixture", "wrong-nonce").is_err());
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic JWT verification benchmark"]
+    fn rsa_verification_bench() {
+        let (token, jwks) = rsa_fixture();
+        for round in 0..6 {
+            let start = Instant::now();
+            for _ in 0..1000 {
+                std::hint::black_box(
+                    validate_identity(
+                        std::hint::black_box(token),
+                        std::hint::black_box(&jwks),
+                        "oaiapp_fixture",
+                        "nonce",
+                    )
+                    .unwrap(),
+                );
+            }
+            println!(
+                "round={round} rs256_1000_us={}",
+                start.elapsed().as_micros()
+            );
+        }
+    }
+
+    // Exact GEN96 layout, compiled only into the offline test binary.
+    #[allow(dead_code)]
+    struct LegacyConnection<'a> {
+        _local: Local<'a>,
+        profile: Profile,
+        agent: ureq::Agent,
+        model: &'a str,
+    }
+
+    fn fixture_profile(host: String, token_bytes: usize) -> Profile {
+        Profile {
+            client_id: "oaiapp_fixture".into(),
+            subject: "synthetic-account".into(),
+            host,
+            expires_at: now().unwrap() + 3600,
+            tokens: Tokens {
+                id_token: "i".repeat(token_bytes),
+                access_token: "a".repeat(2048),
+                refresh_token: "r".repeat(token_bytes),
+                token_type: "Bearer".into(),
+                scope: SCOPES.into(),
+                expires_in: 3600,
+            },
+        }
+    }
+
+    fn legacy_connected(local: &Local<'_>) -> io::Result<Profile> {
+        let p = local
+            .profile()?
+            .ok_or_else(|| error("sign in with ChatGPT first"))?;
+        if p.host != local.host()?
+            || !p.tokens.usable()
+            || now()?.saturating_add(30) >= p.expires_at
+        {
+            return Err(error(
+                "connection expired or plan usage not granted; sign in again",
+            ));
+        }
+        Ok(p)
+    }
+
+    fn profile_capacity(p: &Profile) -> usize {
+        [
+            &p.client_id,
+            &p.subject,
+            &p.host,
+            &p.tokens.id_token,
+            &p.tokens.access_token,
+            &p.tokens.refresh_token,
+            &p.tokens.token_type,
+            &p.tokens.scope,
+        ]
+        .iter()
+        .map(|s| s.capacity())
+        .sum()
+    }
+
+    #[test]
+    fn live_projection_preserves_admission_and_profile() {
+        let path = std::env::temp_dir().join(format!("ovvu-projection-{}", opaque().unwrap()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let local = Local::open(&path, true).unwrap();
+        let host = local.host().unwrap();
+        let mut p = fixture_profile(host.clone(), 2048);
+        local.save(&p).unwrap();
+        let bytes = local.read("connection.json").unwrap().unwrap();
+        let full = legacy_connected(&local).unwrap();
+        let (token, expiry) = connected(&local).unwrap();
+        assert_eq!(token.as_ref(), full.tokens.access_token);
+        assert_eq!(expiry, full.expires_at);
+        assert_eq!(local.read("connection.json").unwrap().unwrap(), bytes);
+        assert!(std::mem::size_of::<Connection>() < std::mem::size_of::<LegacyConnection>());
+        assert_eq!(
+            std::mem::size_of::<Option<Connection>>(),
+            std::mem::size_of::<Connection>()
+        );
+        // Same model, token, expiry and Prepared boundary, no HTTP call.
+        let connection = Connection {
+            _lock: local.into_lock(),
+            access_token: token,
+            expires_at: expiry,
+            agent: agent(),
+            model: "fixture",
+        };
+        let request = connection
+            .prepare(&[Message {
+                role: Role::User,
+                content: "hello",
+            }])
+            .unwrap();
+        let mut reference = Vec::new();
+        super::super::encode(
+            "fixture",
+            &[Message {
+                role: Role::User,
+                content: "hello",
+            }],
+            &mut reference,
+        )
+        .unwrap();
+        assert_eq!(request.wire, reference);
+        drop(request);
+        assert!(Local::open(&path, false).is_err());
+        let mut selected = Some(connection);
+        selected.as_ref().unwrap().shutdown();
+        // Closing the transport is not yet a release of the profile lock.
+        assert!(Local::open(&path, false).is_err());
+        selected.take();
+        assert!(selected.is_none());
+        let local = Local::open(&path, false).unwrap();
+        for case in 0..5 {
+            p = fixture_profile(host.clone(), 2048);
+            match case {
+                0 => p.host = "wrong-host".into(),
+                1 => p.expires_at = now().unwrap() + 29,
+                2 => p.tokens.scope = "openid".into(),
+                3 => p.tokens.access_token = "invalid\nheader".into(),
+                _ => p.tokens.refresh_token.clear(),
+            }
+            local.save(&p).unwrap();
+            assert!(legacy_connected(&local).is_err());
+            assert!(connected(&local).is_err());
+        }
+    }
+
+    #[test]
+    fn borrowed_profile_preserves_schema_and_escaped_strings() {
+        use std::borrow::Cow;
+        let path = std::env::temp_dir().join(format!("ovvu-borrowed-{}", opaque().unwrap()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let local = Local::open(&path, true).unwrap();
+        let host = local.host().unwrap();
+        let p = fixture_profile(host, 2048);
+        let wire = serde_json::to_vec(&p).unwrap();
+        let b = parse_profile(&wire).unwrap();
+        assert_eq!(serde_json::to_vec(&b).unwrap(), wire);
+        for field in [
+            &b.client_id,
+            &b.subject,
+            &b.host,
+            &b.tokens.id_token,
+            &b.tokens.access_token,
+            &b.tokens.refresh_token,
+            &b.tokens.token_type,
+            &b.tokens.scope,
+        ] {
+            assert!(matches!(field.0, Cow::Borrowed(_)));
+        }
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["subject"] = serde_json::json!("subject\n中");
+        let escaped = serde_json::to_string(&v).unwrap().replace(
+            &format!("\"{}\"", p.tokens.access_token),
+            &format!("\"\\u0061{}\"", &p.tokens.access_token[1..]),
+        );
+        local.write("connection.json", escaped.as_bytes()).unwrap();
+        let b: Profile<Borrowed<'_>> = serde_json::from_str(&escaped).unwrap();
+        assert!(matches!(b.subject.0, Cow::Owned(_)));
+        assert!(matches!(b.tokens.access_token.0, Cow::Owned(_)));
+        assert_eq!(connected(&local).unwrap().0.as_ref(), p.tokens.access_token);
+        // All fields required by the old schema remain required, including
+        // fields not needed at inference time.
+        for key in ["client_id", "subject", "host", "expires_at", "tokens"] {
+            let mut bad = v.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            local
+                .write("connection.json", &serde_json::to_vec(&bad).unwrap())
+                .unwrap();
+            assert!(legacy_connected(&local).is_err());
+            assert!(connected(&local).is_err());
+        }
+        for key in [
+            "id_token",
+            "access_token",
+            "refresh_token",
+            "token_type",
+            "scope",
+            "expires_in",
+        ] {
+            for invalid in [
+                None,
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!({})),
+            ] {
+                let mut bad = v.clone();
+                let t = bad["tokens"].as_object_mut().unwrap();
+                if let Some(value) = invalid {
+                    t.insert(key.into(), value);
+                } else {
+                    t.remove(key);
+                }
+                local
+                    .write("connection.json", &serde_json::to_vec(&bad).unwrap())
+                    .unwrap();
+                assert!(legacy_connected(&local).is_err());
+                assert!(connected(&local).is_err());
+            }
+        }
+        local
+            .write("connection.json", b"{\"host\":\"x\",\"host\":\"y\"}")
+            .unwrap();
+        assert!(connected(&local).is_err());
+    }
+
+    #[test]
+    #[ignore = "physical offline profile-lifetime A/B; synthetic credentials only"]
+    fn profile_retention_ab() {
+        let mode = std::env::var("OVVU_PROFILE_MODE").unwrap();
+        let token_bytes = std::env::var("OVVU_PROFILE_BYTES")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(matches!(token_bytes, 2048 | 65536));
+        // Fixture is created in the external harness before process launch;
+        // measuring a fresh reader avoids contaminating RSS with fixture writes.
+        let path = std::path::PathBuf::from(std::env::var_os("OVVU_PROFILE_FIXTURE").unwrap());
+        let local = Local::open(&path, false).unwrap();
+        let start = Instant::now();
+        match mode.as_str() {
+            "old" => {
+                let profile = legacy_connected(&local).unwrap();
+                let c = LegacyConnection {
+                    _local: local,
+                    profile,
+                    agent: agent(),
+                    model: "fixture",
+                };
+                assert_eq!(c.profile.tokens.access_token.len(), 2048);
+                println!(
+                    "profile_probe mode={mode} size={} retained_strings={} ns={}",
+                    std::mem::size_of_val(&c),
+                    profile_capacity(&c.profile),
+                    start.elapsed().as_nanos()
+                );
+                io::stdout().flush().unwrap();
+                let mut line = String::new();
+                io::stdin().read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "done");
+                std::hint::black_box(&c);
+            }
+            "gen97" => {
+                let p = legacy_connected(&local).unwrap();
+                // Exact GEN97 field set; only used in the test oracle.
+                let c = (
+                    local,
+                    p.tokens.access_token,
+                    p.expires_at,
+                    agent(),
+                    "fixture",
+                );
+                assert_eq!(c.1.len(), 2048);
+                println!(
+                    "profile_probe mode={mode} size={} retained_strings={} ns={}",
+                    std::mem::size_of_val(&c),
+                    c.1.capacity(),
+                    start.elapsed().as_nanos()
+                );
+                io::stdout().flush().unwrap();
+                let mut line = String::new();
+                io::stdin().read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "done");
+                std::hint::black_box(&c);
+            }
+            "new" => {
+                let (access_token, expires_at) = connected(&local).unwrap();
+                let c = Connection {
+                    _lock: local.into_lock(),
+                    access_token,
+                    expires_at,
+                    agent: agent(),
+                    model: "fixture",
+                };
+                assert_eq!(c.access_token.len(), 2048);
+                println!(
+                    "profile_probe mode={mode} size={} retained_strings={} ns={}",
+                    std::mem::size_of_val(&c),
+                    c.access_token.len(),
+                    start.elapsed().as_nanos()
+                );
+                io::stdout().flush().unwrap();
+                let mut line = String::new();
+                io::stdin().read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "done");
+                std::hint::black_box(&c);
+            }
+            _ => panic!("unknown probe mode"),
+        }
+    }
+
+    #[test]
+    fn protected_profile_uses_private_atomic_files_and_exclusive_lock() {
+        let path = std::env::temp_dir().join(format!("ovvu-siwc-{}", opaque().unwrap()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let local = Local::open(&path, true).unwrap();
+        assert!(Local::open(&path, false).is_err());
+        let host = local.host().unwrap();
+        assert_eq!(local.host().unwrap(), host);
+        local.write("connection.json", b"fixture-one").unwrap();
+        local.write("connection.json", b"fixture-two").unwrap();
+        assert_eq!(
+            local.read("connection.json").unwrap().unwrap(),
+            b"fixture-two"
+        );
+        assert_eq!(
+            fs::metadata(path.join("connection.json")).unwrap().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(
+            path.join("connection.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(local.read("connection.json").is_err());
+        fs::remove_file(path.join("connection.json")).unwrap();
+        std::os::unix::fs::symlink(path.join("host"), path.join("connection.json")).unwrap();
+        assert!(local.read("connection.json").is_err());
+        drop(local);
+        assert_eq!(Local::open(&path, false).unwrap().host().unwrap(), host);
+    }
+}

@@ -1,0 +1,481 @@
+//! Direct Responses API contract for ChatGPT plan usage (SIWC).
+//! The codec itself has no credentials, sockets or authority.
+//! The opt-in Unix live module implements the experimental authorized smoke path.
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[path = "chatgpt_live.rs"]
+pub mod live;
+
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead};
+
+pub const MODELS_URL: &str = "https://api.openai.com/v1/models";
+pub const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+const MAX_EVENT: usize = crate::journal::MAX_PAYLOAD;
+const MAX_STREAM: usize = 16 * MAX_EVENT;
+
+fn invalid(s: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s)
+}
+
+// Only text for the initial experiment. No implicit tool execution or
+// historic conversation upload. The caller must explicitly select input.
+#[derive(Serialize)]
+pub struct Message<'a> {
+    pub role: Role,
+    pub content: &'a str,
+}
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    Developer,
+}
+#[derive(Serialize)]
+struct Request<'a> {
+    model: &'a str,
+    input: &'a [Message<'a>],
+    store: bool,
+    stream: bool,
+}
+pub fn encode(model: &str, input: &[Message<'_>], out: &mut Vec<u8>) -> io::Result<()> {
+    out.clear();
+    if model.is_empty() || model.len() > 256 || input.is_empty() {
+        return Err(invalid("invalid Responses input"));
+    }
+    if serde_json::to_writer(
+        Writer(out, MAX_EVENT),
+        &Request {
+            model,
+            input,
+            store: false,
+            stream: true,
+        },
+    )
+    .is_err()
+    {
+        out.clear();
+        return Err(invalid("Responses request exceeds budget or cannot encode"));
+    }
+    Ok(())
+}
+
+// Shared bounded writer for both ordinary and journal-backed requests.
+struct Writer<'a>(&'a mut Vec<u8>, usize);
+impl io::Write for Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.1 < MAX_EVENT && bytes.len() > self.1.saturating_sub(self.0.len()) {
+            return Err(invalid("speculative request budget"));
+        }
+        crate::mcp::append_wire(self.0, bytes, MAX_EVENT)?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Reuse serde_json escaping for adjacent validated UTF-8 fragments. Only
+// the outer message writer emits the string delimiters.
+struct Fragment;
+impl serde_json::ser::Formatter for Fragment {
+    fn begin_string<W: io::Write + ?Sized>(&mut self, _: &mut W) -> io::Result<()> {
+        Ok(())
+    }
+    fn end_string<W: io::Write + ?Sized>(&mut self, _: &mut W) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Encode one explicitly selected live text journal before dispatch.
+/// The same locked, fully validating visitor may be replayed once if a
+/// completed turn exceeded its speculative escaping budget. No cache.
+pub fn encode_history(
+    model: &str,
+    prompt: &str,
+    out: &mut Vec<u8>,
+    mut visit: impl FnMut(
+        &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
+    ) -> io::Result<u64>,
+) -> io::Result<()> {
+    // At most 255 completed pairs plus the new user message. This is
+    // operation-local replay metadata, not a retained history index.
+    let mut starts = [u64::MAX; 255];
+    match encode_selected_history(model, prompt, out, &mut visit, |_| true, Some(&mut starts))? {
+        Attempt::Complete => Ok(()),
+        Attempt::Replay => replay_selected(model, prompt, out, visit, &starts),
+    }
+}
+
+enum Attempt {
+    Complete,
+    Replay,
+}
+impl Attempt {
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Complete => Ok(()),
+            Self::Replay => Err(invalid("Responses request cannot encode")),
+        }
+    }
+}
+
+fn replay_selected(
+    model: &str,
+    prompt: &str,
+    out: &mut Vec<u8>,
+    visit: impl FnOnce(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
+    starts: &[u64; 255],
+) -> io::Result<()> {
+    let mut cursor = 0;
+    encode_selected_history(
+        model,
+        prompt,
+        out,
+        visit,
+        |seq| {
+            if starts.get(cursor) == Some(&seq) {
+                cursor += 1;
+                true
+            } else {
+                false
+            }
+        },
+        None,
+    )?
+    .finish()
+}
+
+// Bound tentative expansion relative to raw bytes already admitted for
+// this pair. Ordinary ASCII/Unicode and common escapes remain one-pass.
+// Heavily escaped committed text gets one selected replay; discarded
+// text never needs the rest encoded. The 1 MiB hard cap is unchanged.
+fn pair_limit(speculative: bool, at: usize, raw: usize) -> usize {
+    if speculative {
+        (at + 2 * raw + 128).min(MAX_EVENT)
+    } else {
+        MAX_EVENT
+    }
+}
+
+fn encode_selected_history(
+    model: &str,
+    prompt: &str,
+    out: &mut Vec<u8>,
+    visit: impl FnOnce(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
+    mut selected: impl FnMut(u64) -> bool,
+    mut completed: Option<&mut [u64; 255]>,
+) -> io::Result<Attempt> {
+    use crate::journal::Kind;
+    use io::Write;
+
+    out.clear();
+    let speculative = completed.is_some();
+    let result = (|| {
+        let valid_model = !model.is_empty() && model.len() <= 256;
+        let mut wire_ok = valid_model
+            && (|| -> io::Result<()> {
+                let mut w = Writer(out, MAX_EVENT);
+                w.write_all(b"{\"model\":")?;
+                serde_json::to_writer(&mut w, model).map_err(io::Error::other)?;
+                w.write_all(b",\"input\":[")
+            })()
+            .is_ok();
+        let mut messages = 0usize;
+        let mut bytes = 0usize;
+        // Byte cursor, raw cursor, prior encoding status, and start sequence.
+        let mut pair = None;
+        visit(&mut |event| {
+            match event.kind {
+                Kind::TurnStarted if pair.is_none() => {
+                    if messages >= 512 || event.text.len() > MAX_EVENT.saturating_sub(bytes) {
+                        return Err(invalid("conversation input exceeds budget"));
+                    }
+                    let at = out.len();
+                    pair = Some((at, bytes, wire_ok, event.sequence));
+                    bytes += event.text.len();
+                    wire_ok &= selected(event.sequence);
+                    if wire_ok {
+                        wire_ok = (|| -> io::Result<()> {
+                            let mut w = Writer(out, pair_limit(speculative, at, event.text.len()));
+                            serde_json::to_writer(
+                                &mut w,
+                                &Message {
+                                    role: Role::User,
+                                    content: event.text,
+                                },
+                            )
+                            .map_err(io::Error::other)?;
+                            w.write_all(b",{\"role\":\"assistant\",\"content\":\"")
+                        })()
+                        .is_ok();
+                    }
+                }
+                Kind::TextDelta => {
+                    let (at, raw, _, _) = pair.ok_or_else(|| invalid("invalid live history"))?;
+                    if event.text.len() > MAX_EVENT.saturating_sub(bytes) {
+                        return Err(invalid("conversation input exceeds budget"));
+                    }
+                    bytes += event.text.len();
+                    if wire_ok {
+                        wire_ok = event
+                            .text
+                            .serialize(&mut serde_json::Serializer::with_formatter(
+                                Writer(out, pair_limit(speculative, at, bytes - raw)),
+                                Fragment,
+                            ))
+                            .is_ok();
+                    }
+                }
+                Kind::TurnCompleted => {
+                    let (_, _, _, start) =
+                        pair.take().ok_or_else(|| invalid("invalid live history"))?;
+                    if let Some(starts) = completed.as_mut()
+                        && let Some(slot) = starts.get_mut(messages / 2)
+                    {
+                        *slot = start;
+                    }
+                    messages += 2;
+                    if wire_ok {
+                        wire_ok = Writer(out, MAX_EVENT).write_all(b"\"},").is_ok();
+                    }
+                }
+                Kind::TurnCancelled | Kind::TurnFailed | Kind::TurnAbandoned => {
+                    let (at, raw, prior_ok, _) =
+                        pair.take().ok_or_else(|| invalid("invalid live history"))?;
+                    bytes = raw;
+                    // Never resurrect a prefix lost to allocation failure.
+                    wire_ok = prior_ok && out.len() >= at;
+                    out.truncate(at);
+                }
+                Kind::CancelRequested if pair.is_some() => {}
+                _ => return Err(invalid("not a supported live text journal")),
+            }
+            Ok(())
+        })?;
+        if pair.is_some() || prompt.len() > MAX_EVENT.saturating_sub(bytes) || messages >= 512 {
+            return Err(invalid(
+                "conversation input exceeds budget or is unresolved",
+            ));
+        }
+        if !wire_ok {
+            if speculative && valid_model {
+                return Ok(Attempt::Replay);
+            }
+            return Err(invalid("Responses request exceeds budget or cannot encode"));
+        }
+        let mut w = Writer(out, MAX_EVENT);
+        serde_json::to_writer(
+            &mut w,
+            &Message {
+                role: Role::User,
+                content: prompt,
+            },
+        )
+        .map_err(io::Error::other)?;
+        w.write_all(b"],\"store\":false,\"stream\":true}")?;
+        Ok(Attempt::Complete)
+    })();
+    if !matches!(result, Ok(Attempt::Complete)) {
+        out.clear();
+    }
+    result
+}
+
+#[derive(Deserialize)]
+struct Catalog<'a> {
+    #[serde(borrow)]
+    models: Vec<Model<'a>>,
+}
+#[derive(Deserialize)]
+struct Model<'a> {
+    #[serde(borrow)]
+    slug: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    display_name: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    visibility: std::borrow::Cow<'a, str>,
+}
+pub fn models(bytes: &[u8], mut visit: impl FnMut(&str, &str) -> io::Result<()>) -> io::Result<()> {
+    if bytes.len() > MAX_EVENT {
+        return Err(invalid("model catalog exceeds budget"));
+    }
+    let c: Catalog<'_> =
+        serde_json::from_slice(bytes).map_err(|_| invalid("invalid model catalog"))?;
+    for m in c.models {
+        if m.visibility == "list" && !m.slug.is_empty() {
+            visit(&m.slug, &m.display_name)?;
+        }
+    }
+    Ok(())
+}
+
+// Serde's direct Cow borrow support does not apply through Option<Cow>.
+// A transparent one-field wrapper borrows plain JSON strings and owns only
+// text that requires unescaping. No retained allocation or additional field.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Text<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+#[derive(Deserialize)]
+struct Event<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(default, borrow)]
+    delta: Option<Text<'a>>,
+}
+/// Decode one response stream, delivering text only. No success without
+/// the explicit completed event. Unknown nonterminal events are ignored;
+/// the text-only adapter refuses tool calls rather than executing them.
+pub fn stream(
+    mut reader: impl BufRead,
+    mut delta: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    let mut frame = Vec::new();
+    let mut total = 0usize;
+    loop {
+        line.clear();
+        // Bound each line and the entire stream even on missing delimiters.
+        let limit = (MAX_EVENT + 1).min(MAX_STREAM.saturating_sub(total) + 1);
+        let n = std::io::Read::take(&mut reader, limit as u64).read_until(b'\n', &mut line)?;
+        total += n;
+        if n == 0 || total > MAX_STREAM || n > MAX_EVENT || line.last() != Some(&b'\n') {
+            return Err(invalid("incomplete or oversized Responses stream"));
+        }
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if line.is_empty() {
+            if frame.is_empty() {
+                continue;
+            }
+            frame.pop();
+            let e: Event<'_> =
+                serde_json::from_slice(&frame).map_err(|_| invalid("invalid Responses event"))?;
+            match e.kind {
+                "response.output_text.delta" => delta(
+                    e.delta
+                        .as_ref()
+                        .map(|text| text.0.as_ref())
+                        .ok_or_else(|| invalid("missing text delta"))?,
+                )?,
+                "response.completed" => return Ok(()),
+                "response.failed" | "response.incomplete" | "error" => {
+                    return Err(invalid("Responses stream failed"));
+                }
+                // No tools are included in the initial request; never dispatch.
+                "response.function_call_arguments.delta"
+                | "response.function_call_arguments.done" => {
+                    return Err(invalid("tool calls not supported"));
+                }
+                _ => {}
+            }
+            frame.clear();
+        } else if let Some(data) = line.strip_prefix(b"data:") {
+            crate::mcp::append_wire(
+                &mut frame,
+                data.strip_prefix(b" ").unwrap_or(data),
+                MAX_EVENT,
+            )?;
+            crate::mcp::append_wire(&mut frame, b"\n", MAX_EVENT)?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    #[test]
+    fn plain_text_and_catalog_borrow_escaped_text_owns() {
+        use std::borrow::Cow;
+        let plain: Event<'_> =
+            serde_json::from_slice(br#"{"type":"response.output_text.delta","delta":"plain"}"#)
+                .unwrap();
+        assert!(matches!(plain.delta.unwrap().0, Cow::Borrowed("plain")));
+        let escaped: Event<'_> = serde_json::from_slice(
+            br#"{"type":"response.output_text.delta","delta":"line\nnext"}"#,
+        )
+        .unwrap();
+        assert!(matches!(escaped.delta.unwrap().0, Cow::Owned(s) if s == "line\nnext"));
+        let catalog: Catalog<'_> = serde_json::from_slice(
+            br#"{"models":[{"slug":"m","display_name":"Escaped\u0020Name","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(catalog.models[0].slug, Cow::Borrowed("m")));
+        assert!(matches!(
+            catalog.models[0].visibility,
+            Cow::Borrowed("list")
+        ));
+        assert!(matches!(&catalog.models[0].display_name, Cow::Owned(s) if s == "Escaped Name"));
+    }
+    #[test]
+    fn exact_preview_request() {
+        let mut bytes = Vec::new();
+        encode(
+            "model-from-catalog",
+            &[Message {
+                role: Role::User,
+                content: "hello",
+            }],
+            &mut bytes,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"model":"model-from-catalog","input":[{"role":"user","content":"hello"}],"store":false,"stream":true})
+        );
+    }
+    #[test]
+    fn catalog_keeps_visible_order() {
+        let mut rows = Vec::new();
+        models(br#"{"models":[{"slug":"b","display_name":"B","visibility":"list"},{"slug":"x","display_name":"X","visibility":"hidden"},{"slug":"a","display_name":"A","visibility":"list"}]}"#,|slug,name|{rows.push((slug.to_owned(),name.to_owned()));Ok(())}).unwrap();
+        assert_eq!(rows, [("b".into(), "B".into()), ("a".into(), "A".into())]);
+    }
+    #[test]
+    fn sse_text_and_terminal() {
+        let bytes=b":keepalive\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\ndata: \"delta\":\"lo\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";
+        let mut out = String::new();
+        stream(Cursor::new(bytes), |s| {
+            out.push_str(s);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, "hello");
+    }
+    #[test]
+    fn no_success_on_truncated_failed_incomplete_or_tool_stream() {
+        for wire in [
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            "data: {\"type\":\"response.failed\"}\n\n",
+            "data: {\"type\":\"response.incomplete\"}\n\n",
+            "data: {\"type\":\"error\"}\n\n",
+            "data: {\"type\":\"response.completed\"}\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\"}\n\n",
+        ] {
+            assert!(stream(Cursor::new(wire), |_| Ok(())).is_err());
+        }
+    }
+    #[test]
+    fn limits_fail_closed() {
+        let mut out = Vec::new();
+        let text = "x".repeat(MAX_EVENT);
+        assert!(
+            encode(
+                "m",
+                &[Message {
+                    role: Role::User,
+                    content: &text
+                }],
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(out.is_empty());
+        assert!(stream(Cursor::new(text), |_| panic!("oversized data delivered")).is_err());
+    }
+}

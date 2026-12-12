@@ -1,0 +1,801 @@
+//! Sequential JSON-RPC boundary for modern MCP tools.
+//! The caller owns endpoint identity, transport, permission and schema checks.
+use crate::{
+    catalog::{Catalog, EntryKind},
+    journal::MAX_PAYLOAD,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use std::{borrow::Cow, io};
+
+pub(crate) const MAX_MESSAGE: usize = MAX_PAYLOAD;
+// The only extra retained framing byte is a possible trailing CR.
+pub(crate) const MAX_WIRE_CAPACITY: usize = MAX_MESSAGE + 1;
+const RETAIN: usize = 64 * 1024;
+pub const PROTOCOL_VERSION: &str = "2026-07-28";
+const MAX_PAGES: usize = 32;
+const MAX_CURSOR: usize = 4096;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+/// Geometric growth, capped before allocating. Vec's reported capacity
+/// is checked too; allocation failure is returned instead of aborting.
+pub(crate) fn append_wire(wire: &mut Vec<u8>, bytes: &[u8], limit: usize) -> io::Result<()> {
+    let needed = wire
+        .len()
+        .checked_add(bytes.len())
+        .filter(|&n| n <= limit)
+        .ok_or_else(|| invalid("wire budget exhausted"))?;
+    if wire.capacity() > limit {
+        return Err(invalid("wire capacity exceeds budget"));
+    }
+    if needed > wire.capacity() {
+        let target = needed
+            .max(wire.capacity().saturating_mul(2))
+            .max(256)
+            .min(limit);
+        wire.try_reserve_exact(target - wire.len())
+            .map_err(io::Error::other)?;
+        if wire.capacity() > limit {
+            *wire = Vec::new();
+            return Err(invalid("allocator exceeded wire budget"));
+        }
+    }
+    wire.extend_from_slice(bytes);
+    Ok(())
+}
+struct CappedWriter<'a>(&'a mut Vec<u8>);
+impl io::Write for CappedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        append_wire(self.0, bytes, MAX_MESSAGE)?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn parse<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> io::Result<T> {
+    serde_json::from_slice(bytes).map_err(|_| invalid("invalid JSON-RPC data"))
+}
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+fn object(raw: &RawValue) -> bool {
+    raw.get().starts_with('{')
+}
+fn valid_namespace(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+#[derive(Serialize)]
+struct Request<'a, P> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'a str,
+    params: Params<P>,
+}
+
+#[derive(Serialize)]
+struct Params<P> {
+    #[serde(flatten)]
+    fields: P,
+    #[serde(rename = "_meta")]
+    meta: Meta,
+}
+
+#[derive(Serialize)]
+struct Meta {
+    #[serde(rename = "io.modelcontextprotocol/protocolVersion")]
+    version: &'static str,
+    #[serde(rename = "io.modelcontextprotocol/clientInfo")]
+    client: ClientInfo,
+    #[serde(rename = "io.modelcontextprotocol/clientCapabilities")]
+    capabilities: Empty,
+}
+#[derive(Serialize)]
+struct ClientInfo {
+    name: &'static str,
+    version: &'static str,
+}
+#[derive(Serialize)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Response<'a> {
+    jsonrpc: &'a str,
+    id: u64,
+    #[serde(default, borrow, deserialize_with = "present")]
+    result: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RpcError<'a> {
+    #[serde(rename = "code")]
+    _code: i64,
+    #[serde(rename = "message", borrow)]
+    _message: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct ListParams<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListPage<'a> {
+    #[serde(borrow)]
+    tools: Vec<Tool<'a>>,
+    #[serde(borrow)]
+    next_cursor: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Tool<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(default, borrow)]
+    description: Cow<'a, str>,
+    #[serde(borrow)]
+    input_schema: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct CallParams<'a> {
+    name: &'a str,
+    arguments: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct CallResult<'a> {
+    #[serde(borrow, rename = "content")]
+    content: &'a RawValue,
+    #[serde(default, rename = "isError")]
+    _is_error: bool,
+}
+
+/// One sequential exchange context for one configured endpoint. Two reusable
+/// wire buffers and one request counter; no tool state or retained response tree.
+/// Transport callbacks must enforce the response byte cap while reading and
+/// must not retry an ambiguous call. This boundary also validates received size.
+#[derive(Default)]
+pub struct Rpc {
+    request: Vec<u8>,
+    response: Vec<u8>,
+    next_id: u64,
+}
+
+impl Rpc {
+    fn encode<P: Serialize>(&mut self, method: &str, params: P) -> io::Result<u64> {
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| invalid("request id exhausted"))?;
+        let id = self.next_id;
+        self.request.clear();
+        self.response.clear();
+        if self.request.capacity() > MAX_MESSAGE {
+            self.request = Vec::new();
+        }
+        let encoded = serde_json::to_writer(
+            CappedWriter(&mut self.request),
+            &Request {
+                jsonrpc: "2.0",
+                id,
+                method,
+                params: Params {
+                    fields: params,
+                    meta: Meta {
+                        version: PROTOCOL_VERSION,
+                        client: ClientInfo {
+                            name: "ovvu",
+                            version: env!("CARGO_PKG_VERSION"),
+                        },
+                        capabilities: Empty {},
+                    },
+                },
+            },
+        )
+        .map_err(|_| invalid("cannot encode JSON-RPC request within wire budget"));
+        if encoded.is_err() {
+            self.request.clear();
+            if self.request.capacity() > RETAIN {
+                self.request = Vec::new();
+            }
+            return Err(invalid("cannot encode JSON-RPC request within wire budget"));
+        }
+        Ok(id)
+    }
+
+    fn exchange<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: P,
+        exchange: &mut impl FnMut(&[u8], &mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<&RawValue> {
+        let id = self.encode(method, params)?;
+        exchange(&self.request, &mut self.response)?;
+        response_result(id, &self.response)
+    }
+
+    // An endpoint may outlive the caller's codec. Preserve monotonic wire
+    // IDs across codec replacement without storing a second live counter.
+    pub(crate) fn advance_floor(&mut self, last: u64) {
+        self.next_id = self.next_id.max(last);
+    }
+
+    /// Return capacity only after a validated, committed exchange. Keep
+    /// small scratch; never retain an oversized frame at idle.
+    pub(crate) fn recycle_wire(&mut self, mut wire: Vec<u8>) {
+        wire.clear();
+        if self.request.capacity() > RETAIN {
+            self.request = Vec::new();
+        }
+        if wire.capacity() <= RETAIN && wire.capacity() > self.request.capacity() {
+            self.request = wire;
+        }
+    }
+
+    /// Transfer the encoded request buffer to an independent transport job.
+    /// No outstanding borrow of this codec, and no copy of the wire payload.
+    /// The caller still owns endpoint identity and exact approval.
+    pub fn prepare_call(
+        &mut self,
+        catalog: &Catalog,
+        namespace: &str,
+        action: &str,
+    ) -> io::Result<PreparedCall> {
+        let params = call_params(catalog, namespace, action)?;
+        let id = self.encode("tools/call", params)?;
+        Ok(PreparedCall {
+            id,
+            wire: std::mem::take(&mut self.request),
+        })
+    }
+}
+/// One owned encoded invocation. Not Clone: the transport owns one-shot work.
+pub struct PreparedCall {
+    id: u64,
+    wire: Vec<u8>,
+}
+impl PreparedCall {
+    pub(crate) fn capacity(&self) -> usize {
+        self.wire.capacity()
+    }
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+    pub(crate) fn wire_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.wire
+    }
+    pub(crate) fn into_wire(self) -> Vec<u8> {
+        self.wire
+    }
+
+    pub fn wire(&self) -> &[u8] {
+        &self.wire
+    }
+    pub(crate) fn result<'a>(&self, response: &'a [u8]) -> io::Result<&'a str> {
+        tool_result(response_result(self.id, response)?)
+    }
+}
+fn response_result(id: u64, bytes: &[u8]) -> io::Result<&RawValue> {
+    if bytes.len() > MAX_MESSAGE {
+        return Err(invalid("response exceeds wire budget"));
+    }
+    let response: Response<'_> = parse(bytes)?;
+    if response.jsonrpc != "2.0" || response.id != id {
+        return Err(invalid("mismatched JSON-RPC response"));
+    }
+    match (response.result, response.error) {
+        (Some(result), None) => Ok(result),
+        (None, Some(error)) => {
+            let _: RpcError<'_> = parse(error.get().as_bytes())?;
+            Err(io::Error::other("remote JSON-RPC error"))
+        }
+        _ => Err(invalid("expected exactly one result or error")),
+    }
+}
+impl Rpc {
+    /// Build catalog rows directly from bounded pages. Namespace is an
+    /// immutable caller-assigned endpoint alias, not authority. Names are
+    /// stored once as namespace.tool and split back at call time.
+    /// On any failure restore the original logical catalog rows.
+    pub fn discover(
+        &mut self,
+        catalog: &mut Catalog,
+        namespace: &str,
+        mut exchange: impl FnMut(&[u8], &mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        if !valid_namespace(namespace) {
+            return Err(invalid("invalid endpoint namespace"));
+        }
+        let start = catalog.len();
+        let result = (|| {
+            let mut cursor = String::new();
+            let mut qualified = String::new();
+            for _ in 0..MAX_PAGES {
+                let result = self.exchange(
+                    "tools/list",
+                    ListParams {
+                        cursor: (!cursor.is_empty()).then_some(cursor.as_str()),
+                    },
+                    &mut exchange,
+                )?;
+                let page: ListPage<'_> = parse(result.get().as_bytes())?;
+                for tool in page.tools {
+                    if tool.name.is_empty() || !object(tool.input_schema) {
+                        return Err(invalid("invalid tool metadata"));
+                    }
+                    qualified.clear();
+                    qualified.push_str(namespace);
+                    qualified.push('.');
+                    qualified.push_str(&tool.name);
+                    catalog
+                        .add(
+                            EntryKind::Tool,
+                            &qualified,
+                            &tool.description,
+                            tool.input_schema.get(),
+                        )
+                        .map_err(io::Error::other)?;
+                }
+                match page.next_cursor {
+                    None => return Ok(catalog.len() - start),
+                    Some(next) => {
+                        if next.is_empty() || next.len() > MAX_CURSOR || cursor == next.as_ref() {
+                            return Err(invalid("invalid or repeated cursor"));
+                        }
+                        match next {
+                            Cow::Borrowed(value) => {
+                                cursor.clear();
+                                cursor.push_str(value);
+                            }
+                            Cow::Owned(value) => cursor = value,
+                        }
+                    }
+                }
+            }
+            Err(invalid("discovery page budget exhausted"))
+        })();
+        if result.is_err() {
+            catalog.truncate(start);
+        }
+        result
+    }
+
+    /// Invoke only after trusted approval of the exact action and live endpoint
+    /// authorization. Arguments must be a JSON object; full JSON Schema,
+    /// duplicate argument keys, and real endpoint authorization are adapter
+    /// gates, not implemented here. Never use this directly for live effects yet.
+    /// Result remains borrowed from the response buffer until the next exchange.
+    pub fn call(
+        &mut self,
+        catalog: &Catalog,
+        namespace: &str,
+        action: &str,
+        mut exchange: impl FnMut(&[u8], &mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<&str> {
+        let params = call_params(catalog, namespace, action)?;
+        let result = self.exchange("tools/call", params, &mut exchange)?;
+        tool_result(result)
+    }
+}
+fn call_params<'a>(
+    catalog: &'a Catalog,
+    namespace: &str,
+    action: &'a str,
+) -> io::Result<CallParams<'a>> {
+    if action.len() > MAX_MESSAGE || !valid_namespace(namespace) {
+        return Err(invalid("invalid action or endpoint namespace"));
+    }
+    let (index, arguments) = catalog
+        .resolve_action(action)
+        .ok_or_else(|| invalid("unknown tool"))?;
+    let (server, name) = catalog
+        .name(index)
+        .and_then(|n| n.split_once('.'))
+        .ok_or_else(|| invalid("unqualified tool"))?;
+    if server != namespace || name.is_empty() {
+        return Err(invalid("tool does not belong to endpoint"));
+    }
+    let arguments: &RawValue = parse(arguments.as_bytes())?;
+    if !object(arguments) {
+        return Err(invalid("tool arguments must be a JSON object"));
+    }
+    Ok(CallParams { name, arguments })
+}
+fn tool_result(result: &RawValue) -> io::Result<&str> {
+    let shape: CallResult<'_> = parse(result.get().as_bytes())?;
+    if !shape.content.get().starts_with('[') {
+        return Err(invalid("tool content must be an array"));
+    }
+    Ok(result.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn reply(request: &[u8], response: &mut Vec<u8>, result: Value) -> io::Result<()> {
+        let v: Value = serde_json::from_slice(request).unwrap();
+        serde_json::to_writer(
+            response,
+            &json!({"jsonrpc":"2.0","id":v["id"],"result":result}),
+        )
+        .unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn paginated_discovery_and_exact_namespace_call() {
+        let mut rpc = Rpc::default();
+        let mut c = Catalog::default();
+        let mut pages = 0;
+        assert_eq!(rpc.discover(&mut c, "mock", |req, resp| {
+            let v: Value = serde_json::from_slice(req).unwrap();
+            assert_eq!(v["method"], "tools/list");
+            pages += 1;
+            assert_eq!(v["id"], pages);
+            if pages == 1 {
+                assert!(v["params"].get("cursor").is_none());
+                reply(req, resp, json!({"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}],"nextCursor":"next"}))
+            } else {
+                assert_eq!(v["params"]["cursor"], "next");
+                reply(req, resp, json!({"tools":[{"name":"read.file","inputSchema":{"type":"object"}}]}))
+            }
+        }).unwrap(), 2);
+        assert_eq!(c.name(1), Some("mock.read.file"));
+        let result = rpc
+            .call(
+                &c,
+                "mock",
+                r#"mock.read.file: {"path":"a"}"#,
+                |req, resp| {
+                    let v: Value = serde_json::from_slice(req).unwrap();
+                    assert_eq!(v["id"], 3);
+                    assert_eq!(v["method"], "tools/call");
+                    assert_eq!(v["params"]["name"], "read.file");
+                    assert_eq!(v["params"]["arguments"], json!({"path":"a"}));
+                    assert_eq!(
+                        v["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                        PROTOCOL_VERSION
+                    );
+                    reply(req, resp, json!({"content":[{"type":"text","text":"ok"}]}))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(result).unwrap()["content"][0]["text"],
+            "ok"
+        );
+    }
+
+    #[test]
+    fn invalid_envelopes_fail_without_catalog_changes() {
+        for response in [
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"1.0","id":1,"result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"id":1,"result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-1,"message":"error"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"error"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"x","inputSchema":[]}]}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}} trailing"#,
+        ] {
+            let mut rpc = Rpc::default();
+            let mut c = Catalog::default();
+            assert!(
+                rpc.discover(&mut c, "mock", |_, resp| {
+                    resp.extend_from_slice(response.as_bytes());
+                    Ok(())
+                })
+                .is_err(),
+                "{response}"
+            );
+            assert!(c.is_empty());
+        }
+    }
+
+    #[test]
+    fn later_page_error_rolls_back_existing_rows_remain() {
+        let mut rpc = Rpc::default();
+        let mut c = Catalog::default();
+        c.add(EntryKind::Skill, "keep", "Existing", "").unwrap();
+        let mut calls = 0;
+        assert!(
+            rpc.discover(&mut c, "mock", |req, resp| {
+                calls += 1;
+                reply(
+                    req,
+                    resp,
+                    json!({"tools":[{"name":"echo","inputSchema":{}}],"nextCursor":"same"}),
+                )
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.name(0), Some("keep"));
+    }
+
+    #[test]
+    fn budgets_and_cycles_are_bounded() {
+        let mut rpc = Rpc::default();
+        let mut c = Catalog::default();
+        assert!(
+            rpc.discover(&mut c, "mock", |_, resp| {
+                resp.resize(MAX_MESSAGE + 1, b' ');
+                Ok(())
+            })
+            .is_err()
+        );
+        let mut calls = 0;
+        assert!(
+            rpc.discover(&mut c, "mock", |req, resp| {
+                calls += 1;
+                reply(
+                    req,
+                    resp,
+                    json!({"tools":[],"nextCursor":format!("c{calls}")}),
+                )
+            })
+            .is_err()
+        );
+        assert_eq!(calls, MAX_PAGES);
+    }
+
+    #[test]
+    fn unknown_wrong_endpoint_and_nonobject_arguments_never_dispatch() {
+        let mut rpc = Rpc::default();
+        let mut c = Catalog::default();
+        c.add(EntryKind::Tool, "mock.echo", "", "{}").unwrap();
+        for (ns, action) in [
+            ("other", "mock.echo: {}"),
+            ("mock", "mock.unknown: {}"),
+            ("mock", "mock.echo: []"),
+            ("mock", "mock.echo: {bad}"),
+            ("mock", "mock.echo: null"),
+        ] {
+            assert!(
+                rpc.call(&c, ns, action, |_, _| panic!("unexpected dispatch"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_transport_failure_is_not_retried() {
+        let mut rpc = Rpc::default();
+        let mut c = Catalog::default();
+        c.add(EntryKind::Tool, "mock.echo", "", "{}").unwrap();
+        let mut calls = 0;
+        assert!(
+            rpc.call(&c, "mock", "mock.echo: {}", |_, _| {
+                calls += 1;
+                Err(io::Error::other("lost response"))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn runtime_commits_approval_before_rpc_and_result_before_delivery() {
+        use crate::runtime::{Outcome, ProviderEvent, Runtime};
+        let path = std::env::temp_dir().join(format!("ovvu-rpc-{}.bin", std::process::id()));
+        let mut r = Runtime::default();
+        let s = r.create(&path).unwrap();
+        let mut rpc = Rpc::default();
+        let mut c = Catalog::default();
+        rpc.discover(&mut c, "mock", |req, resp| {
+            reply(
+                req,
+                resp,
+                json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
+            )
+        })
+        .unwrap();
+        let t = r.submit(s, 1, "synthetic", |_, _| Ok(())).unwrap();
+        let action = r#"mock.echo: {"text":"hello"}"#;
+        let call = r
+            .receive(t, 2, ProviderEvent::ToolRequest(action))
+            .unwrap()
+            .unwrap();
+        let shown = r.pending_action(call).unwrap();
+        let mut result = String::new();
+        r.approve_tool(call, 3, &shown, |_, action| {
+            let text = rpc.call(&c, "mock", action, |req, resp| {
+                let bytes = std::fs::read(&path).unwrap();
+                let end = bytes.len() - 32;
+                assert_eq!(u16::from_le_bytes([bytes[end + 4], bytes[end + 5]]), 12);
+                reply(
+                    req,
+                    resp,
+                    json!({"content":[{"type":"text","text":"hello"}]}),
+                )
+            })?;
+            result.push_str(text);
+            Ok(())
+        })
+        .unwrap();
+        r.tool_result(call, 4, &result, |_, text| {
+            let bytes = std::fs::read(&path).unwrap();
+            let start = bytes.len() - 32 - text.len();
+            assert_eq!(u16::from_le_bytes([bytes[start + 4], bytes[start + 5]]), 14);
+            assert_eq!(&bytes[start + 28..start + 28 + text.len()], text.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+        r.receive(t, 5, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        r.close(s).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn raw_content_shape_preserves_existing_validation_without_vector() {
+        let mut catalog = Catalog::default();
+        catalog.add(EntryKind::Tool, "mock.echo", "", "{}").unwrap();
+        for (result, valid) in [
+            (r#"{"content":[]}"#, true),
+            (r#"{"content":[null,1,{},[],"x"],"isError":true}"#, true),
+            (r#"{"content": [ {"type":"text","text":"ok"} ]}"#, true),
+            (r#"{"content":null}"#, false),
+            (r#"{"content":{}}"#, false),
+            (r#"{"content":"[]"}"#, false),
+            (r#"{}"#, false),
+            (r#"{"content":[],"content":[]}"#, false),
+            (r#"{"content":[],"isError":"false"}"#, false),
+        ] {
+            let mut rpc = Rpc::default();
+            let out = rpc.call(&catalog, "mock", "mock.echo: {}", |_, response| {
+                response.extend_from_slice(
+                    format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#).as_bytes(),
+                );
+                Ok(())
+            });
+            assert_eq!(out.is_ok(), valid, "{result}");
+            if valid {
+                assert_eq!(out.unwrap(), result);
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_preserves_borrowed_and_escaped_cursor_values() {
+        let mut rpc = Rpc::default();
+        let mut c = Catalog::default();
+        let mut page = 0;
+        rpc.discover(&mut c, "mock", |req, response| {
+            page += 1;
+            let q: Value = serde_json::from_slice(req).unwrap();
+            let (expected, raw) = match page {
+                1 => (None, r#"{"tools":[],"nextCursor":"first"}"#),
+                2 => (
+                    Some("first"),
+                    r#"{"tools":[],"nextCursor":"second\u0020escaped"}"#,
+                ),
+                3 => (
+                    Some("second escaped"),
+                    r#"{"tools":[],"nextCursor":"third"}"#,
+                ),
+                4 => (Some("third"), r#"{"tools":[]}"#),
+                _ => panic!("unexpected extra page"),
+            };
+            assert_eq!(q["params"]["cursor"].as_str(), expected);
+            response.extend_from_slice(
+                format!(r#"{{"jsonrpc":"2.0","id":{page},"result":{raw}}}"#).as_bytes(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(page, 4);
+    }
+    #[test]
+    fn recycled_wire_capacity_is_bounded_and_not_a_second_copy() {
+        let mut rpc = Rpc::default();
+        let mut wire = Vec::with_capacity(4096);
+        wire.extend_from_slice(b"old response");
+        let ptr = wire.as_ptr();
+        rpc.recycle_wire(wire);
+        assert!(rpc.request.is_empty());
+        assert_eq!(rpc.request.as_ptr(), ptr);
+        let capacity = rpc.request.capacity();
+        rpc.recycle_wire(Vec::with_capacity(128 * 1024));
+        assert_eq!(rpc.request.capacity(), capacity);
+        assert_eq!(rpc.request.as_ptr(), ptr);
+    }
+    #[test]
+    fn bounded_growth_preserves_bytes_and_never_overshoots() {
+        let mut wire = Vec::new();
+        // Non-power-of-two budget exercises the final growth step.
+        let limit = MAX_WIRE_CAPACITY;
+        let part = [b'x'; 8192];
+        while wire.len() < limit {
+            let n = (limit - wire.len()).min(part.len());
+            append_wire(&mut wire, &part[..n], limit).unwrap();
+            assert!(wire.capacity() <= limit);
+        }
+        let cap = wire.capacity();
+        assert!(append_wire(&mut wire, b"x", limit).is_err());
+        assert_eq!(wire.len(), limit);
+        assert_eq!(wire.capacity(), cap);
+        assert!(wire.iter().all(|&b| b == b'x'));
+    }
+    #[test]
+    fn request_envelope_overflow_fails_before_deferred_admission() {
+        let mut c = Catalog::default();
+        c.add(EntryKind::Tool, "mock.echo", "echo", r#"{"type":"object"}"#)
+            .unwrap();
+        let mut rpc = Rpc::default();
+        let prefix = r#"mock.echo: {"text":""#;
+        let suffix = r#""}"#;
+        let action = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(MAX_MESSAGE - prefix.len() - suffix.len())
+        );
+        assert_eq!(action.len(), MAX_MESSAGE);
+        assert!(rpc.prepare_call(&c, "mock", &action).is_err());
+        assert!(rpc.request.is_empty());
+        assert!(rpc.request.capacity() <= RETAIN);
+        assert!(
+            rpc.prepare_call(&c, "mock", r#"mock.echo: {"text":"ok"}"#)
+                .is_ok()
+        );
+    }
+    #[test]
+    #[ignore = "explicit matched bounded append benchmark"]
+    fn bounded_append_ab() {
+        use std::{hint::black_box, io::Write, time::Instant};
+        for (size, n) in [(256, 50000), (16384, 10000), (MAX_MESSAGE, 200)] {
+            let data = vec![b'x'; size];
+            let mut rows = [Vec::new(), Vec::new()];
+            for batch in 0..8 {
+                for j in 0..2 {
+                    let bounded = (batch + j) % 2 == 1;
+                    let mut wire = Vec::new();
+                    let start = Instant::now();
+                    for _ in 0..n {
+                        wire.clear();
+                        // Small writes model JSON fragments, long chunks model I/O.
+                        for chunk in data.chunks(if size == 256 { 8 } else { 8192 }) {
+                            if bounded {
+                                CappedWriter(&mut wire).write_all(chunk).unwrap();
+                            } else {
+                                wire.write_all(chunk).unwrap();
+                            }
+                        }
+                        assert_eq!(wire.len(), data.len());
+                        black_box(&wire);
+                    }
+                    assert_eq!(wire, data);
+                    let ns = start.elapsed().as_nanos();
+                    println!(
+                        "size={size} batch={batch} bounded={bounded} ns={ns} capacity={}",
+                        wire.capacity()
+                    );
+                    if batch > 0 {
+                        rows[usize::from(bounded)].push(ns);
+                    }
+                }
+            }
+            for row in &mut rows {
+                row.sort_unstable();
+            }
+            println!(
+                "MEDIAN size={size} n={n} direct_ns={} bounded_ns={}",
+                rows[0][3], rows[1][3]
+            );
+        }
+    }
+}

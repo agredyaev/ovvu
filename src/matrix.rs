@@ -1,0 +1,1188 @@
+//! Small row-major screen matrix and ANSI diff. Lazy single-cell Unicode plane.
+//! No terminal mode ownership, event loop or widget tree.
+use std::io::{self, Write};
+use unicode_width::UnicodeWidthChar;
+
+// Only directly printable width-one scalars are admitted. Controls, format
+// characters and unsupported wide/zero-width scalars remain visibly escaped.
+const UNICODE: u8 = 0x80;
+pub(crate) fn single_cell(c: char) -> bool {
+    if c.is_ascii() {
+        return (' '..='~').contains(&c);
+    }
+    let mut escaped = c.escape_debug();
+    escaped.next() == Some(c) && escaped.next().is_none() && c.width() == Some(1)
+}
+pub(crate) fn visible_chars(text: &str, mut emit: impl FnMut(char)) {
+    for c in text.chars() {
+        if c == '\n' || single_cell(c) {
+            emit(c);
+        } else {
+            c.escape_default().for_each(&mut emit);
+        }
+    }
+}
+
+pub(crate) const MAX_WIDTH: usize = 240;
+pub(crate) const MAX_ROWS: usize = 80;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Style {
+    Normal,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Cursor,
+    Code,
+    Heading,
+    Selected,
+    InlineCode,
+    Divider,
+    SentArrow,
+    DraftArrow,
+}
+
+impl Style {
+    fn sgr(self) -> &'static [u8] {
+        match self {
+            Self::Normal => b"\x1b[0m",
+            Self::Muted => b"\x1b[0;90m",
+            Self::Accent => b"\x1b[0;1;36m",
+            Self::Success => b"\x1b[0;32m",
+            Self::Warning => b"\x1b[0;33m",
+            Self::Cursor => b"\x1b[0;7m",
+            // Neutral code foreground; do not assume a dark terminal background.
+            Self::Code => b"\x1b[0;39m",
+            Self::Heading => b"\x1b[0;1m",
+            Self::Selected => b"\x1b[0;7m",
+            Self::InlineCode => b"\x1b[0;4m",
+            Self::Divider => b"\x1b[0;2m",
+            Self::SentArrow => b"\x1b[0;1;32m",
+            Self::DraftArrow => b"\x1b[0;90m",
+        }
+    }
+}
+
+fn code_at(plane: &[u8], stride: usize, row: usize, col: usize) -> u8 {
+    (plane[row * stride + col / 2] >> ((col % 2) * 4)) & 15
+}
+
+// Native-endian equality is endian-independent; slice conversions do not
+// require alignment, unsafe code, or reading beyond the eight-cell block.
+#[inline]
+fn word8(bytes: &[u8]) -> u64 {
+    u64::from_ne_bytes(bytes.try_into().expect("eight bytes"))
+}
+
+#[inline]
+fn word4(bytes: &[u8]) -> u32 {
+    u32::from_ne_bytes(bytes.try_into().expect("four bytes"))
+}
+
+fn style_sgr(code: u8) -> &'static [u8] {
+    match code {
+        0 => Style::Normal.sgr(),
+        1 => Style::Muted.sgr(),
+        2 => Style::Accent.sgr(),
+        3 => Style::Success.sgr(),
+        4 => Style::Warning.sgr(),
+        5 => Style::Cursor.sgr(),
+        6 => Style::Code.sgr(),
+        7 => Style::Heading.sgr(),
+        8 => Style::Selected.sgr(),
+        9 => Style::InlineCode.sgr(),
+        10 => Style::Divider.sgr(),
+        11 => Style::SentArrow.sgr(),
+        12 => Style::DraftArrow.sgr(),
+        _ => unreachable!("style code invariant"),
+    }
+}
+
+/// One screen, one geometry. Each column contains desired cells followed by
+/// the last successfully emitted cells. A zero previous glyph is reserved for
+/// unknown output state; desired glyphs are always printable ASCII.
+pub struct Screen {
+    width: usize,
+    glyphs: Vec<u8>,
+    styles: Vec<u8>,
+    unicode: Option<Box<[u32]>>,
+}
+
+impl Screen {
+    pub fn new(width: usize, rows: usize) -> io::Result<Self> {
+        if !(12..=MAX_WIDTH).contains(&width) || !(3..=MAX_ROWS).contains(&rows) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "matrix size outside fixture limits",
+            ));
+        }
+        let n = width * rows;
+        let mut glyphs = vec![b' '; 2 * n];
+        glyphs[n] = 0;
+        Ok(Self {
+            width,
+            glyphs,
+            styles: vec![0; 2 * width.div_ceil(2) * rows],
+            unicode: None,
+        })
+    }
+
+    // Each row starts on a byte boundary: two 4-bit style codes per byte.
+    // Odd widths leave exactly one unused nibble per row, making clear and
+    // scroll contiguous byte operations. Desired/previous ranges remain flat.
+    fn style_stride(&self) -> usize {
+        self.width.div_ceil(2)
+    }
+
+    #[cfg(test)]
+    fn style_at(&self, row: usize, col: usize) -> u8 {
+        code_at(&self.styles, self.style_stride(), row, col)
+    }
+
+    fn set_style(&mut self, row: usize, col: usize, style: Style) {
+        let i = row * self.style_stride() + col / 2;
+        let shift = (col % 2) * 4;
+        self.styles[i] = (self.styles[i] & !(15 << shift)) | ((style as u8) << shift);
+    }
+
+    fn cells(&self) -> usize {
+        self.glyphs.len() / 2
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.cells() / self.width)
+    }
+
+    pub fn resize(&mut self, width: usize, rows: usize) -> io::Result<()> {
+        if self.size() != (width, rows) {
+            *self = Self::new(width, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Invalidate after external output, terminal reset or failed write.
+    pub fn invalidate(&mut self) {
+        let n = self.cells();
+        self.glyphs[n] = 0;
+    }
+
+    pub fn clear(&mut self) {
+        let n = self.cells();
+        self.glyphs[..n].fill(b' ');
+        let half = self.styles.len() / 2;
+        self.styles[..half].fill(0);
+    }
+
+    /// Clipped row paint; non-ASCII and controls become visible placeholders.
+    /// Full grapheme handling is deferred, not approximated by scalar width.
+    pub fn paint(&mut self, row: usize, col: usize, text: &str, style: Style) {
+        let (width, rows) = self.size();
+        if row >= rows || col >= width {
+            return;
+        }
+        let start = row * width + col;
+        for (i, c) in text.chars().take(width - col).enumerate() {
+            self.glyphs[start + i] = if (' '..='~').contains(&c) {
+                c as u8
+            } else {
+                b'?'
+            };
+            self.set_style(row, col + i, style);
+        }
+    }
+
+    /// Quiet, trusted ASCII chrome. Never part of untrusted content parsing.
+    pub fn horizontal_rule(&mut self, row: usize, left: usize, right: usize) {
+        let (width, rows) = self.size();
+        if row >= rows {
+            return;
+        }
+        for col in left.min(width)..right.min(width) {
+            self.put_ascii(row, col, b'-', Style::Divider);
+        }
+    }
+
+    pub fn vertical_rule(&mut self, col: usize, top: usize, bottom: usize) {
+        let (width, rows) = self.size();
+        if col >= width {
+            return;
+        }
+        for row in top.min(rows)..bottom.min(rows) {
+            self.put_ascii(row, col, b'|', Style::Divider);
+        }
+    }
+
+    pub(crate) fn clear_rows(&mut self, top: usize, bottom: usize) {
+        let start = top * self.width;
+        let end = bottom * self.width;
+        self.glyphs[start..end].fill(b' ');
+        let stride = self.style_stride();
+        self.styles[top * stride..bottom * stride].fill(0);
+    }
+
+    /// Clear a visible row; out-of-range coordinates are clipped.
+    pub fn clear_row(&mut self, row: usize) {
+        if row < self.size().1 {
+            self.clear_rows(row, row + 1);
+        }
+    }
+
+    /// Scroll the desired plane only, leaving the last emitted plane intact.
+    /// The fixed transcript region is [top, bottom), with bottom exclusive.
+    pub(crate) fn scroll_rows(&mut self, top: usize, bottom: usize) {
+        let width = self.width;
+        let start = top * width;
+        let end = bottom * width;
+        self.glyphs.copy_within(start + width..end, start);
+        if let Some(plane) = self.unicode.as_mut() {
+            plane.copy_within(start + width..end, start);
+        }
+        let stride = self.style_stride();
+        self.styles
+            .copy_within((top + 1) * stride..bottom * stride, top * stride);
+        self.glyphs[end - width..end].fill(b' ');
+        self.styles[(bottom - 1) * stride..bottom * stride].fill(0);
+    }
+
+    /// Scroll the left transcript region without touching the sidebar.
+    /// The split is always even, so style bytes have no shared boundary.
+    pub(crate) fn scroll_left(&mut self, top: usize, bottom: usize, edge: usize) {
+        self.scroll_region(top, bottom, 0, edge);
+    }
+
+    pub(crate) fn scroll_region(&mut self, top: usize, bottom: usize, left: usize, right: usize) {
+        if left == 0 && right == self.width {
+            self.scroll_rows(top, bottom);
+            return;
+        }
+        assert!(
+            top < bottom
+                && bottom <= self.size().1
+                && left < right
+                && right <= self.width
+                && left.is_multiple_of(2)
+                && (right == self.width || right.is_multiple_of(2))
+        );
+        let stride = self.style_stride();
+        let style_left = left / 2;
+        let style_right = right.div_ceil(2);
+        for row in top..bottom - 1 {
+            let from = (row + 1) * self.width;
+            self.glyphs
+                .copy_within(from + left..from + right, row * self.width + left);
+            if let Some(plane) = self.unicode.as_mut() {
+                plane.copy_within(from + left..from + right, row * self.width + left);
+            }
+            let from = (row + 1) * stride;
+            self.styles.copy_within(
+                from + style_left..from + style_right,
+                row * stride + style_left,
+            );
+        }
+        let start = (bottom - 1) * self.width;
+        self.glyphs[start + left..start + right].fill(b' ');
+        let start = (bottom - 1) * stride;
+        self.styles[start + style_left..start + style_right].fill(0);
+    }
+
+    pub(crate) fn put_ascii(&mut self, row: usize, col: usize, byte: u8, style: Style) {
+        debug_assert!((b' '..=b'~').contains(&byte));
+        let i = row * self.width + col;
+        self.glyphs[i] = byte;
+        self.set_style(row, col, style);
+    }
+
+    pub(crate) fn put_char(&mut self, row: usize, col: usize, c: char, style: Style) {
+        if c.is_ascii() {
+            self.put_ascii(row, col, c as u8, style);
+            return;
+        }
+        debug_assert!(single_cell(c));
+        let i = row * self.width + col;
+        let len = self.glyphs.len();
+        self.unicode
+            .get_or_insert_with(|| vec![0; len].into_boxed_slice())[i] = c as u32;
+        self.glyphs[i] = UNICODE;
+        self.set_style(row, col, style);
+    }
+
+    pub(crate) fn cursor_at(&mut self, row: usize, col: usize) {
+        self.set_style(row, col, Style::Cursor);
+    }
+
+    /// Return the number of cells updated (a clear updates the whole grid).
+    /// A stable frame writes nothing.
+    /// The caller owns a reserved terminal surface and terminal modes.
+    pub fn draw(&mut self, out: &mut impl Write) -> io::Result<usize> {
+        self.draw_variant::<true>(out)
+    }
+
+    fn draw_variant<const DIFF: bool>(&mut self, out: &mut impl Write) -> io::Result<usize> {
+        let n = self.cells();
+        // Preserve the first old glyph on the stack, invalidate before I/O
+        // (including panic), and compare all other old glyphs in place.
+        let first = self.glyphs[n];
+        self.glyphs[n] = 0;
+        let count = self.emit::<DIFF>(out, first)?;
+        if count != 0 {
+            self.glyphs.copy_within(..n, n);
+            if let Some(plane) = self.unicode.as_mut() {
+                plane.copy_within(..n, n);
+            }
+            let half = self.styles.len() / 2;
+            self.styles.copy_within(..half, half);
+        } else {
+            self.glyphs[n] = first;
+        }
+        Ok(count)
+    }
+
+    fn emit<const DIFF: bool>(&self, out: &mut impl Write, first: u8) -> io::Result<usize> {
+        let (width, rows) = self.size();
+        let n = self.cells();
+        let (glyphs, previous_glyphs) = self.glyphs.split_at(n);
+        let stride = self.style_stride();
+        let (styles, previous_styles) = self.styles.split_at(self.styles.len() / 2);
+        let changed = |i: usize, row: usize, col: usize| {
+            first == 0
+                || glyphs[i] != if i == 0 { first } else { previous_glyphs[i] }
+                || (glyphs[i] == UNICODE && self.unicode.as_ref().is_some_and(|p| p[i] != p[n + i]))
+                || code_at(styles, stride, row, col) != code_at(previous_styles, stride, row, col)
+        };
+        let mut count = 0;
+        let mut active = None;
+        if first == 0 {
+            out.write_all(b"\x1b[0m\x1b[2J")?;
+        }
+        for row in 0..rows {
+            let start = row * width;
+            let end = start + width;
+            let style_start = row * stride;
+            // After ED2, normal blank rows already match the terminal.
+            if first == 0
+                && glyphs[start..end].iter().all(|&b| b == b' ')
+                && styles[style_start..style_start + stride]
+                    .iter()
+                    .all(|&s| s == 0)
+            {
+                continue;
+            }
+            // Skip a fully identical row without decoding individual styles.
+            if first != 0
+                && (row != 0 || glyphs[0] == first)
+                && glyphs[start + usize::from(row == 0)..end]
+                    == previous_glyphs[start + usize::from(row == 0)..end]
+                && self
+                    .unicode
+                    .as_ref()
+                    .is_none_or(|p| p[start..end] == p[n + start..n + end])
+                && styles[style_start..style_start + stride]
+                    == previous_styles[style_start..style_start + stride]
+            {
+                continue;
+            }
+            // Trim only default edges on a full redraw. Preserve internal
+            // spaces and style runs; ED2 already paints the omitted edges.
+            let (mut i, end) = if first == 0 {
+                let nondefault = |col: usize| {
+                    glyphs[start + col] != b' ' || code_at(styles, stride, row, col) != 0
+                };
+                let Some(left) = (0..width).find(|&col| nondefault(col)) else {
+                    continue;
+                };
+                let right = (left..width)
+                    .rfind(|&col| nondefault(col))
+                    .expect("nonempty row")
+                    + 1;
+                (start + left, start + right)
+            } else {
+                (start, end)
+            };
+            while i < end {
+                if !changed(i, row, i - row * width) {
+                    if DIFF
+                        && self.unicode.is_none()
+                        && i != 0
+                        && (i - start).is_multiple_of(8)
+                        && end - i >= 8
+                    {
+                        let s = style_start + (i - start) / 2;
+                        let delta = (word8(&glyphs[i..i + 8]) ^ word8(&previous_glyphs[i..i + 8]))
+                            | u64::from(
+                                word4(&styles[s..s + 4]) ^ word4(&previous_styles[s..s + 4]),
+                            );
+                        if delta == 0 {
+                            i += 8;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                let style = code_at(styles, stride, row, i - row * width);
+                i += 1;
+                while i < end
+                    && changed(i, row, i - row * width)
+                    && code_at(styles, stride, row, i - row * width) == style
+                {
+                    i += 1;
+                }
+                write!(out, "\x1b[{};{}H", row + 1, start % width + 1)?;
+                if active != Some(style) {
+                    out.write_all(style_sgr(style))?;
+                    active = Some(style);
+                }
+                let run = &glyphs[start..i];
+                // The trusted prompt marker occupies one ASCII plane cell.
+                // Only these chrome styles substitute a fixed width-one glyph.
+                // No Unicode plane allocation merely to display the prompt.
+                if style == Style::SentArrow as u8 || style == Style::DraftArrow as u8 {
+                    for &b in run {
+                        if b == b'>' {
+                            out.write_all("❯".as_bytes())?;
+                        } else {
+                            out.write_all(&[b])?;
+                        }
+                    }
+                } else if let Some(plane) = self.unicode.as_ref() {
+                    let mut from = 0;
+                    for (j, &b) in run.iter().enumerate() {
+                        if b == UNICODE {
+                            out.write_all(&run[from..j])?;
+                            let c = char::from_u32(plane[start + j]).expect("valid Unicode glyph");
+                            out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?;
+                            from = j + 1;
+                        }
+                    }
+                    out.write_all(&run[from..])?;
+                } else {
+                    out.write_all(run)?;
+                }
+                count += i - start;
+            }
+        }
+        if count != 0 || first == 0 {
+            out.write_all(b"\x1b[0m")?;
+            out.flush()?;
+        }
+        Ok(if first == 0 { n } else { count })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prompt_chevrons_are_distinct_and_do_not_allocate_unicode_plane() {
+        let mut screen = Screen::new(40, 12).unwrap();
+        let mut transcript = crate::transcript::Transcript::default();
+        transcript.push_detail(
+            &mut screen,
+            (7, 40),
+            crate::journal::Kind::TurnStarted,
+            "sent",
+            crate::transcript::Detail::Compact,
+        );
+        let mut editor = crate::composer::Editor::default();
+        editor.insert("draft").unwrap();
+        editor.paint_mode(&mut screen, true);
+        let top = crate::composer::top(12);
+        let pad = crate::composer::padding(40);
+        assert_eq!(screen.style_at(top, pad), Style::DraftArrow as u8);
+        assert_eq!(screen.style_at(top, pad + 2), Style::Muted as u8);
+        assert!(screen.unicode.is_none());
+        let mut wire = Vec::new();
+        screen.draw(&mut wire).unwrap();
+        let s = std::str::from_utf8(&wire).unwrap();
+        assert!(s.contains("\x1b[0;1;32m❯"));
+        assert!(s.contains("\x1b[0;90m❯"));
+        assert!(s.contains("draft"));
+        assert_eq!(screen.draw(&mut Vec::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn unicode_single_cell_diff_scroll_and_controls() {
+        let mut r = Screen::new(12, 4).unwrap();
+        assert!(r.unicode.is_none());
+        r.draw(&mut Vec::new()).unwrap();
+        let mut wire = Vec::new();
+        r.put_char(0, 0, 'Ж', Style::Normal);
+        r.put_char(0, 1, '’', Style::Normal);
+        assert_eq!(r.draw(&mut wire).unwrap(), 2);
+        assert_eq!(
+            std::str::from_utf8(&wire).unwrap(),
+            "\x1b[1;1H\x1b[0mЖ’\x1b[0m"
+        );
+        wire.clear();
+        assert_eq!(r.draw(&mut wire).unwrap(), 0);
+        r.put_char(0, 0, 'Я', Style::Normal);
+        assert_eq!(r.draw(&mut wire).unwrap(), 1);
+        assert!(std::str::from_utf8(&wire).unwrap().contains('Я'));
+        r.put_char(2, 2, 'é', Style::Normal);
+        r.scroll_region(1, 4, 2, 10);
+        wire.clear();
+        r.draw(&mut wire).unwrap();
+        assert!(std::str::from_utf8(&wire).unwrap().contains('é'));
+        r.clear();
+        r.draw(&mut Vec::new()).unwrap();
+        assert_eq!(r.draw(&mut Vec::new()).unwrap(), 0);
+        for c in ['\x1b', '\u{85}', '\u{202e}', '\u{301}', '界', '😀'] {
+            assert!(!single_cell(c), "{c:?}");
+        }
+        let mut escaped = String::new();
+        visible_chars("Привет — I’m \x1b[2J", |c| escaped.push(c));
+        assert_eq!(escaped, "Привет — I’m \\u{1b}[2J");
+    }
+
+    #[test]
+    fn full_clear_emits_only_nondefault_cells_and_styled_blanks() {
+        let mut r = Screen::new(120, 40).unwrap();
+        let mut wire = Vec::new();
+        assert_eq!(r.draw(&mut wire).unwrap(), 4800);
+        assert_eq!(wire, b"\x1b[0m\x1b[2J\x1b[0m");
+        r.put_char(4, 4, 'Ж', Style::Normal);
+        r.cursor_at(2, 3);
+        r.paint(10, 6, "abc", Style::Accent);
+        r.invalidate();
+        wire.clear();
+        assert_eq!(r.draw(&mut wire).unwrap(), 4800);
+        let text = std::str::from_utf8(&wire).unwrap();
+        assert!(text.contains("\x1b[3;4H\x1b[0;7m "));
+        assert!(text.contains("\x1b[5;5H\x1b[0mЖ"));
+        assert!(text.contains("\x1b[11;7H\x1b[0;1;36mabc"));
+        assert!(wire.len() < 100);
+        wire.clear();
+        assert_eq!(r.draw(&mut wire).unwrap(), 0);
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn unchanged_frame_is_silent_and_changes_are_grouped() {
+        let mut r = Screen::new(12, 3).unwrap();
+        let mut wire = Vec::new();
+        assert_eq!(r.draw(&mut wire).unwrap(), 36);
+        wire.clear();
+        assert_eq!(r.draw(&mut wire).unwrap(), 0);
+        assert!(wire.is_empty());
+        r.paint(1, 2, "abc", Style::Accent);
+        assert_eq!(r.draw(&mut wire).unwrap(), 3);
+        assert_eq!(wire, b"\x1b[2;3H\x1b[0;1;36mabc\x1b[0m");
+        wire.clear();
+        r.paint(1, 2, "abc", Style::Warning);
+        assert_eq!(r.draw(&mut wire).unwrap(), 3);
+        assert_eq!(wire, b"\x1b[2;3H\x1b[0;33mabc\x1b[0m");
+    }
+
+    #[test]
+    fn clipping_and_clearing_have_no_cross_row_writes() {
+        let mut r = Screen::new(12, 3).unwrap();
+        r.paint(0, 10, "abcdef", Style::Normal);
+        r.paint(1, 0, "\x1bЖ\n", Style::Muted);
+        r.paint(3, 0, "outside", Style::Accent);
+        assert_eq!(&r.glyphs[..12], b"          ab");
+        assert_eq!(&r.glyphs[12..24], b"???         ");
+        assert_eq!(&r.glyphs[24..36], b"            ");
+        r.draw(&mut Vec::new()).unwrap();
+        r.clear();
+        let mut wire = Vec::new();
+        assert_eq!(r.draw(&mut wire).unwrap(), 5);
+        assert_eq!(wire, b"\x1b[1;11H\x1b[0m  \x1b[2;1H   \x1b[0m");
+    }
+
+    #[test]
+    fn resize_and_write_error_invalidate_previous_snapshot() {
+        struct Fail;
+        impl Write for Fail {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken output"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut r = Screen::new(12, 3).unwrap();
+        r.draw(&mut Vec::new()).unwrap();
+        r.paint(0, 0, "x", Style::Normal);
+        assert!(r.draw(&mut Fail).is_err());
+        let mut wire = Vec::new();
+        assert_eq!(r.draw(&mut wire).unwrap(), 36);
+        assert!(wire.starts_with(b"\x1b[0m\x1b[2J"));
+        assert!(r.resize(0, 3).is_err());
+        assert_eq!(r.size(), (12, 3));
+        r.resize(20, 4).unwrap();
+        assert_eq!(r.draw(&mut Vec::new()).unwrap(), 80);
+    }
+
+    #[test]
+    fn first_cell_comparison_and_explicit_invalidation() {
+        let mut screen = Screen::new(12, 3).unwrap();
+        screen.paint(0, 0, "x", Style::Normal);
+        screen.draw(&mut Vec::new()).unwrap();
+        assert_eq!(screen.draw(&mut Vec::new()).unwrap(), 0);
+        screen.paint(0, 0, "y", Style::Normal);
+        let mut out = Vec::new();
+        assert_eq!(screen.draw(&mut out).unwrap(), 1);
+        assert_eq!(out, b"\x1b[1;1H\x1b[0my\x1b[0m");
+        screen.invalidate();
+        assert_eq!(screen.draw(&mut Vec::new()).unwrap(), 36);
+        assert_eq!(screen.draw(&mut Vec::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn interrupted_output_cannot_leave_snapshot_valid() {
+        struct Panic;
+        impl Write for Panic {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("interrupted flush");
+            }
+        }
+        let mut screen = Screen::new(12, 3).unwrap();
+        screen.draw(&mut Vec::new()).unwrap();
+        screen.paint(0, 0, "x", Style::Accent);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = screen.draw(&mut Panic);
+            }))
+            .is_err()
+        );
+        assert_eq!(screen.draw(&mut Vec::new()).unwrap(), 36);
+        assert_eq!(screen.draw(&mut Vec::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn direct_projection_matches_ring_and_preserves_chrome() {
+        use crate::{
+            journal::{Event, Kind},
+            transcript::Transcript,
+            viewport::Viewport,
+        };
+        for height in [3, 5, 24] {
+            let width = 24;
+            let mut s = Screen::new(width, height).unwrap();
+            let mut transcript = Transcript::default();
+            let mut oracle = Viewport::new(width, height - 2).unwrap();
+            s.paint(0, 0, "HEADER", Style::Accent);
+            s.paint(height - 1, 0, "FOOTER", Style::Muted);
+            s.draw(&mut Vec::new()).unwrap();
+            let n = s.cells();
+            let old = s.glyphs[n..].to_vec();
+            for (sequence, (kind, text)) in [
+                (Kind::TurnStarted, "A long prompt wraps across several rows"),
+                (Kind::TextDelta, "first"),
+                (Kind::TextDelta, " second\x1b[2J Ж"),
+                (Kind::ToolRequested, "mock.echo: {}"),
+                (Kind::ToolDenied, ""),
+                (Kind::TextDelta, "result"),
+                (Kind::TurnCompleted, ""),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                transcript.push(&mut s, kind, text);
+                oracle.push(Event {
+                    sequence: sequence as u64,
+                    timestamp_ms: 0,
+                    kind,
+                    text,
+                });
+                let expected: Vec<_> = oracle.lines().collect();
+                for (i, row) in s.glyphs[width..n - width].chunks_exact(width).enumerate() {
+                    let actual = std::str::from_utf8(row).unwrap().trim_end();
+                    assert_eq!(actual, expected.get(i).copied().unwrap_or(""));
+                }
+                assert_eq!(&s.glyphs[..6], b"HEADER");
+                assert_eq!(&s.glyphs[n - width..n - width + 6], b"FOOTER");
+                assert_eq!(&s.glyphs[n..], old.as_slice());
+            }
+            s.draw(&mut Vec::new()).unwrap();
+            assert_eq!(s.draw(&mut Vec::new()).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn markdown_source_is_highlighted_without_removing_markers_or_code() {
+        use crate::{journal::Kind, transcript::Transcript};
+        let mut screen = Screen::new(40, 12).unwrap();
+        let mut transcript = Transcript::default();
+        transcript.push(
+            &mut screen,
+            Kind::TextDelta,
+            "# Heading\n- item\n\x60\x60\x60rust\nlet n = 1;\n# literal\n\x60\x60\x60\nplain\n",
+        );
+        transcript.push(&mut screen, Kind::TurnCompleted, "");
+        let rows: Vec<_> = screen.glyphs[..screen.cells()]
+            .as_chunks::<40>()
+            .0
+            .iter()
+            .map(|r| std::str::from_utf8(r).unwrap().trim_end())
+            .collect();
+        assert_eq!(
+            &rows[1..9],
+            [
+                "Agent: # Heading",
+                "- item",
+                "\x60\x60\x60rust",
+                "let n = 1;",
+                "# literal",
+                "\x60\x60\x60",
+                "plain",
+                "+ Completed"
+            ]
+        );
+        for (row, col, style) in [
+            (1, 7, Style::Heading),
+            (2, 0, Style::Muted),
+            (2, 2, Style::Normal),
+            (3, 0, Style::Code),
+            (4, 0, Style::Code),
+            (5, 0, Style::Code),
+            (6, 2, Style::Code),
+            (7, 0, Style::Normal),
+            (8, 0, Style::Success),
+        ] {
+            assert!(
+                screen.style_at(row, col) == style as u8,
+                "row {row} col {col}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_projection_is_independent_of_stream_chunk_boundaries() {
+        use crate::{journal::Kind, transcript::Transcript};
+        let text = "# heading with wrapping\n- list\n\x60\x60\x60rust\nlet a = 1;\n# literal\n\x60\x60\x60\nnormal \x1b[2J Ж\n";
+        for (width, height) in [(12, 3), (12, 8), (40, 24)] {
+            let mut whole = Screen::new(width, height).unwrap();
+            let mut state = Transcript::default();
+            state.push(&mut whole, Kind::TextDelta, text);
+            state.push(&mut whole, Kind::TurnCompleted, "");
+            for cut in 0..=text.len() {
+                if !text.is_char_boundary(cut) {
+                    continue;
+                }
+                let mut split = Screen::new(width, height).unwrap();
+                let mut state = Transcript::default();
+                state.push(&mut split, Kind::TextDelta, &text[..cut]);
+                state.push(&mut split, Kind::TextDelta, &text[cut..]);
+                state.push(&mut split, Kind::TurnCompleted, "");
+                assert_eq!(whole.glyphs, split.glyphs, "cut {cut}, {width}x{height}");
+                assert!(
+                    whole.styles == split.styles,
+                    "style cut {cut}, {width}x{height}"
+                );
+            }
+            let mut split = Screen::new(width, height).unwrap();
+            let mut state = Transcript::default();
+            for c in text.chars() {
+                state.push(&mut split, Kind::TextDelta, c.encode_utf8(&mut [0; 4]));
+            }
+            state.push(&mut split, Kind::TurnCompleted, "");
+            assert_eq!(whole.glyphs, split.glyphs);
+            assert!(whole.styles == split.styles);
+        }
+    }
+
+    #[test]
+    fn tool_payload_remains_literal_and_fence_state_does_not_cross_events() {
+        use crate::{journal::Kind, transcript::Transcript};
+        let mut screen = Screen::new(80, 8).unwrap();
+        let mut state = Transcript::default();
+        state.push(&mut screen, Kind::TextDelta, "\x60\x60\x60\ncode");
+        state.push(&mut screen, Kind::ToolRequested, "# tool\n\x1b[2J");
+        state.push(&mut screen, Kind::TextDelta, "plain");
+        let rows: Vec<_> = screen.glyphs[..screen.cells()]
+            .as_chunks::<80>()
+            .0
+            .iter()
+            .map(|r| std::str::from_utf8(r).unwrap().trim_end())
+            .collect();
+        assert_eq!(
+            &rows[1..5],
+            [
+                "Agent: \x60\x60\x60",
+                "code",
+                "? Tool: # tool\\n\\u{1b}[2J",
+                "Agent: plain"
+            ]
+        );
+        assert!(screen.style_at(3, 8) == Style::Warning as u8);
+        assert!(screen.style_at(4, 7) == Style::Normal as u8);
+    }
+    #[test]
+    fn packed_styles_odd_width_preserve_neighbors_and_row_scroll() {
+        let mut s = Screen::new(13, 5).unwrap();
+        assert_eq!(s.glyphs.capacity(), 130);
+        assert_eq!(s.styles.capacity(), 70);
+        s.paint(1, 0, "a", Style::Accent);
+        s.paint(1, 1, "b", Style::Warning);
+        s.paint(2, 12, "c", Style::Code);
+        s.paint(3, 0, "d", Style::Success);
+        s.cursor_at(1, 1);
+        assert_eq!(s.style_at(1, 0), Style::Accent as u8);
+        assert_eq!(s.style_at(1, 1), Style::Cursor as u8);
+        s.draw(&mut Vec::new()).unwrap();
+        let old = s.styles[s.styles.len() / 2..].to_vec();
+        s.scroll_rows(1, 4);
+        assert_eq!(s.style_at(1, 12), Style::Code as u8);
+        assert_eq!(s.style_at(2, 0), Style::Success as u8);
+        assert_eq!(s.style_at(3, 0), Style::Normal as u8);
+        assert_eq!(&s.styles[s.styles.len() / 2..], old.as_slice());
+        s.clear_row(1);
+        assert_eq!(s.style_at(1, 12), Style::Normal as u8);
+        assert_eq!(s.style_at(2, 0), Style::Success as u8);
+        s.draw(&mut Vec::new()).unwrap();
+        assert_eq!(s.draw(&mut Vec::new()).unwrap(), 0);
+    }
+    #[test]
+    fn right_region_scroll_preserves_left_panel_and_previous_plane() {
+        let mut s = Screen::new(89, 14).unwrap();
+        for row in 1..10 {
+            s.paint(row, 0, "Sessions", Style::Accent);
+            s.paint(row, 30, "Conversation", Style::Normal);
+        }
+        s.paint(2, 88, "X", Style::Code);
+        s.draw(&mut Vec::new()).unwrap();
+        let old = s.styles[s.styles.len() / 2..].to_vec();
+        let glyphs = s.glyphs[s.glyphs.len() / 2..].to_vec();
+        s.scroll_region(1, 10, 30, 89);
+        for row in 1..10 {
+            assert_eq!(s.style_at(row, 0), Style::Accent as u8);
+            assert_eq!(&s.glyphs[row * 89..row * 89 + 8], b"Sessions");
+        }
+        assert_eq!(s.style_at(1, 88), Style::Code as u8);
+        assert_eq!(s.glyphs[89 + 88], b'X');
+        assert_eq!(s.style_at(9, 88), Style::Normal as u8);
+        assert_eq!(&s.styles[s.styles.len() / 2..], old.as_slice());
+        assert_eq!(&s.glyphs[s.glyphs.len() / 2..], glyphs.as_slice());
+    }
+    #[test]
+    fn neutral_heading_and_selection_do_not_expand_packed_matrix() {
+        let mut s = Screen::new(120, 40).unwrap();
+        assert_eq!(s.glyphs.capacity() + s.styles.capacity(), 14400);
+        s.draw(&mut Vec::new()).unwrap();
+        s.paint(1, 2, "Heading", Style::Heading);
+        s.paint(2, 2, "Choice", Style::Selected);
+        let mut out = Vec::new();
+        s.draw(&mut out).unwrap();
+        assert!(out.windows(6).any(|w| w == b"\x1b[0;1m"));
+        assert!(out.windows(6).any(|w| w == b"\x1b[0;7m"));
+        assert_eq!(s.draw(&mut Vec::new()).unwrap(), 0);
+    }
+    #[test]
+    fn compact_markdown_styles_and_literal_fallback() {
+        use crate::{
+            journal::Kind,
+            transcript::{Detail, Transcript},
+        };
+        let mut screen = Screen::new(40, 24).unwrap();
+        let mut t = Transcript::default();
+        let source = "# Heading\nUse \x60x + 1\x60 here.\n* item\n12. ordered\n> quotation\n\x60\x60\x60rust\n    let n = 1;\n\x60\x60\x60\n#not-heading\nunmatched \x60tick\n\x60\x60\x60\x60\n";
+        t.push_detail(
+            &mut screen,
+            (23, 40),
+            Kind::TextDelta,
+            source,
+            Detail::Compact,
+        );
+        t.finish(&mut screen, (1, 23, 0, 40), Detail::Compact);
+        let rows = screen.glyphs[..screen.cells()].as_chunks::<40>().0;
+        let row = |i: usize| std::str::from_utf8(&rows[i]).unwrap().trim_end();
+        assert_eq!((row(1), row(2)), ("Heading", "Use x + 1 here."));
+        assert_eq!(
+            (row(3), row(4), row(5)),
+            ("- item", "12. ordered", "| quotation")
+        );
+        assert_eq!(
+            (row(6), row(7), row(8)),
+            ("Code | rust", "  |     let n = 1;", "#not-heading")
+        );
+        assert_eq!(row(9), "unmatched \x60tick");
+        assert_eq!(row(10), "\x60\x60\x60\x60");
+        for col in 0..7 {
+            assert_eq!(screen.style_at(1, col), Style::Heading as u8);
+        }
+        for col in 4..9 {
+            assert_eq!(screen.style_at(2, col), Style::InlineCode as u8);
+        }
+        assert_eq!(screen.style_at(2, 9), Style::Normal as u8);
+        assert_eq!(screen.style_at(5, 0), Style::Muted as u8);
+        assert_eq!(screen.style_at(7, 2), Style::Muted as u8);
+        assert_eq!(screen.style_at(7, 8), Style::Code as u8);
+        let mut wire = Vec::new();
+        screen.draw(&mut wire).unwrap();
+        assert!(wire.windows(6).any(|w| w == b"\x1b[0;4m"));
+    }
+
+    #[test]
+    fn compact_wrapped_lists_quotes_and_code_keep_guides() {
+        use crate::{
+            journal::Kind,
+            transcript::{Detail, Transcript},
+        };
+        let mut screen = Screen::new(16, 16).unwrap();
+        let mut t = Transcript::default();
+        t.push_detail(&mut screen,(15,16),Kind::TextDelta,"12. first second third\n> first second third\n\x60\x60\x60\nabcdefghijklmnopqr\n\n\x60\x60\x60\nlast",Detail::Compact);
+        t.finish(&mut screen, (1, 15, 0, 16), Detail::Compact);
+        let rows = screen.glyphs[..screen.cells()].as_chunks::<16>().0;
+        let row = |i: usize| std::str::from_utf8(&rows[i]).unwrap().trim_end();
+        assert_eq!(row(1), "12. first second");
+        assert_eq!(row(2), "    third");
+        assert_eq!(row(3), "| first second");
+        assert_eq!(row(4), "| third");
+        assert_eq!(row(5), "Code");
+        assert_eq!(row(6), "  | abcdefghijkl");
+        assert_eq!(row(7), "  | mnopqr");
+        assert_eq!(row(8), "  |");
+        assert_eq!(row(9), "last");
+    }
+    #[test]
+    fn quiet_transcript_preserves_role_and_abnormal_outcomes() {
+        use crate::{
+            journal::Kind,
+            transcript::{Detail, Transcript},
+        };
+        let mut screen = Screen::new(40, 24).unwrap();
+        let mut t = Transcript::default();
+        for (kind, text) in [
+            (Kind::TurnStarted, "Review this"),
+            (Kind::TextDelta, "Answer"),
+            (Kind::TextDelta, " here."),
+            (Kind::TurnCompleted, ""),
+            (Kind::TurnStarted, "Try again"),
+            (Kind::TextDelta, "Partial"),
+            (Kind::TurnFailed, "network lost"),
+        ] {
+            t.push_detail(&mut screen, (23, 40), kind, text, Detail::Compact);
+        }
+        let rows = screen.glyphs[..screen.cells()].as_chunks::<40>().0;
+        let row = |i: usize| std::str::from_utf8(&rows[i]).unwrap().trim_end();
+        assert_eq!(row(1), "> Review this");
+        assert_eq!(row(2), "");
+        assert_eq!(row(3), "Answer here.");
+        assert_eq!(row(4), "");
+        assert_eq!(row(5), "> Try again");
+        assert_eq!(row(6), "");
+        assert_eq!(row(7), "Partial");
+        assert!(row(8).contains("Failed"));
+        assert!(row(8).contains("network lost"));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.windows(11).any(|s| s == b"+ Completed"))
+        );
+        assert_eq!(screen.style_at(1, 0), Style::SentArrow as u8);
+        for col in 1..13 {
+            assert_eq!(screen.style_at(1, col), Style::Heading as u8);
+        }
+        assert_eq!(screen.style_at(3, 0), Style::Normal as u8);
+        assert_eq!(screen.style_at(8, 0), Style::Warning as u8);
+    }
+
+    #[test]
+    fn divider_cells_are_bounded_and_do_not_expand_packed_planes() {
+        let mut screen = Screen::new(120, 40).unwrap();
+        screen.horizontal_rule(35, 2, 118);
+        screen.vertical_rule(30, 0, 35);
+        assert_eq!(screen.glyphs.capacity() + screen.styles.capacity(), 14400);
+        for col in 2..118 {
+            assert_eq!(screen.glyphs[35 * 120 + col], b'-');
+            assert_eq!(screen.style_at(35, col), Style::Divider as u8);
+        }
+        for row in 0..35 {
+            assert_eq!(screen.glyphs[row * 120 + 30], b'|');
+            assert_eq!(screen.style_at(row, 30), Style::Divider as u8);
+        }
+        assert_eq!(screen.glyphs[35 * 120], b' ');
+        assert_eq!(screen.glyphs[36 * 120 + 30], b' ');
+        let mut wire = Vec::new();
+        screen.draw(&mut wire).unwrap();
+        assert!(wire.windows(6).any(|w| w == b"\x1b[0;2m"));
+        assert_eq!(screen.draw(&mut Vec::new()).unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod swar_ab {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn next(seed: &mut u64) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (*seed >> 32) as usize
+    }
+
+    fn emit_variants(a: &mut Screen, b: &mut Screen, wire: &mut [Vec<u8>; 2]) {
+        for w in wire.iter_mut() {
+            w.clear();
+        }
+        assert_eq!(
+            a.draw_variant::<false>(&mut wire[0]).unwrap(),
+            b.draw_variant::<true>(&mut wire[1]).unwrap()
+        );
+        assert_eq!(wire[0], wire[1]);
+        assert_eq!(a.glyphs, b.glyphs);
+        assert_eq!(a.styles, b.styles);
+        assert_eq!(a.unicode, b.unicode);
+    }
+
+    #[test]
+    fn swar_matches_scalar_all_widths_and_mixed_frames() {
+        let mut seed = 0x65ef4359;
+        // Exact diff oracle at every supported width and cell boundary,
+        // including the saved first cell, odd padding and style-only changes.
+        for width in 12..=240 {
+            let mut a = Screen::new(width, 3).unwrap();
+            let mut b = Screen::new(width, 3).unwrap();
+            let mut wire = std::array::from_fn(|_| Vec::new());
+            emit_variants(&mut a, &mut b, &mut wire);
+            for col in 0..width {
+                for r in [&mut a, &mut b] {
+                    r.put_ascii(0, col, b'x', Style::Normal);
+                    r.cursor_at(1, col);
+                }
+                emit_variants(&mut a, &mut b, &mut wire);
+                for r in [&mut a, &mut b] {
+                    r.put_ascii(0, col, b' ', Style::Normal);
+                    r.put_ascii(1, col, b' ', Style::Normal);
+                }
+                emit_variants(&mut a, &mut b, &mut wire);
+            }
+        }
+        for (width, rows) in [
+            (12, 3),
+            (13, 5),
+            (40, 12),
+            (80, 24),
+            (119, 39),
+            (120, 40),
+            (239, 79),
+            (240, 80),
+        ] {
+            let mut a = Screen::new(width, rows).unwrap();
+            let mut b = Screen::new(width, rows).unwrap();
+            let mut wire = std::array::from_fn(|_| Vec::new());
+            emit_variants(&mut a, &mut b, &mut wire);
+            for step in 0..160 {
+                let row = next(&mut seed) % rows;
+                let col = next(&mut seed) % width;
+                let style = [
+                    Style::Normal,
+                    Style::Cursor,
+                    Style::Muted,
+                    Style::Warning,
+                    Style::DraftArrow,
+                    Style::Heading,
+                    Style::Code,
+                ][next(&mut seed) % 7];
+                let ch = b" x>Z"[next(&mut seed) % 4];
+                for r in [&mut a, &mut b] {
+                    if step % 11 == 0 {
+                        r.invalidate();
+                    }
+                    if step % 17 == 0 {
+                        r.clear();
+                    }
+                    if step % 19 == 0 {
+                        r.scroll_rows(0, rows);
+                    }
+                    r.put_ascii(row, col, ch, style);
+                    r.put_ascii(0, 0, ch, style);
+                    if step >= 80 && step % 3 == 0 {
+                        r.put_char(row, col, if step % 2 == 0 { 'Ж' } else { 'é' }, style);
+                    }
+                }
+                emit_variants(&mut a, &mut b, &mut wire);
+            }
+        }
+    }
+
+    fn bench<const DIFF: bool>(
+        width: usize,
+        rows: usize,
+        case: usize,
+        iters: usize,
+    ) -> (u128, usize) {
+        let mut r = Screen::new(width, rows).unwrap();
+        let mut wire = Vec::with_capacity(width * rows * 16 + 1024);
+        let full = case < 2;
+        if case == 1 || case == 3 {
+            for row in 0..rows {
+                r.paint(row, 0, &"x".repeat(width), Style::Normal);
+            }
+        } else {
+            r.paint(0, 4, "ovvu session", Style::Heading);
+            r.paint(rows - 4, 4, ">", Style::DraftArrow);
+            r.cursor_at(rows - 4, 6);
+            r.paint(rows - 1, 4, "Claude / mock", Style::Muted);
+            r.paint(rows - 1, width - 17, "Ctrl+P Commands", Style::Muted);
+        }
+        r.draw_variant::<DIFF>(&mut wire).unwrap();
+        let capacity = wire.capacity();
+        let mut bytes = 0;
+        let start = Instant::now();
+        for i in 0..iters {
+            if full {
+                r.invalidate();
+            } else if case == 2 {
+                let byte = if i % 2 == 0 { b'x' } else { b'y' };
+                r.put_ascii(0, 6, byte, Style::Heading);
+                r.put_ascii(rows - 4, 8, byte, Style::Muted);
+                r.put_ascii(rows - 1, width - 5, byte, Style::Muted);
+            } else if case == 3 {
+                let n = r.cells();
+                r.glyphs[..n].fill(if i % 2 == 0 { b'y' } else { b'x' });
+            }
+            wire.clear();
+            black_box(r.draw_variant::<DIFF>(&mut wire).unwrap());
+            bytes += black_box(wire.len());
+            black_box(&wire);
+        }
+        let elapsed = start.elapsed().as_nanos();
+        assert_eq!(wire.capacity(), capacity);
+        (elapsed, bytes)
+    }
+
+    #[test]
+    #[ignore = "matched SWAR/GEN79 scalar full and incremental render cost"]
+    fn screen_swar_ab() {
+        const ITERS: usize = 2000;
+        for (width, rows) in [(80, 24), (119, 39), (120, 40), (240, 80)] {
+            for (case, name) in [
+                "full_sparse",
+                "full_dense",
+                "diff_sparse",
+                "diff_dense",
+                "unchanged",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for round in 0..6 {
+                    let mut expected = None;
+                    for k in 0..2 {
+                        let variant = (round + k) % 2;
+                        let (ns, bytes) = if variant == 0 {
+                            bench::<false>(width, rows, case, ITERS)
+                        } else {
+                            bench::<true>(width, rows, case, ITERS)
+                        };
+                        if let Some(b) = expected {
+                            assert_eq!(bytes, b);
+                        } else {
+                            expected = Some(bytes);
+                        }
+                        println!(
+                            "swar width={width} rows={rows} case={name} round={round} variant={variant} iters={ITERS} ns={ns} bytes={bytes}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

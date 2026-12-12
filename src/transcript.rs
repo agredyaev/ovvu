@@ -1,0 +1,1063 @@
+//! Direct transcript projection into the desired screen plane. Only a bounded
+//! current-token scratch, no retained transcript or paragraph. Streaming
+//! Markdown source highlighting, not a CommonMark parser.
+use crate::{
+    journal::Kind,
+    matrix::{MAX_ROWS, MAX_WIDTH, Screen, Style, visible_chars},
+    viewport::{ascii_bytes, label},
+};
+
+// The column may equal width at a pending wrap. Keep the limits tied to
+// the actual matrix bounds, not a second independently configured geometry.
+const _: () = assert!(MAX_WIDTH <= u8::MAX as usize);
+const _: () = assert!(MAX_ROWS <= u8::MAX as usize);
+
+/// Logical line and stream continuation are a single state. Outside is used
+/// between nonadjacent delta events. Fence transitions preserve source markers.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Line {
+    #[default]
+    Outside,
+    Start,
+    Tick1,
+    Tick2,
+    Heading,
+    Body,
+    OpenFence,
+    CodeStart,
+    CodeTick1,
+    CodeTick2,
+    CodeBody,
+    CloseFence,
+    ToolRequest,
+    ToolAllowed,
+    List,
+    List3,
+    List4,
+    List5,
+    Quote,
+    Plain,
+    PromptEnd,
+}
+
+impl Line {
+    fn newline(self) -> Self {
+        match self {
+            Self::OpenFence
+            | Self::CodeStart
+            | Self::CodeTick1
+            | Self::CodeTick2
+            | Self::CodeBody => Self::CodeStart,
+            _ => Self::Start,
+        }
+    }
+
+    fn highlight(&mut self, b: u8) -> Style {
+        use Line::*;
+        let (next, style) = match *self {
+            Start if b == b'\x60' => (Tick1, Style::Code),
+            Tick1 if b == b'\x60' => (Tick2, Style::Code),
+            Tick2 if b == b'\x60' => (OpenFence, Style::Code),
+            CodeStart if b == b'\x60' => (CodeTick1, Style::Code),
+            CodeTick1 if b == b'\x60' => (CodeTick2, Style::Code),
+            CodeTick2 if b == b'\x60' => (CloseFence, Style::Code),
+            Start if b == b'#' => (Heading, Style::Heading),
+            Start if matches!(b, b'-' | b'*' | b'>') => (Body, Style::Muted),
+            Heading => (Heading, Style::Heading),
+            OpenFence => (OpenFence, Style::Code),
+            CloseFence => (CloseFence, Style::Code),
+            CodeStart | CodeTick1 | CodeTick2 | CodeBody => (CodeBody, Style::Code),
+            _ => (Body, Style::Normal),
+        };
+        *self = next;
+        style
+    }
+}
+
+/// Presentation policy belongs to the view, never to the journal or authority.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Detail {
+    #[default]
+    Full,
+    Compact,
+}
+
+pub struct Transcript {
+    row: u8,
+    col: u8,
+    state: Line,
+    word: [u8; 64],
+    len: u8,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            row: 0,
+            col: 0,
+            state: Line::Outside,
+            word: [0; 64],
+            len: 0,
+        }
+    }
+}
+
+// Static projection targets share one wrapping/label/Markdown implementation.
+// No trait object, extra screen or retained transcript.
+trait Target {
+    fn edge(&self) -> usize;
+    fn advance(&mut self, row: u8) -> u8;
+    fn put(&mut self, row: u8, col: u8, byte: u8, style: Style);
+    fn put_char(&mut self, row: u8, col: u8, c: char, style: Style);
+}
+
+struct Live<'a> {
+    screen: &'a mut Screen,
+    top: usize,
+    bottom: usize,
+    left: usize,
+    edge: usize,
+}
+
+impl Target for Live<'_> {
+    fn edge(&self) -> usize {
+        self.edge
+    }
+    fn advance(&mut self, row: u8) -> u8 {
+        if row == 0 {
+            self.top as u8
+        } else if usize::from(row) >= self.bottom - 1 {
+            if self.left == 0 {
+                self.screen.scroll_left(self.top, self.bottom, self.edge);
+            } else {
+                self.screen
+                    .scroll_region(self.top, self.bottom, self.left, self.left + self.edge);
+            }
+            (self.bottom - 1) as u8
+        } else {
+            row + 1
+        }
+    }
+    fn put(&mut self, row: u8, col: u8, byte: u8, style: Style) {
+        self.screen
+            .put_ascii(usize::from(row), self.left + usize::from(col), byte, style);
+    }
+    fn put_char(&mut self, row: u8, col: u8, c: char, style: Style) {
+        self.screen
+            .put_char(usize::from(row), self.left + usize::from(col), c, style);
+    }
+}
+
+struct Window<'a> {
+    screen: &'a mut Screen,
+    top: usize,
+    bottom: usize,
+    left: usize,
+    edge: usize,
+    first: u64,
+    row: u64,
+}
+
+impl Target for Window<'_> {
+    fn edge(&self) -> usize {
+        self.edge
+    }
+    fn advance(&mut self, _: u8) -> u8 {
+        self.row = self.row.saturating_add(1);
+        1 // nonzero marks that a logical line exists
+    }
+    fn put(&mut self, _: u8, col: u8, byte: u8, style: Style) {
+        if let Some(offset) = self.row.checked_sub(self.first)
+            && offset < (self.bottom - self.top) as u64
+        {
+            self.screen.put_ascii(
+                offset as usize + self.top,
+                self.left + usize::from(col),
+                byte,
+                style,
+            );
+        }
+    }
+    fn put_char(&mut self, _: u8, col: u8, c: char, style: Style) {
+        if let Some(offset) = self.row.checked_sub(self.first)
+            && offset < (self.bottom - self.top) as u64
+        {
+            self.screen.put_char(
+                offset as usize + self.top,
+                self.left + usize::from(col),
+                c,
+                style,
+            );
+        }
+    }
+}
+
+fn check_region(screen: &Screen, top: usize, bottom: usize, left: usize, edge: usize) {
+    assert!(top >= 1 && top < bottom && bottom < screen.size().1);
+    assert!(
+        edge >= 12
+            && left.is_multiple_of(2)
+            && left + edge <= screen.size().0
+            && (left + edge == screen.size().0 || edge.is_multiple_of(2))
+    );
+}
+
+/// A transient row-window projection. One-based first row, or u64::MAX
+/// for a count-only pass. Does not scroll or retain rows outside the window.
+/// The caller clears the desired region before a painting pass.
+pub struct HistoryPage<'a> {
+    transcript: Transcript,
+    window: Window<'a>,
+}
+
+impl<'a> HistoryPage<'a> {
+    pub fn new(screen: &'a mut Screen, bottom: usize, edge: usize, first: u64) -> Self {
+        Self::new_region(screen, (1, bottom, 0, edge), first)
+    }
+
+    pub fn new_region(
+        screen: &'a mut Screen,
+        region: (usize, usize, usize, usize),
+        first: u64,
+    ) -> Self {
+        let (top, bottom, left, edge) = region;
+        check_region(screen, top, bottom, left, edge);
+        assert!(first != 0);
+        Self {
+            transcript: Transcript::default(),
+            window: Window {
+                screen,
+                top,
+                bottom,
+                left,
+                edge,
+                first,
+                row: 0,
+            },
+        }
+    }
+
+    pub fn push(&mut self, kind: Kind, text: &str) {
+        self.push_detail(kind, text, Detail::Full);
+    }
+
+    pub fn push_detail(&mut self, kind: Kind, text: &str, detail: Detail) {
+        self.transcript
+            .push_to(&mut self.window, kind, text, detail);
+    }
+
+    pub fn finish(&mut self, detail: Detail) {
+        self.transcript.finish_token(&mut self.window, detail);
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.window.row
+    }
+}
+
+impl Transcript {
+    fn next_row(&mut self, target: &mut impl Target) {
+        self.row = target.advance(self.row);
+        self.col = 0;
+    }
+
+    fn byte(&mut self, target: &mut impl Target, byte: u8, style: Style) {
+        if self.row == 0 || usize::from(self.col) == target.edge() {
+            self.next_row(target);
+        }
+        target.put(self.row, self.col, byte, style);
+        self.col += 1;
+    }
+
+    fn scalar(&mut self, target: &mut impl Target, c: char, style: Style) {
+        if c.is_ascii() {
+            self.byte(target, c as u8, style);
+            return;
+        }
+        if self.row == 0 || usize::from(self.col) == target.edge() {
+            self.next_row(target);
+        }
+        target.put_char(self.row, self.col, c, style);
+        self.col += 1;
+    }
+
+    fn literal(&mut self, target: &mut impl Target, text: &str, style: Style) {
+        ascii_bytes(text, |b| self.byte(target, b, style));
+    }
+
+    // The compact grammar is intentionally bounded, not CommonMark. A
+    // pending token doubles as lookahead for block prefixes and inline code.
+    fn indent(&self) -> usize {
+        match self.state {
+            Line::List | Line::Quote => 2,
+            Line::List3 => 3,
+            Line::List4 => 4,
+            Line::List5 => 5,
+            _ => 0,
+        }
+    }
+
+    fn wrap_indent(&mut self, target: &mut impl Target) {
+        self.next_row(target);
+        if self.state == Line::Quote {
+            self.literal(target, "| ", Style::Muted);
+        } else {
+            self.literal(target, &"     "[..self.indent()], Style::Normal);
+        }
+    }
+
+    fn compact_glyph(&mut self, target: &mut impl Target, c: char, style: Style) {
+        if usize::from(self.col) == target.edge() && self.indent() != 0 {
+            self.wrap_indent(target);
+        }
+        self.scalar(target, c, style);
+    }
+
+    fn code_glyph(&mut self, target: &mut impl Target, c: char) {
+        if usize::from(self.col) == target.edge() {
+            self.next_row(target);
+        }
+        if self.col == 0 {
+            self.literal(target, "  | ", Style::Muted);
+        }
+        self.scalar(target, c, Style::Code);
+    }
+
+    fn compact_style(&self) -> Style {
+        match self.state {
+            Line::Heading | Line::Plain => Style::Heading,
+            Line::Quote => Style::Muted,
+            Line::CodeStart | Line::CodeBody => Style::Code,
+            _ => Style::Normal,
+        }
+    }
+
+    fn fence_language(token: &[u8]) -> Option<&str> {
+        let lang = token.strip_prefix(b"\x60\x60\x60")?;
+        if lang.len() <= 32
+            && lang
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.'))
+        {
+            std::str::from_utf8(lang).ok()
+        } else {
+            None
+        }
+    }
+
+    // Only isolated single backticks participate. A doubled run is literal.
+    // No delimiter is removed before its matching nonempty span is known.
+    fn tick(bytes: &[u8], i: usize) -> bool {
+        bytes[i] == b'\x60'
+            && (i == 0 || !matches!(bytes[i - 1], b'\x60' | b'\\'))
+            && bytes.get(i + 1) != Some(&b'\x60')
+    }
+
+    fn pending_inline(&self) -> bool {
+        let token = &self.word[..usize::from(self.len)];
+        token
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Self::tick(token, *i))
+            .count()
+            % 2
+            == 1
+    }
+
+    fn finish_token(&mut self, target: &mut impl Target, detail: Detail) {
+        if self.state == Line::CodeStart && self.len == 3 && &self.word[..3] == b"\x60\x60\x60" {
+            self.len = 0;
+            self.state = Line::Start;
+        } else {
+            self.flush_word(target, detail);
+        }
+    }
+
+    fn flush_word(&mut self, target: &mut impl Target, detail: Detail) {
+        if self.len == 0 {
+            return;
+        }
+        debug_assert!(detail == Detail::Compact);
+        let len = usize::from(self.len);
+        let word = self.word;
+        let token = std::str::from_utf8(&word[..len]).expect("complete UTF-8 token");
+        if matches!(self.state, Line::CodeStart | Line::CodeBody) {
+            for c in token.chars() {
+                self.code_glyph(target, c);
+            }
+            self.state = Line::CodeBody;
+            self.len = 0;
+            return;
+        }
+        let indent = self.indent();
+        let cells = token.chars().count();
+        if self.col != 0
+            && usize::from(self.col) + cells > target.edge()
+            && cells + indent <= target.edge()
+        {
+            self.wrap_indent(target);
+        }
+        let style = self.compact_style();
+        let mut i = 0;
+        while i < len {
+            if self.state != Line::Plain
+                && Self::tick(&self.word[..len], i)
+                && let Some(end) = (i + 2..len).find(|&j| Self::tick(&self.word[..len], j))
+            {
+                for c in token[i + 1..end].chars() {
+                    self.compact_glyph(target, c, Style::InlineCode);
+                }
+                i = end + 1;
+            } else {
+                let c = token[i..].chars().next().expect("token scalar");
+                self.compact_glyph(target, c, style);
+                i += c.len_utf8();
+            }
+        }
+        if self.state == Line::Start {
+            self.state = Line::Body;
+        }
+        self.len = 0;
+    }
+
+    // A block prefix is recognized only before a source ASCII space.
+    // Unrecognized prefixes remain literal, including user-entered Markdown.
+    fn compact_prefix(&mut self, target: &mut impl Target) -> bool {
+        if self.state != Line::Start {
+            return false;
+        }
+        let token = &self.word[..usize::from(self.len)];
+        let next = match token {
+            [b'-' | b'*' | b'+'] => Line::List,
+            [b'>'] => Line::Quote,
+            _ if !token.is_empty() && token.len() <= 6 && token.iter().all(|b| *b == b'#') => {
+                Line::Heading
+            }
+            _ if (2..=4).contains(&token.len())
+                && token.last() == Some(&b'.')
+                && token[..token.len() - 1].iter().all(u8::is_ascii_digit) =>
+            {
+                match token.len() {
+                    2 => Line::List3,
+                    3 => Line::List4,
+                    _ => Line::List5,
+                }
+            }
+            _ => return false,
+        };
+        // A message label may precede the first source block; keep block
+        // content on its own row rather than merging it into the label.
+        if self.col != 0 {
+            self.next_row(target);
+        }
+        match next {
+            Line::List => self.literal(target, "- ", Style::Muted),
+            Line::Quote => self.literal(target, "| ", Style::Muted),
+            Line::List3 | Line::List4 | Line::List5 => {
+                for i in 0..usize::from(self.len) {
+                    self.byte(target, self.word[i], Style::Muted);
+                }
+                self.byte(target, b' ', Style::Muted);
+            }
+            _ => {}
+        }
+        self.state = next;
+        self.len = 0;
+        true
+    }
+
+    fn compact_byte(&mut self, target: &mut impl Target, b: u8) {
+        if self.state == Line::CodeStart {
+            if b == b'\x60' && self.len < 3 {
+                self.word[usize::from(self.len)] = b;
+                self.len += 1;
+                return;
+            }
+            // Only an exact three-backtick line is a supported closer.
+            self.flush_word(target, Detail::Compact);
+            self.state = Line::CodeBody;
+        }
+        if self.state == Line::CodeBody {
+            self.code_glyph(target, char::from(b));
+            return;
+        }
+        if b == b' ' && (self.state == Line::Plain || !self.pending_inline()) {
+            if self.compact_prefix(target) {
+                return;
+            }
+            self.flush_word(target, Detail::Compact);
+            if self.state == Line::Start {
+                self.state = Line::Body;
+            }
+            if usize::from(self.col) < target.edge() {
+                self.byte(target, b, self.compact_style());
+            }
+            return;
+        }
+        if usize::from(self.len) == self.word.len() {
+            self.flush_word(target, Detail::Compact);
+        }
+        self.word[usize::from(self.len)] = b;
+        self.len += 1;
+    }
+
+    fn compact_char(&mut self, target: &mut impl Target, c: char) {
+        if c.is_ascii() {
+            self.compact_byte(target, c as u8);
+            return;
+        }
+        if matches!(self.state, Line::CodeStart | Line::CodeBody) {
+            self.flush_word(target, Detail::Compact);
+            self.state = Line::CodeBody;
+            self.code_glyph(target, c);
+            return;
+        }
+        let mut bytes = [0; 4];
+        let s = c.encode_utf8(&mut bytes).as_bytes();
+        if usize::from(self.len) + s.len() > self.word.len() {
+            self.flush_word(target, Detail::Compact);
+        }
+        let start = usize::from(self.len);
+        self.word[start..start + s.len()].copy_from_slice(s);
+        self.len += s.len() as u8;
+    }
+
+    fn compact_newline(&mut self, target: &mut impl Target) {
+        if self.state == Line::Start
+            && let Some(lang) = Self::fence_language(&self.word[..usize::from(self.len)])
+        {
+            // Language length is bounded; read in place after writing the label.
+            let has_lang = !lang.is_empty();
+            if self.col != 0 {
+                self.next_row(target);
+            }
+            self.literal(target, "Code", Style::Muted);
+            if has_lang {
+                self.literal(target, " | ", Style::Muted);
+                for i in 3..usize::from(self.len) {
+                    self.byte(target, self.word[i], Style::Muted);
+                }
+            }
+            self.len = 0;
+            self.next_row(target);
+            self.state = Line::CodeStart;
+            return;
+        }
+        if self.state == Line::CodeStart && self.len == 3 && &self.word[..3] == b"\x60\x60\x60" {
+            self.len = 0;
+            self.state = Line::Start;
+            return;
+        }
+        self.flush_word(target, Detail::Compact);
+        if self.state == Line::CodeStart && self.col == 0 {
+            self.literal(target, "  | ", Style::Muted);
+        }
+        self.next_row(target);
+        self.state = match self.state {
+            Line::CodeStart | Line::CodeBody => Line::CodeStart,
+            Line::Plain => Line::Plain,
+            _ => Line::Start,
+        };
+    }
+
+    fn multiline(&mut self, target: &mut impl Target, text: &str, markdown: bool, detail: Detail) {
+        for part in text.split_inclusive('\n') {
+            let line = part.strip_suffix('\n');
+            if detail == Detail::Compact {
+                visible_chars(line.unwrap_or(part), |c| self.compact_char(target, c));
+            } else {
+                ascii_bytes(line.unwrap_or(part), |b| {
+                    let style = if markdown {
+                        self.state.highlight(b)
+                    } else {
+                        Style::Normal
+                    };
+                    self.byte(target, b, style);
+                });
+            }
+            if line.is_some() {
+                if detail == Detail::Compact {
+                    self.compact_newline(target);
+                } else {
+                    self.next_row(target);
+                    self.state = if markdown {
+                        self.state.newline()
+                    } else {
+                        Line::Body
+                    };
+                }
+            }
+        }
+    }
+
+    /// Finalize a read-only projection at end of a durable stream.
+    /// Call only when no subsequent adjacent delta will be supplied.
+    pub fn finish(
+        &mut self,
+        screen: &mut Screen,
+        region: (usize, usize, usize, usize),
+        detail: Detail,
+    ) {
+        let (top, bottom, left, edge) = region;
+        check_region(screen, top, bottom, left, edge);
+        self.finish_token(
+            &mut Live {
+                screen,
+                top,
+                bottom,
+                left,
+                edge,
+            },
+            detail,
+        );
+    }
+
+    /// Apply committed events in order. New transcript requires a cleared
+    /// desired plane; geometry must stay unchanged until a fresh replay.
+    pub fn push(&mut self, screen: &mut Screen, kind: Kind, text: &str) {
+        self.push_until(screen, screen.size().1 - 1, kind, text);
+    }
+
+    /// Bottom is exclusive, computed from the current layout. A changed
+    /// region requires a new projection from the journal.
+    pub fn push_until(&mut self, screen: &mut Screen, bottom: usize, kind: Kind, text: &str) {
+        self.push_region(screen, bottom, screen.size().0, kind, text);
+    }
+
+    /// Left-hand transcript; dimensions are derived by the caller, never retained.
+    pub fn push_region(
+        &mut self,
+        screen: &mut Screen,
+        bottom: usize,
+        edge: usize,
+        kind: Kind,
+        text: &str,
+    ) {
+        self.push_detail(screen, (bottom, edge), kind, text, Detail::Full);
+    }
+
+    pub fn push_detail(
+        &mut self,
+        screen: &mut Screen,
+        region: (usize, usize),
+        kind: Kind,
+        text: &str,
+        detail: Detail,
+    ) {
+        self.push_offset(screen, (1, region.0, 0, region.1), kind, text, detail);
+    }
+
+    pub fn push_offset(
+        &mut self,
+        screen: &mut Screen,
+        region: (usize, usize, usize, usize),
+        kind: Kind,
+        text: &str,
+        detail: Detail,
+    ) {
+        let (top, bottom, left, edge) = region;
+        check_region(screen, top, bottom, left, edge);
+        self.push_to(
+            &mut Live {
+                screen,
+                top,
+                bottom,
+                left,
+                edge,
+            },
+            kind,
+            text,
+            detail,
+        );
+    }
+
+    // Only the transcript is summarized, never the trusted approval surface.
+    // Avoid claiming success from an approved request or an opaque result.
+    fn compact_tool(&mut self, target: &mut impl Target, kind: Kind, text: &str) -> bool {
+        let (prefix, style, continued, next) = match kind {
+            Kind::ToolRequested => ("  > Tool: ", Style::Muted, false, Line::ToolRequest),
+            Kind::ToolApproved => (
+                "  allowed",
+                Style::Muted,
+                self.state == Line::ToolRequest,
+                Line::ToolAllowed,
+            ),
+            Kind::ToolDenied => (
+                "  denied",
+                Style::Warning,
+                self.state == Line::ToolRequest,
+                Line::Outside,
+            ),
+            Kind::ToolResult => (
+                "  result recorded",
+                Style::Muted,
+                self.state == Line::ToolAllowed,
+                Line::Outside,
+            ),
+            _ => return false,
+        };
+        // Keep status tokens intact on narrow terminals.
+        if self.row == 0
+            || (self.col != 0
+                && (!continued || usize::from(self.col) + prefix.len() > target.edge()))
+        {
+            self.next_row(target);
+        }
+        self.literal(target, prefix, style);
+        if kind == Kind::ToolRequested {
+            let name = text.split_once(": ").map(|(name, _)| name).unwrap_or("");
+            if !name.is_empty()
+                && name.len() <= 48
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                self.literal(target, name, Style::Normal);
+            } else {
+                self.literal(target, "(see details)", Style::Normal);
+            }
+        }
+        self.state = next;
+        true
+    }
+
+    fn push_to(&mut self, target: &mut impl Target, kind: Kind, text: &str, detail: Detail) {
+        // Adjacent deltas keep the bounded incomplete word. Every other
+        // committed event closes that word before new layout/labels.
+        if kind != Kind::TextDelta {
+            self.finish_token(target, detail);
+        }
+        if detail == Detail::Compact {
+            // Successful terminal state is represented by the idle composer.
+            // Keep nonempty terminal payloads and every abnormal outcome visible.
+            if kind == Kind::TurnCompleted && text.is_empty() {
+                self.state = Line::Outside;
+                return;
+            }
+            if self.compact_tool(target, kind, text) {
+                return;
+            }
+        }
+        if detail == Detail::Compact
+            && matches!(kind, Kind::TurnStarted | Kind::User)
+            && self.row != 0
+        {
+            if self.col != 0 {
+                self.next_row(target);
+            }
+            self.next_row(target);
+        }
+        if detail == Detail::Compact
+            && matches!(kind, Kind::Assistant | Kind::TextDelta)
+            && self.state == Line::PromptEnd
+        {
+            // A blank line separates the user's prompt from the reply.
+            if self.col != 0 {
+                self.next_row(target);
+            }
+            self.next_row(target);
+        }
+        let style = match kind {
+            Kind::ToolApproved | Kind::TurnCompleted => Style::Success,
+            Kind::ToolRequested
+            | Kind::ToolDenied
+            | Kind::CancelRequested
+            | Kind::TurnCancelled
+            | Kind::TurnFailed
+            | Kind::TurnAbandoned => Style::Warning,
+            _ => Style::Normal,
+        };
+        if let Some(prefix) = label(
+            kind,
+            !matches!(
+                self.state,
+                Line::Outside | Line::ToolRequest | Line::ToolAllowed | Line::PromptEnd
+            ),
+        ) {
+            // A trailing LF already advanced to the next empty row.
+            if self.row == 0 || self.col != 0 {
+                self.next_row(target);
+            }
+            self.state = Line::Start;
+            let label_style = if detail == Detail::Compact {
+                match kind {
+                    Kind::TurnStarted | Kind::User => Style::Heading,
+                    Kind::TextDelta | Kind::Assistant => Style::Muted,
+                    _ => style,
+                }
+            } else {
+                style
+            };
+            match (detail, kind) {
+                (Detail::Compact, Kind::TurnStarted | Kind::User) => {
+                    self.byte(target, b'>', Style::SentArrow);
+                    self.byte(target, b' ', label_style);
+                }
+                (Detail::Compact, Kind::Assistant | Kind::TextDelta) => {}
+                _ => self.literal(target, prefix, label_style),
+            }
+        }
+        match kind {
+            Kind::TextDelta | Kind::Assistant => self.multiline(target, text, true, detail),
+            Kind::TurnStarted | Kind::User => {
+                self.state = if detail == Detail::Compact {
+                    Line::Plain
+                } else {
+                    Line::Body
+                };
+                self.multiline(target, text, false, detail);
+            }
+            // Tool data must remain literal and visibly escaped. Formatting
+            // never substitutes for an exact approval display.
+            _ => self.literal(target, text, style),
+        }
+        if kind != Kind::TextDelta {
+            self.flush_word(target, detail);
+            self.state =
+                if detail == Detail::Compact && matches!(kind, Kind::User | Kind::TurnStarted) {
+                    Line::PromptEnd
+                } else {
+                    Line::Outside
+                };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transcript_has_bounded_word_scratch() {
+        assert_eq!(std::mem::size_of::<Transcript>(), 68);
+        assert_eq!(std::mem::align_of::<Transcript>(), 1);
+    }
+
+    #[test]
+    fn maximum_geometry_handles_pending_wrap_and_scroll_without_overflow() {
+        let mut screen = Screen::new(MAX_WIDTH, MAX_ROWS).unwrap();
+        let mut t = Transcript::default();
+        t.push(
+            &mut screen,
+            Kind::TextDelta,
+            &"x".repeat(MAX_WIDTH - "Agent: ".len()),
+        );
+        assert_eq!(usize::from(t.col), MAX_WIDTH);
+        t.push(&mut screen, Kind::TextDelta, "x");
+        assert_eq!((t.row, t.col), (2, 1));
+        t.push(&mut screen, Kind::TextDelta, &"x\n".repeat(MAX_ROWS * 2));
+        assert_eq!(usize::from(t.row), MAX_ROWS - 2);
+        assert_eq!(t.col, 0);
+        t.push(&mut screen, Kind::TurnCompleted, "");
+        assert!(t.state == Line::Outside);
+    }
+    #[test]
+    fn history_tail_equals_live_projection_including_styles() {
+        let long = "abcdefghijklmnopqrstuvwxyz".repeat(80);
+        let events = [
+            (Kind::TurnStarted, "test\nnext"),
+            (Kind::TextDelta, "# Heading\n\x60\x60"),
+            (Kind::TextDelta, "\x60rust\nlet x=1;\n\x60\x60\x60\n"),
+            (Kind::ToolRequested, "hello\nliteral"),
+            (Kind::ToolDenied, ""),
+            (Kind::TextDelta, "Ж\n"),
+            (Kind::TextDelta, long.as_str()),
+            (Kind::TurnCompleted, ""),
+        ];
+        for (width, rows, edge) in [(12, 5, 12), (40, 12, 40), (100, 24, 74)] {
+            let bottom = rows - 1;
+            let mut live = Screen::new(width, rows).unwrap();
+            let mut window = Screen::new(width, rows).unwrap();
+            let mut transcript = Transcript::default();
+            for (kind, text) in events {
+                transcript.push_region(&mut live, bottom, edge, kind, text);
+            }
+            let total = {
+                let mut count = HistoryPage::new(&mut window, bottom, edge, u64::MAX);
+                for (kind, text) in events {
+                    count.push(kind, text);
+                }
+                count.rows()
+            };
+            assert!(total >= (bottom - 1) as u64);
+            let mut blank = Screen::new(width, rows).unwrap();
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            window.draw(&mut a).unwrap();
+            blank.draw(&mut b).unwrap();
+            assert_eq!(a, b, "count pass must not paint");
+            window.invalidate();
+            let mut page =
+                HistoryPage::new(&mut window, bottom, edge, total - (bottom - 1) as u64 + 1);
+            for (kind, text) in events {
+                page.push(kind, text);
+            }
+            a.clear();
+            b.clear();
+            live.draw(&mut a).unwrap();
+            window.draw(&mut b).unwrap();
+            assert_eq!(a, b, "{width}x{rows}");
+        }
+    }
+    #[test]
+    fn inset_scroll_and_history_keep_chrome_and_gutters() {
+        let (width, rows) = (160, 32);
+        let region = (3, 27, 6, 88);
+        let mut live = Screen::new(width, rows).unwrap();
+        let mut window = Screen::new(width, rows).unwrap();
+        for screen in [&mut live, &mut window] {
+            screen.paint(1, 6, "ovvu", Style::Heading);
+            screen.paint(27, 6, "composer", Style::Normal);
+        }
+        let text = "word wrapping across the conversation area\n".repeat(90);
+        let events = [
+            (Kind::TurnStarted, "Prompt"),
+            (Kind::TextDelta, text.as_str()),
+            (Kind::TurnCompleted, ""),
+        ];
+        let mut transcript = Transcript::default();
+        for (kind, text) in events {
+            transcript.push_offset(&mut live, region, kind, text, Detail::Compact);
+        }
+        let total = {
+            let mut count = HistoryPage::new_region(&mut window, region, u64::MAX);
+            for (kind, text) in events {
+                count.push_detail(kind, text, Detail::Compact);
+            }
+            count.finish(Detail::Compact);
+            count.rows()
+        };
+        let mut page = HistoryPage::new_region(
+            &mut window,
+            region,
+            total - (region.1 - region.0) as u64 + 1,
+        );
+        for (kind, text) in events {
+            page.push_detail(kind, text, Detail::Compact);
+        }
+        page.finish(Detail::Compact);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        live.draw(&mut a).unwrap();
+        window.draw(&mut b).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn unicode_single_cell_stream_and_history_are_equivalent() {
+        let text = "Привет! I’m — español. `код`\n".repeat(12);
+        let mut a = Screen::new(40, 12).unwrap();
+        let mut b = Screen::new(40, 12).unwrap();
+        let region = (1, 11, 2, 36);
+        let mut t = Transcript::default();
+        for c in text.chars() {
+            t.push_offset(
+                &mut a,
+                region,
+                Kind::TextDelta,
+                c.encode_utf8(&mut [0; 4]),
+                Detail::Compact,
+            );
+        }
+        t.finish(&mut a, region, Detail::Compact);
+        let mut p = HistoryPage::new_region(&mut b, region, u64::MAX);
+        p.push_detail(Kind::TextDelta, &text, Detail::Compact);
+        p.finish(Detail::Compact);
+        let total = p.rows();
+        let mut p =
+            HistoryPage::new_region(&mut b, region, total - (region.1 - region.0) as u64 + 1);
+        p.push_detail(Kind::TextDelta, &text, Detail::Compact);
+        p.finish(Detail::Compact);
+        let (mut aa, mut bb) = (Vec::new(), Vec::new());
+        a.draw(&mut aa).unwrap();
+        b.draw(&mut bb).unwrap();
+        assert_eq!(aa, bb);
+        let wire = std::str::from_utf8(&aa).unwrap();
+        assert!(wire.contains("Привет"));
+        assert!(wire.contains("I’m"));
+        assert!(wire.contains('—'));
+        assert!(wire.contains("español"));
+    }
+
+    #[test]
+    fn compact_words_are_independent_of_stream_fragments() {
+        let text = format!(
+            "# A readable heading\nSeveral words should stay together even near the edge.\n- item with words and escaped Ж\n12. numbered item with a long continuation\n> a quote with \x60inline code\x60 and unmatched \x60tick\n\x60\x60\x60rust\n    let x = 1;    \n\x60\x60\x60\n{}\nlast word",
+            "x".repeat(150)
+        );
+        for (width, rows) in [(12, 5), (40, 12), (88, 24)] {
+            let render = |parts: &[&str]| {
+                let mut screen = Screen::new(width, rows).unwrap();
+                let mut t = Transcript::default();
+                for part in parts {
+                    t.push_detail(
+                        &mut screen,
+                        (rows - 1, width),
+                        Kind::TextDelta,
+                        part,
+                        Detail::Compact,
+                    );
+                }
+                t.finish(&mut screen, (1, rows - 1, 0, width), Detail::Compact);
+                let mut out = Vec::new();
+                screen.draw(&mut out).unwrap();
+                out
+            };
+            let whole = render(&[&text]);
+            for (cut, _) in text.char_indices() {
+                assert_eq!(
+                    whole,
+                    render(&[&text[..cut], &text[cut..]]),
+                    "{width}x{rows} cut {cut}"
+                );
+            }
+            let parts = text
+                .char_indices()
+                .map(|(i, c)| &text[i..i + c.len_utf8()])
+                .collect::<Vec<_>>();
+            assert_eq!(whole, render(&parts));
+        }
+    }
+
+    #[test]
+    fn compact_history_and_live_have_same_word_wrapping() {
+        let text = "some words with a long sentence ".repeat(80);
+        let events = [
+            (Kind::TurnStarted, "Review this"),
+            (Kind::TextDelta, "# Heading\n"),
+            (Kind::TextDelta, &text),
+            (Kind::TextDelta, "unfinished tail"),
+        ];
+        for (width, rows) in [(12, 5), (40, 12), (100, 24)] {
+            let edge = width.min(88);
+            let bottom = rows - 1;
+            let mut live = Screen::new(width, rows).unwrap();
+            let mut window = Screen::new(width, rows).unwrap();
+            let mut transcript = Transcript::default();
+            for (kind, text) in events {
+                transcript.push_detail(&mut live, (bottom, edge), kind, text, Detail::Compact);
+            }
+            transcript.finish(&mut live, (1, bottom, 0, edge), Detail::Compact);
+            let total = {
+                let mut count = HistoryPage::new(&mut window, bottom, edge, u64::MAX);
+                for (kind, text) in events {
+                    count.push_detail(kind, text, Detail::Compact);
+                }
+                count.finish(Detail::Compact);
+                count.rows()
+            };
+            let mut page =
+                HistoryPage::new(&mut window, bottom, edge, total - (bottom - 1) as u64 + 1);
+            for (kind, text) in events {
+                page.push_detail(kind, text, Detail::Compact);
+            }
+            page.finish(Detail::Compact);
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            live.draw(&mut a).unwrap();
+            window.draw(&mut b).unwrap();
+            assert_eq!(a, b, "{width}x{rows}");
+        }
+    }
+}
