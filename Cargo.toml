@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = []
+fixtures = []
 chatgpt-plan = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded", "dep:jsonwebtoken", "dep:signature"]
 
 [dependencies]

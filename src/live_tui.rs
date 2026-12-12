@@ -3,20 +3,26 @@
 //! No tools, implicit history import, fallback, detached inference or retries.
 use super::*;
 use keys::Key;
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use ovvu::chatgpt_plan::Role;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
 use ovvu::chatgpt_plan::live::Connection;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
 use ovvu::{journal::MAX_DELTA_BATCH, runtime::TurnId};
+#[cfg(all(unix, feature = "chatgpt-plan"))]
 use std::sync::mpsc::{self, TryRecvError};
 
+#[cfg(all(unix, feature = "chatgpt-plan"))]
 const BATCH_WAIT_MS: u64 = 2;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
 const BATCH_SIZE: usize = MAX_DELTA_BATCH;
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "chatgpt-plan"))]
 std::thread_local! {
     static COMMIT_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(all(unix, feature = "chatgpt-plan"))]
 fn stamp() -> io::Result<u64> {
     u64::try_from(
         SystemTime::now()
@@ -27,10 +33,10 @@ fn stamp() -> io::Result<u64> {
     .map_err(io::Error::other)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "chatgpt-plan"))]
 #[path = "history_reference.rs"]
 mod history_reference;
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use history_reference::history_input;
 
 struct View<'a> {
@@ -53,6 +59,7 @@ impl View<'_> {
         )?;
         Ok(())
     }
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
     fn event(&mut self, kind: Kind, text: &str) {
         let region = conversation_region(&self.screen, self.shell.detail);
         self.transcript
@@ -96,7 +103,11 @@ impl View<'_> {
         let status = &status[..status.len().min(room)];
         let right = w - pad - status.len();
         self.screen.paint(h - 1, right, status, style);
-        let plan = " / ChatGPT";
+        let plan = if self.model.is_empty() {
+            "Offline / no provider"
+        } else {
+            " / ChatGPT"
+        };
         let left_room = right.saturating_sub(pad + 2);
         if left_room > plan.len() {
             let model = &self.model[..self.model.len().min(left_room - plan.len())];
@@ -111,6 +122,7 @@ impl View<'_> {
 
 // One scoped worker and one bounded handoff. No detached work. The UI
 // alone commits deltas, and never claims cancellation from dropping a stream.
+#[cfg(all(unix, feature = "chatgpt-plan"))]
 fn drive<const BATCH: usize, const WAIT_MS: u64>(
     runtime: &mut Runtime,
     (session, turn): (SessionId, TurnId),
@@ -199,7 +211,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                             std::array::from_fn(|i| (times[i], owned[i].as_str()));
                         runtime.receive_deltas(turn, &records[..n])?;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, unix, feature = "chatgpt-plan"))]
                     if n != 0 {
                         COMMIT_GROUPS.with(|g| g.set(g.get() + 1));
                     }
@@ -265,15 +277,28 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
     })
 }
 
-pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
+pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -> io::Result<()> {
     let (w, h) = terminal::Terminal::size()?;
-    // Catalog validation precedes journal creation and raw terminal entry.
-    let mut connection = Some(Connection::open(profile, model)?);
-    eprintln!(
-        "Using ChatGPT plan. Completed turns from this new journal are sent with each prompt. Manage usage: https://chatgpt.com/settings/usage"
-    );
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    let mut connection = selection
+        .map(|(profile, model)| Connection::open(profile, model))
+        .transpose()?;
+    #[cfg(not(all(unix, feature = "chatgpt-plan")))]
+    if selection.is_some() {
+        return Err(io::Error::other("ChatGPT provider is not compiled in"));
+    }
+    let model = selection.map_or("", |(_, model)| model);
+    if selection.is_some() {
+        eprintln!(
+            "Using ChatGPT plan. Completed turns from this new journal are sent with each prompt. Manage usage: https://chatgpt.com/settings/usage"
+        );
+    }
     let mut runtime = Runtime::default();
-    let session = runtime.create_draft(path)?;
+    let session = if reopen {
+        runtime.open(path)?
+    } else {
+        runtime.create_draft(path)?
+    };
     let mut view = View {
         screen: Screen::new(w, h)?,
         transcript: Transcript::default(),
@@ -336,7 +361,11 @@ pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
                 let pad = composer::padding(view.screen.size().0);
                 composer::divider(&mut view.screen, "Help");
                 for (i, line) in [
-                    "Enter send / Ctrl+J newline",
+                    if selection.is_some() {
+                        "Enter send / Ctrl+J newline"
+                    } else {
+                        "No provider / Ctrl+J newline"
+                    },
                     "PgUp/PgDn history / Ctrl+T details",
                     "Esc stop locally / Ctrl+Q quit",
                 ]
@@ -360,6 +389,10 @@ pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
+            Key::Enter if selection.is_none() => {
+                notice = Some("No provider selected; use tui-chatgpt");
+            }
+            #[cfg(all(unix, feature = "chatgpt-plan"))]
             Key::Enter if phase == Phase::Idle && !view.editor.text().trim().is_empty() => {
                 let selected = connection
                     .as_mut()
@@ -447,6 +480,7 @@ pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
             _ => {}
         }
         let phase = runtime.phase(session)?;
+        #[cfg(all(unix, feature = "chatgpt-plan"))]
         if phase == Phase::Unresolved {
             // No further turn is admitted. Worker has joined, so release the
             // scoped Agent, token and profile lock; keep the local journal/UI.
@@ -457,7 +491,7 @@ pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
     runtime.close(session)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "chatgpt-plan"))]
 mod tests {
     use super::*;
     use std::{
@@ -906,4 +940,35 @@ mod tests {
         );
         assert!(history_input(&mut runtime, session, &"x".repeat(MAX_PAYLOAD + 1)).is_err());
     }
+}
+
+#[cfg(all(test, not(feature = "fixtures")))]
+#[test]
+fn offline_startup_frame_matches_native_key_oracle() {
+    let path = std::env::temp_dir().join(format!("ovvu-offline-startup-{}", std::process::id()));
+    let mut runtime = Runtime::default();
+    let session = runtime.create_draft(&path).unwrap();
+    let mut view = View {
+        screen: Screen::new(120, 40).unwrap(),
+        transcript: Transcript::default(),
+        editor: Editor::default(),
+        shell: Shell {
+            detail: Detail::Compact,
+            ..Default::default()
+        },
+        history: 0,
+        model: "",
+    };
+    view.shell.path(session, &path);
+    view.replay(&mut runtime, session).unwrap();
+    let mut wire = Vec::new();
+    view.draw(Phase::Idle, None, &mut wire).unwrap();
+    assert!(wire.windows(b"^P Help".len()).any(|x| x == b"^P Help"));
+    view.editor.insert("z").unwrap();
+    view.draw(Phase::Idle, None, &mut wire).unwrap();
+    let marker = b"\x1b[37;7H\x1b[0;90mz";
+    assert!(wire.windows(marker.len()).any(|x| x == marker));
+    runtime.close(session).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"LOGVYR\x01\0");
+    std::fs::remove_file(path).unwrap();
 }

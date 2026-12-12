@@ -1,3 +1,5 @@
+#![cfg(feature = "fixtures")]
+
 use ovvu::journal::{self, Kind};
 use std::{
     fs,

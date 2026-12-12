@@ -1,5 +1,7 @@
 //! Bounded UTF-8 key decoder. Timeouts are distinct from EOF.
-use std::io::{self, Read};
+use std::io;
+#[cfg(any(test, feature = "fixtures"))]
+use std::io::Read;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -48,6 +50,7 @@ pub enum Wait {
     Paste,
 }
 
+#[cfg(any(test, feature = "fixtures"))]
 fn byte(input: &mut impl Read) -> io::Result<Byte> {
     let mut b = [0];
     loop {
@@ -113,6 +116,7 @@ fn paste(next: &mut impl FnMut(Wait) -> io::Result<Byte>, scratch: &mut String) 
     Err(invalid("paste exceeds fixture budget"))
 }
 
+#[cfg(any(test, feature = "fixtures"))]
 pub fn read(input: &mut impl Read, scratch: &mut String) -> io::Result<Option<Key>> {
     read_with(&mut |_| byte(input), scratch)
 }

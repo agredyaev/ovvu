@@ -2,14 +2,18 @@
 
 One binary. One memory. Many models.
 
-Experimental data-oriented agent runtime in Rust. Initial foundation: dependency-free binary journal, bounded sequential read/search, and variable-width columns with N+1 offsets. An offline shared tool/skill metadata catalog is implemented. Lazy local skill loading and bounded discovery are implemented as library operations. An interactive line-mode mock client and sequential MCP JSON-RPC tools boundary are implemented. The executable uses synthetic MCP exchanges for chat and provides a controlled loopback HTTP discovery command. The physical TCP integration test is pending due to sandbox restrictions; live provider adapters and full-screen TUI remain unimplemented.
+Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA session state, bounded MCP codecs and direct feature-gated ChatGPT text streaming. The default executable contains no synthetic provider or mock command. Its single-session offline TUI supports draft editing and journal viewing, not inference. The live ChatGPT feature uses the same editor and journal path; live tools and multi-session scheduling are not qualified.
 
 ## Build and test
 
 ```sh
-cargo test --locked --offline
 cargo build --release --locked --offline
+cargo build --release --locked --offline --features chatgpt-plan
+cargo test --locked --offline --features fixtures,chatgpt-plan
+cargo test --locked --offline
 ```
+
+The opt-in `fixtures` feature retains historical offline mock and physical fixture test commands, including the old synthetic `tui`. Do not distribute fixture builds or use --all-features for production. The historical benchmark and research notes below describe their original configurations.
 
 ## Local journal CLI
 
@@ -19,14 +23,10 @@ printf 'hello' | cargo run -- append demo.bin user
 cargo run -- read demo.bin
 cargo run -- search demo.bin hello
 cargo run -- recover demo.bin
-
-# Offline executable scenarios (each requires a new journal path)
-cargo run -- mock mock-allow.bin allow
-cargo run -- mock mock-deny.bin deny
-cargo run -- mock mock-cancel.bin cancel
-
-# Interactive offline mock; requires a new journal path
-cargo run -- chat chat.bin
+cargo run -- tui demo.bin --open
+# Test-only synthetic fixture
+cargo run --features fixtures -- mock mock-allow.bin allow
+cargo run --features fixtures -- chat chat.bin
 ```
 
 Recovery modifies a file only when explicitly requested and truncates an incomplete final frame. A bad complete header or frame checksum is an error. Back up important logs before recovery. This is an experimental format; CRC is accidental corruption detection, not authentication. Journals contain plaintext; do not put secrets or corporate data into this prototype.
@@ -2149,3 +2149,13 @@ Candidate: SessionId encodes 7 slot bits and 57 generation bits in NonZeroU64; s
 Startup diagnostic 2 x 510 launches, each 100 measured rotating rounds plus 2 warmups, fixed historical reference and before/after Core/Live. First run reference6.7988ms, Core6.7608->6.8638, Live7.0237->7.1173; repeat reference6.6455, Core6.6074->6.5616, Live6.7306->6.8191. First Core CPU5.301->5.5695ms (+5.1%), repeat4.852->4.8285ms; Live5.614->5.630 and5.1145->5.1295ms. Repeat peak Core2408448->2342912B, Live2670592->2621440B; exact288B ANSI and 8B journal, no reliable tail improvement. Native PTY unavailable, both gates BLOCKED_PTY. User clarified strict <4ms candidate budget (5ms is only historical-reference environmental threshold). Harness boundary tests: ref4.72/candidate3.99 PASS, candidate4.0/4.6 FAIL, ref5.1 BLOCKED_REFERENCE_SLOW. No absolute budget pass or startup optimization claim. Prior same-host fixed reference comparison after SSE in target/startup-budget-pipe.json also showed environmental baseline slowdown.
 
 Physical local synthetic work (5 measured pairs each after warmup, pipe, same 24 calls/8 turns, 64 turns, 16 sessions). Per-case exact journal SHA and ANSI byte count; settled tree CPU/RSS/footprint separate. 24-call wall628.951->625.516ms, root CPU56.229->56.991ms, tree RSS4603904->4538368B, footprint2507520->2491136B. 64-turn wall1778.381->1713.212ms, root CPU163.882->160.224ms, tree RSS4669440->4636672B, footprint2573056->2589416B (one page increase). 16-session wall855.669->860.752ms, root CPU230.742->232.532ms, tree RSS10928128->10715136B (-208KiB), footprint6031232->5965696B. Processes/threads 2/2,2/2,5/5 unchanged, FDs11,11,44 unchanged. Peak RSS from startup is root-only; tree RSS here is settled, not peak. Sampler initially misread proc_listchildpids return as bytes; corrected via independent one-child control, reran all cases. Existing isolated allocator process fixture 3 repeated before/after test processes, each 7 measured internal rounds per mode; exact journal oracle within run. 20 fresh child calls202 allocations/5928B both, wall382.484->377.329ms, total CPU108.952->118.638ms (+8.9%, dominated by child); persistent child50 allocations/1330B both, wall185.906->189.549ms, total CPU25.423->22.413ms. CPU noise/tradeoffs not hidden. Retained live heap for full active-run workload not independently measured, no universal regression-free claim. Evidence target/dod-layout-ab/{layout,workloads,allocator-ab,startup-pipe,startup-repeat,native-strict-gate}.json; raw per-run output retained. Zabbix unavailable; local numeric evidence only. Keep compact handle candidate for verified layout/footprint reduction, not production/native startup qualification. No provider expansion until startup budget verified.
+
+### Production fixture separation and pre-main/heap profiling
+
+Production default and chatgpt-plan builds compile out synthetic Model/Step, mock_run, delegation, mock CLI and fixture subprocess dispatch. Explicit fixtures feature preserves historical 251-test suite; do not ship all-features builds. Production tui uses existing live editor with no Connection, rejects submit with a local notice; no mock response, provider initialization or journaled turn. It is intentionally single-session and does not expose synthetic scheduling or tool workflows. Live ChatGPT feature keeps explicit authorized connection and scoped worker. No new runtime dependency, worker or store. Product CLI regression tests reject valid synthetic command invocations before creating journals; offline frame oracle tests validate first footer/key marker without PTY.
+
+Frozen previous Core1035392B/Live2179200B -> production Core785232B (-250160, -24.2%)/Live1963872B (-215328, -9.9%). SHA256 Core3b2c0da4fd2bee38c8f78507326234dacb7a76815295ba91a9fc296d7a13f7c0, Live8969d66d3509da0e4001d579e83a41a176a0f9b263a97561a6c211f755d5c8a8. __text725688->525248/1420128->1244540B. Both depend directly on libiconv/libSystem, no own Mach-O initializers. Ad-hoc code signature hashes251->191/528->476; no causal signature timing claim. DYLD_PRINT_INITIALIZERS reports system library initializers; DYLD_PRINT_STATISTICS did not emit timings on this host. Entry probe builds link a diagnostic C LC_MAIN wrapper calling ordinary generated Rust C main/lang_start; mark entry and user main with shared CLOCK_MONOTONIC, getrusage at entry and main. 2 x 600 measured fresh launches plus warmups, matching C minimal/Rust minimal/before-after Core/Live; synthetic empty journal read, pipe/no PTY. First run median launch-to-main 2.275/2.668/3.504->3.170/3.584->3.565ms, repeat1.681/1.922/2.560->2.452/2.600->2.638ms. Entry-to-Rust-main 13.5-30us; OS/dyld before entry dominates; timing includes process creation and scheduling, not individual loader costs. Core pre-main reduction reproducible with variable size; Live no reproducible wall gain, no native absolute PASS. Raw target/dod-layout-ab/premain-20261212-213055-615068.json and premain-20261212-213150-209854.json, measured wall phase SVGs (not sampled call stacks).
+
+Actual DHAT0.3.3 only in isolated copies, release opt/LTO retained with debuginfo and no strip. 4 configs x3 synthetic workloads; raw profiles and inferno-flamegraph SVGs by total bytes, allocation count, bytes at global peak and profiler stop. Exact ANSI/output SHA per workload before/after. Empty read7allocs,9511->9510B total (argv length),9434B peak; 512-turn 1351688B journal frame11allocs,23965->23964B,23883B peak; sixteen 64KiB delta records frame12allocs,89533->89532B,89451B peak. All end1088B (stdout static buffer and lock), not proven leaks. Dominant allocations: BufWriter8192B over std stdout1024B/64B lock; Screen9600+4800B; large journal scratch65568B once reused. Next A/B one output buffer vs syscall count, no speculative unsafe read changes. DHAT measures Rust allocator activity after main only; no OS loader, TLS/C malloc, native TUI heap or timing qualification from these traces. All report files target/dod-layout-ab/dhat-profile/summary.json and per-case directories.
+
+Samply0.13.1 prebuilt official arm64 release verified SHA256 archive7597239aa3769e75058be5ed359dbfe067f5e7714a5f052c45dd81d509aec17f, installed only in target/dod-layout-ab/samply-profile. Uninstrumented symbol builds separate from DHAT. Samply smoke Unknown(1100); sample/malloc_history/vmmap cannot examine own child under Rivet; DTrace EPERM, xctrace requires Xcode (only CLT available). No sampled CPU flame graph obtained, no permission/security changes. Native gate BLOCKED_PTY, no Zabbix delivery claim. Local command uv run --offline --no-project python target/dod-layout-ab/native-profilers.py runs matched fixed-reference native startup gate (production footer changed; same key echo/empty journal), wall/rusage entry probe, native DHAT heap, Samply repeated short launches/read/frame. Raw status and CPU logs, no credentials. Diagnostic scripts and binaries are ignored target artifacts; repository remains production-dependency-free of profiling tools.

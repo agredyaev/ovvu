@@ -4,7 +4,7 @@ Fresh journals, typed harmless key, full frame oracle. No model or tools.
 import argparse, hashlib, json, os, pathlib, pty, select, signal, statistics, struct, tempfile, termios, time
 from native_idle_macos import Frame, WIDTH, HEIGHT
 
-def sample(exe,native,reopen):
+def sample(exe,native,reopen,production=False):
     with tempfile.TemporaryDirectory() as td:
         d=pathlib.Path(td)
         j=d/"j.bin"
@@ -18,7 +18,7 @@ def sample(exe,native,reopen):
             fcntl=__import__("fcntl")
             fcntl.ioctl(r,termios.TIOCSWINSZ,struct.pack("HHHH",HEIGHT,WIDTH,0,0))
             w,b=a,r
-            args=[str(exe),"tui-fixture",str(j)]
+            args=[str(exe),"tui" if production else "tui-fixture",str(j)]
         else:
             r,w=os.pipe();a,b=os.pipe()
             args=[str(exe),"tui-keys-fixture",str(j),str(WIDTH),str(HEIGHT)]
@@ -47,7 +47,7 @@ def sample(exe,native,reopen):
                     assert data,(d/"err").read_text()
                     if first is None:first=now
                     wire.extend(data)
-                    if footer is None and b"Ctrl+P Commands" in wire:
+                    if footer is None and (b"^P Help" if production else b"Ctrl+P Commands") in wire:
                         footer=now
                         if not sent: os.write(w,b"z");sent=True
                     if sent and marker in wire:
@@ -60,7 +60,7 @@ def sample(exe,native,reopen):
                     data=os.read(a,65536);assert data
                     wire.extend(data)
                 frame.feed(wire)
-                assert frame.line(36).strip()=="❯ z" and "Commands" in frame.line(39)
+                assert frame.line(36).strip()=="❯ z" and ("^P Help" if production else "Commands") in frame.line(39)
                 os.write(w,b"\x11")
                 while True:
                     got,status,ru=os.wait4(pid,os.WNOHANG)
@@ -119,10 +119,14 @@ def main():
     parser.add_argument("--rounds",type=int,default=30)
     parser.add_argument("--pty",action="store_true")
     parser.add_argument("--reopen",action="store_true")
+    parser.add_argument("--production",action="append",type=pathlib.Path,default=[],help="production tui (no fixture); must be among native PTY binaries")
     parser.add_argument("--output",type=pathlib.Path,required=True)
     parser.add_argument("--gate",action="store_true",help="fixed GEN83 reference; native PTY, fresh journal, at least 100 matched rounds")
     args=parser.parse_args()
     paths=[p.resolve() for p in args.binaries]
+    production={p.resolve() for p in args.production}
+    if production and (not args.pty or not production.issubset(paths)):
+        parser.error("--production requires --pty and named binaries")
     if args.gate and (not args.pty or args.reopen or args.rounds<100 or len(set(paths))!=len(paths) or len(paths)<2):
         parser.error("--gate requires --pty, fresh journals, >=100 rounds and distinct reference/candidate binaries")
     meta={str(p):dict(bytes=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths}
@@ -143,7 +147,7 @@ def main():
     rows=[]
     for i in range(args.rounds+2):
         for p in paths[i%len(paths):]+paths[:i%len(paths)]:
-            row=sample(p,args.pty,args.reopen)
+            row=sample(p,args.pty,args.reopen,p in production)
             row.update(binary=str(p),round=i)
             rows.append(row)
         if i%10==0:print("round",i,flush=True)
@@ -152,7 +156,7 @@ def main():
         group=[r for r in rows if r["binary"]==str(p) and r["round"]>1]
         summary[str(p)]={k:dict(p50=statistics.median(r[k] for r in group),min=min(r[k] for r in group),max=max(r[k] for r in group)) for k in ["first_byte_ms","footer_ms","key_echo_ms","cpu_ms","peak_rss_bytes","ansi_bytes"]}
     assert all(hashlib.sha256(p.read_bytes()).hexdigest()==meta[str(p)]["sha256"] for p in paths)
-    result=dict(mode="pty" if args.pty else "pipe",reopen=args.reopen,binaries=meta,rows=rows,summary=summary)
+    result=dict(mode="pty" if args.pty else "pipe",reopen=args.reopen,binaries=meta,rows=rows,summary=summary,production_binaries=sorted(map(str,production)))
     if args.gate:
         result["gate"]=startup_gate(summary,paths)
     args.output.write_text(json.dumps(result,indent=2))

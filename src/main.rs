@@ -1,10 +1,12 @@
+#[cfg(feature = "fixtures")]
 mod delegation;
 mod keys;
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(any(not(feature = "fixtures"), all(unix, feature = "chatgpt-plan")))]
 mod live_tui;
+#[cfg(feature = "fixtures")]
 mod mock_run;
 mod terminal;
-#[cfg(test)]
+#[cfg(all(test, feature = "fixtures"))]
 mod tui_tests;
 
 use ovvu::{
@@ -14,25 +16,38 @@ use ovvu::{
     matrix::{Screen, Style},
     mcp::Rpc,
     mcp_http::LoopbackHttp,
-    provider::{Model, Step},
-    runtime::{Outcome, Phase, ProviderEvent, Runtime, SessionId, ToolCallId},
+    runtime::{Phase, Runtime, SessionId},
     transcript::{Detail, HistoryPage, Transcript},
     viewport::Viewport,
 };
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, Read, Write},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(any(feature = "fixtures", all(unix, feature = "chatgpt-plan")))]
+use ovvu::runtime::{Outcome, ProviderEvent};
+#[cfg(feature = "fixtures")]
+use ovvu::{
+    provider::{Model, Step},
+    runtime::ToolCallId,
+};
+#[cfg(feature = "fixtures")]
+use std::io::BufRead;
+
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
+        #[cfg(feature = "fixtures")]
         "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note (text via stdin) | search <journal> <query> | mock <new-journal> allow|deny|cancel | chat <new-journal> [--skill <root> <name>] (offline mock only) | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui-mock <new-journal> allow|deny|cancel | tui-edit|tui-keys <journal> [width rows [--open]] | tui|tui-fixture <journal> [--open] | tui-keys-fixture <journal> [width rows [--open]]",
+        #[cfg(not(feature = "fixtures"))]
+        "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <new-journal> <profile> <model> (chatgpt-plan feature)",
     )
 }
 // A deterministic offline driver of the actual public core API.
 // Synthetic server only. Value is confined to this mock fixture, not the client codec.
+#[cfg(feature = "fixtures")]
 fn mock_exchange(request: &[u8], response: &mut Vec<u8>) -> io::Result<()> {
     use serde_json::{Value, json};
     let req: Value = serde_json::from_slice(request).map_err(io::Error::other)?;
@@ -59,6 +74,7 @@ fn mock_exchange(request: &[u8], response: &mut Vec<u8>) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
+#[cfg(feature = "fixtures")]
 fn mock_catalog(rpc: &mut Rpc) -> io::Result<Catalog> {
     let mut catalog = Catalog::default();
     rpc.discover(&mut catalog, "mock", mock_exchange)?;
@@ -66,12 +82,14 @@ fn mock_catalog(rpc: &mut Rpc) -> io::Result<Catalog> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "fixtures")]
 enum Decision {
     Allow,
     Deny,
     Cancel,
 }
 
+#[cfg(feature = "fixtures")]
 fn mock_turn(
     r: &mut Runtime,
     s: SessionId,
@@ -105,6 +123,7 @@ fn mock_turn(
 
 // Explicit local mock delegation. The root comes from the user's original
 // journal location, never from a provider request or a child name.
+#[cfg(feature = "fixtures")]
 fn delegation_root(path: &Path) -> io::Result<std::path::PathBuf> {
     let root = path
         .parent()
@@ -132,6 +151,7 @@ fn delegation_root(path: &Path) -> io::Result<std::path::PathBuf> {
     Ok(root)
 }
 
+#[cfg(feature = "fixtures")]
 fn delegate_mock(
     r: &mut Runtime,
     parent: SessionId,
@@ -220,6 +240,7 @@ fn delegate_mock(
     Ok((Outcome::Completed, child))
 }
 
+#[cfg(feature = "fixtures")]
 fn parse_decision(decision: &str) -> io::Result<Decision> {
     match decision {
         "allow" => Ok(Decision::Allow),
@@ -229,6 +250,7 @@ fn parse_decision(decision: &str) -> io::Result<Decision> {
     }
 }
 
+#[cfg(feature = "fixtures")]
 fn mock(
     path: &Path,
     decision: &str,
@@ -253,6 +275,7 @@ fn mock(
 
 // Cooked terminal mode: no terminal mode mutation, raw escape handling,
 // full-screen renderer, event queue or retained transcript.
+#[cfg(feature = "fixtures")]
 fn input_line(input: &mut impl BufRead, scratch: &mut String) -> io::Result<bool> {
     const MAX_LINE: u64 = 4096;
     scratch.clear();
@@ -274,6 +297,7 @@ fn input_line(input: &mut impl BufRead, scratch: &mut String) -> io::Result<bool
     Ok(true)
 }
 
+#[cfg(feature = "fixtures")]
 fn chat(
     path: &Path,
     skill: Option<(&Path, &str)>,
@@ -368,6 +392,7 @@ fn paint_chrome(screen: &mut Screen, footer: &str) {
 }
 
 // UI navigation is a projection of live Runtime handles. No second registry.
+#[cfg(feature = "fixtures")]
 fn navigate(runtime: &Runtime, active: SessionId, command: &str) -> io::Result<SessionId> {
     if command == "next-session" {
         return runtime
@@ -632,12 +657,14 @@ fn editor_history(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "fixtures")]
 enum InputMode {
     Script,
     Keys,
     Terminal,
 }
 
+#[cfg(feature = "fixtures")]
 fn read_key(
     input: &mut impl BufRead,
     scratch: &mut String,
@@ -650,6 +677,7 @@ fn read_key(
     }
 }
 
+#[cfg(feature = "fixtures")]
 fn modal_key(
     screen: &Screen,
     input: &mut impl BufRead,
@@ -666,6 +694,7 @@ fn modal_key(
 // Fit complete actions, not a string clipped in the middle of a shortcut.
 // The model is the control closest to the composer; session navigation
 // stays in the header. The rest of the chrome is secondary.
+#[cfg(feature = "fixtures")]
 fn footer_actions(room: usize, detail: Detail) -> &'static str {
     if detail == Detail::Compact {
         return ["Ctrl+P Commands", "^P Commands", "^P"]
@@ -688,6 +717,7 @@ fn footer_actions(room: usize, detail: Detail) -> &'static str {
     .unwrap_or("")
 }
 
+#[cfg(feature = "fixtures")]
 fn key_footer(
     screen: &mut Screen,
     runtime: &Runtime,
@@ -750,6 +780,7 @@ fn key_footer(
 
 // Modal actions use the existing composer area and one transient selection.
 // No overlay buffer, widget tree or palette registry.
+#[cfg(feature = "fixtures")]
 const COMMANDS: [(&str, &str); 18] = [
     ("Model: Copilot", "model copilot"),
     ("Model: Claude", "model claude"),
@@ -771,6 +802,7 @@ const COMMANDS: [(&str, &str); 18] = [
     ("Quit", "quit"),
 ];
 
+#[cfg(feature = "fixtures")]
 fn path_entry(
     screen: &mut Screen,
     input: &mut impl BufRead,
@@ -838,6 +870,7 @@ fn path_entry(
 }
 
 // Filter against the static command labels; never retain a result list.
+#[cfg(feature = "fixtures")]
 fn matching_commands(query: &[u8]) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
     COMMANDS.into_iter().filter(move |(label, _)| {
         query.is_empty()
@@ -848,6 +881,7 @@ fn matching_commands(query: &[u8]) -> impl Iterator<Item = (&'static str, &'stat
     })
 }
 
+#[cfg(feature = "fixtures")]
 fn palette(
     screen: &mut Screen,
     input: &mut impl BufRead,
@@ -948,6 +982,7 @@ fn palette(
 }
 
 // Modal model picker reuses the composer; no permanent list or model cache.
+#[cfg(feature = "fixtures")]
 fn model_picker(
     screen: &mut Screen,
     input: &mut impl BufRead,
@@ -1020,6 +1055,7 @@ fn model_picker(
 // Temporary left drawer, with a read-only reflow of the active conversation
 // alongside it on wide displays. The normal live transcript is restored by
 // the caller. Only a selected slot is retained while this modal is open.
+#[cfg(feature = "fixtures")]
 fn session_drawer(
     screen: &mut Screen,
     runtime: &mut Runtime,
@@ -1179,6 +1215,7 @@ fn session_drawer(
     }
 }
 
+#[cfg(feature = "fixtures")]
 fn key_command(
     screen: &mut Screen,
     input: &mut impl BufRead,
@@ -1281,12 +1318,14 @@ fn key_command(
 // Dense, lazy list of active synthetic continuations only. Each run owns
 // its exact typed identity; no mirrored session registry or per-run screen.
 #[derive(Default)]
+#[cfg(feature = "fixtures")]
 struct ActiveRuns(
     Vec<mock_run::MockRun>,
     Vec<delegation::Delegation>,
     #[cfg(unix)] Option<Box<ovvu::process::EndpointSlots>>,
 );
 
+#[cfg(feature = "fixtures")]
 impl ActiveRuns {
     // Active continuations retain their ordinary bounded pulse. With
     // only cached owners left, derive the next deadline, never store it.
@@ -1710,6 +1749,7 @@ impl ActiveRuns {
 // Read and validate exact immutable synthetic action against the journal
 // before displaying it. Permission keys are enabled only on this surface;
 // no paste, navigation modal, or stale frame can authorize a different call.
+#[cfg(feature = "fixtures")]
 fn pending_surface(
     screen: &mut Screen,
     runtime: &mut Runtime,
@@ -1749,6 +1789,7 @@ fn pending_surface(
 }
 
 // Shared normalized command loop for scripted and byte-key input.
+#[cfg(feature = "fixtures")]
 fn edit_mock(
     path: &Path,
     geometry: (usize, usize, InputMode),
@@ -2396,6 +2437,7 @@ fn edit_mock(
 
 // Fixed local echo fixture, never a provider-supplied executable or action.
 #[cfg(unix)]
+#[cfg(feature = "fixtures")]
 fn fixture_stdio() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -2423,7 +2465,7 @@ fn fixture_stdio() -> io::Result<()> {
 fn run() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or_else(usage)?;
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "fixtures"))]
     if command == "fixture-stdio" && args.next().is_none() {
         return fixture_stdio();
     }
@@ -2470,7 +2512,7 @@ fn run() -> io::Result<()> {
             if args.next().is_some() {
                 return Err(usage());
             }
-            live_tui::run(path, Path::new(&profile), &model)?;
+            live_tui::run(path, Some((Path::new(&profile), &model)), false)?;
         }
         "init" if args.next().is_none() => {
             Journal::create(path)?;
@@ -2478,6 +2520,7 @@ fn run() -> io::Result<()> {
         "recover" if args.next().is_none() => {
             Journal::open(path, true)?;
         }
+        #[cfg(feature = "fixtures")]
         "mock" | "tui-mock" => {
             let decision = args.next().ok_or_else(usage)?;
             if args.next().is_some() {
@@ -2497,6 +2540,19 @@ fn run() -> io::Result<()> {
                 })?;
             }
         }
+        #[cfg(not(feature = "fixtures"))]
+        "tui" => {
+            let reopen = match args.next().as_deref() {
+                None => false,
+                Some("--open") => true,
+                _ => return Err(usage()),
+            };
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            live_tui::run(path, None, reopen)?;
+        }
+        #[cfg(feature = "fixtures")]
         "tui" | "tui-fixture" => {
             let reopen = match args.next().as_deref() {
                 None => false,
@@ -2516,6 +2572,7 @@ fn run() -> io::Result<()> {
                 &mut io::BufWriter::new(io::stdout().lock()),
             )?;
         }
+        #[cfg(feature = "fixtures")]
         "tui-edit" | "tui-keys" | "tui-keys-fixture" => {
             let (width, rows) = match args.next() {
                 None => (80, 24),
@@ -2551,6 +2608,7 @@ fn run() -> io::Result<()> {
                 &mut io::BufWriter::new(io::stdout().lock()),
             )?;
         }
+        #[cfg(feature = "fixtures")]
         "chat" => {
             let selection = match args.next() {
                 None => None,
