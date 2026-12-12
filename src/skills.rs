@@ -198,7 +198,7 @@ pub(crate) fn discover(
         read_header(file, scratch)?;
         let description = metadata(scratch, name)?;
         catalog
-            .add(EntryKind::Skill, name, description, "")
+            .add_discovered(EntryKind::Skill, name, description, "")
             .map_err(io::Error::other)?;
     }
     Ok(catalog.len() - start)

@@ -2,7 +2,7 @@
 //! No terminal cell-width assumptions.
 use crate::matrix::{Screen, Style, visible_chars};
 use std::io;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 const MAX_DRAFT: usize = 4096;
 
@@ -192,30 +192,46 @@ impl Editor {
 }
 
 // Derive boundaries from the canonical text, including context across edits.
+// Adjacent ASCII scalars are separate graphemes except CRLF. This
+// check is local even for a 4 KiB draft, and retains no cached flags.
+fn ascii_boundary(text: &str, at: usize) -> bool {
+    if at == 0 || at == text.len() {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    bytes[at - 1].is_ascii() && bytes[at].is_ascii() && (bytes[at - 1], bytes[at]) != (b'\r', b'\n')
+}
 fn previous_boundary(text: &str, cursor: usize) -> usize {
-    if text.is_ascii() {
+    if cursor == 0 || ascii_boundary(text, cursor - 1) {
         return cursor.saturating_sub(1);
     }
-    text.grapheme_indices(true)
-        .take_while(|(i, _)| *i < cursor)
-        .last()
-        .map_or(0, |(i, _)| i)
+    GraphemeCursor::new(cursor, text.len(), true)
+        .prev_boundary(text, 0)
+        .expect("complete UTF-8 draft")
+        .unwrap_or(0)
 }
 fn next_boundary(text: &str, cursor: usize) -> usize {
-    if text.is_ascii() {
+    if cursor == text.len() || ascii_boundary(text, cursor + 1) {
         return (cursor + 1).min(text.len());
     }
-    text.grapheme_indices(true)
-        .find(|(i, _)| *i > cursor)
-        .map_or(text.len(), |(i, _)| i)
+    GraphemeCursor::new(cursor, text.len(), true)
+        .next_boundary(text, 0)
+        .expect("complete UTF-8 draft")
+        .unwrap_or(text.len())
 }
 fn boundary_at_or_after(text: &str, cursor: usize) -> usize {
-    if cursor == text.len() || text.is_ascii() {
+    if ascii_boundary(text, cursor) {
         return cursor;
     }
-    text.grapheme_indices(true)
-        .find(|(i, _)| *i >= cursor)
-        .map_or(text.len(), |(i, _)| i)
+    let mut boundary = GraphemeCursor::new(cursor, text.len(), true);
+    if boundary.is_boundary(text, 0).expect("complete UTF-8 draft") {
+        cursor
+    } else {
+        boundary
+            .next_boundary(text, 0)
+            .expect("complete UTF-8 draft")
+            .unwrap_or(text.len())
+    }
 }
 fn offset_at_column(line: &str, col: usize) -> usize {
     if line.is_ascii() {
@@ -250,6 +266,62 @@ fn position(text: &str, width: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_boundaries_match_full_segmentation() {
+        for text in [
+            "",
+            "abc\nxyz",
+            "a\r\nb",
+            "\u{600}a",
+            "Привет e\u{301}",
+            "🇪🇸🇷🇺🇬🇧🇦",
+            "👩\u{200d}💻👨🏽\u{200d}👩🏻\u{200d}👧",
+            "क्\u{200d}ष",
+            "a\u{301}\u{302}b",
+            "\u{600}a\u{301}z",
+            "a\n\u{301}b",
+        ] {
+            let boundaries: Vec<_> = text
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            for cursor in text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+            {
+                assert_eq!(
+                    previous_boundary(text, cursor),
+                    boundaries
+                        .iter()
+                        .copied()
+                        .rfind(|&i| i < cursor)
+                        .unwrap_or(0),
+                    "previous: {text:?} at {cursor}"
+                );
+                assert_eq!(
+                    next_boundary(text, cursor),
+                    boundaries
+                        .iter()
+                        .copied()
+                        .find(|&i| i > cursor)
+                        .unwrap_or(text.len()),
+                    "next: {text:?} at {cursor}"
+                );
+                assert_eq!(
+                    boundary_at_or_after(text, cursor),
+                    boundaries
+                        .iter()
+                        .copied()
+                        .find(|&i| i >= cursor)
+                        .unwrap_or(text.len()),
+                    "at or after: {text:?} at {cursor}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn editing_preserves_exact_multiline_draft() {
         let mut e = Editor::default();

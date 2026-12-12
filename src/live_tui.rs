@@ -293,6 +293,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
             "Using ChatGPT plan. Completed turns from this new journal are sent with each prompt. Manage usage: https://chatgpt.com/settings/usage"
         );
     }
+    let _terminal = terminal::Terminal::enter()?;
     let mut runtime = Runtime::default();
     let session = if reopen {
         runtime.open(path)?
@@ -311,11 +312,10 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
         model,
     };
     view.shell.path(session, path);
-    let _terminal = terminal::Terminal::enter()?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut scratch = String::new();
     view.replay(&mut runtime, session)?;
-    view.draw(Phase::Idle, None, &mut out)?;
+    view.draw(runtime.phase(session)?, None, &mut out)?;
     loop {
         let key = if terminal::Terminal::wait_idle(view.screen.size(), None)? {
             keys::read_with(&mut terminal::Terminal::read_byte, &mut scratch)?
@@ -327,13 +327,10 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
         }
         let resized = view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
         let phase = runtime.phase(session)?;
-        if resized {
-            view.draw(phase, None, &mut out)?;
-            continue;
-        }
         let mut notice = None;
         match key.expect("key") {
-            Key::Idle | Key::Ignore => continue,
+            Key::Idle | Key::Ignore if !resized => continue,
+            Key::Idle | Key::Ignore => {}
             Key::Details => {
                 view.shell.detail = if view.shell.detail == Detail::Compact {
                     Detail::Full
@@ -404,8 +401,12 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                     Err(_) => notice = Some("Cannot prepare request; check profile/budget"),
                     Ok(request) => {
                         let interrupt = request.interrupt();
-                        view.history = 0;
-                        view.replay(&mut runtime, session)?;
+                        // The live projection is already current unless
+                        // the user is browsing a historical page.
+                        if view.history != 0 {
+                            view.history = 0;
+                            view.replay(&mut runtime, session)?;
+                        }
                         // Durable submit precedes thread creation and network send.
                         let turn =
                             runtime.submit(session, stamp()?, view.editor.text(), |_, _| Ok(()))?;

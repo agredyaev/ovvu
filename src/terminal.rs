@@ -2,7 +2,7 @@
 use crate::keys::{Byte, Wait};
 use std::io;
 #[cfg(unix)]
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -260,7 +260,12 @@ impl Terminal {
     }
 
     pub fn enter() -> io::Result<Self> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        // The native reader uses these exact descriptors. Constructing
+        // std::io::stdin here initializes an unused 8 KiB read-ahead buffer.
+        // SAFETY: isatty only inspects the supplied integer descriptors.
+        if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1
+            || unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "tui requires a terminal; use tui-keys for a controlled stream",

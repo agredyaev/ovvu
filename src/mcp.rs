@@ -341,7 +341,7 @@ impl Rpc {
                     qualified.push('.');
                     qualified.push_str(&tool.name);
                     catalog
-                        .add(
+                        .add_discovered(
                             EntryKind::Tool,
                             &qualified,
                             &tool.description,
@@ -350,7 +350,10 @@ impl Rpc {
                         .map_err(io::Error::other)?;
                 }
                 match page.next_cursor {
-                    None => return Ok(catalog.len() - start),
+                    None => {
+                        catalog.validate_discovered().map_err(io::Error::other)?;
+                        return Ok(catalog.len() - start);
+                    }
                     Some(next) => {
                         if next.is_empty() || next.len() > MAX_CURSOR || cursor == next.as_ref() {
                             return Err(invalid("invalid or repeated cursor"));

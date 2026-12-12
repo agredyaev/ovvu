@@ -42,6 +42,29 @@ impl Catalog {
         description: &str,
         detail: &str,
     ) -> Result<usize, &'static str> {
+        self.add_row(kind, name, description, detail, true)
+    }
+
+    // Only discovery transactions may defer uniqueness until their final
+    // validation. No caller can observe these rows before commit/rollback.
+    pub(crate) fn add_discovered(
+        &mut self,
+        kind: EntryKind,
+        name: &str,
+        description: &str,
+        detail: &str,
+    ) -> Result<usize, &'static str> {
+        self.add_row(kind, name, description, detail, false)
+    }
+
+    fn add_row(
+        &mut self,
+        kind: EntryKind,
+        name: &str,
+        description: &str,
+        detail: &str,
+        unique: bool,
+    ) -> Result<usize, &'static str> {
         if name.is_empty()
             || name.len() > MAX_NAME
             || !name
@@ -66,7 +89,7 @@ impl Catalog {
         if bytes + name.len() + description.len() + detail.len() > MAX_BYTES {
             return Err("catalog byte budget exhausted");
         }
-        if self.find(kind, name).is_some() {
+        if unique && self.find(kind, name).is_some() {
             return Err("duplicate catalog name");
         }
         // No column changes length unless all allocations can succeed.
@@ -78,6 +101,32 @@ impl Catalog {
         self.descriptions.push_reserved(description.as_bytes());
         self.details.push_reserved(detail.as_bytes());
         Ok(i)
+    }
+
+    // Sort only temporary row IDs, never the canonical column order or
+    // strings. Bounded 2 KiB stack scratch; O(n log n) comparisons instead
+    // of a full linear lookup for every discovered row.
+    pub(crate) fn validate_discovered(&self) -> Result<(), &'static str> {
+        if self.len() < 2 {
+            return Ok(());
+        }
+        let mut order = [0u16; MAX_ENTRIES];
+        let order = &mut order[..self.len()];
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i as u16;
+        }
+        let key = |i: u16| {
+            let i = usize::from(i);
+            (
+                self.details.empty_at(i).expect("aligned columns"),
+                self.names.get(i).expect("aligned columns"),
+            )
+        };
+        order.sort_unstable_by(|a, b| key(*a).cmp(&key(*b)));
+        if order.windows(2).any(|p| key(p[0]) == key(p[1])) {
+            return Err("duplicate catalog name");
+        }
+        Ok(())
     }
 
     pub fn kind(&self, index: usize) -> Option<EntryKind> {
@@ -129,7 +178,11 @@ impl Catalog {
         scratch: &mut String,
     ) -> std::io::Result<usize> {
         let start = self.len();
-        let result = crate::skills::discover(root, self, scratch);
+        let result = crate::skills::discover(root, self, scratch).and_then(|n| {
+            self.validate_discovered()
+                .map(|()| n)
+                .map_err(std::io::Error::other)
+        });
         scratch.clear();
         if result.is_err() {
             self.truncate(start);
@@ -222,6 +275,22 @@ mod tests {
         ] {
             assert_eq!(c.resolve_action(action), None);
         }
+    }
+
+    #[test]
+    fn discovery_validation_preserves_order_and_rejects_cross_batch_duplicates() {
+        let mut c = Catalog::default();
+        c.add(EntryKind::Tool, "z", "", "{}").unwrap();
+        c.add_discovered(EntryKind::Skill, "z", "", "").unwrap();
+        c.add_discovered(EntryKind::Tool, "a", "", "{}").unwrap();
+        assert_eq!(c.validate_discovered(), Ok(()));
+        assert_eq!(c.name(0), Some("z"));
+        assert_eq!(c.kind(1), Some(EntryKind::Skill));
+        assert_eq!(c.name(2), Some("a"));
+        c.add_discovered(EntryKind::Tool, "z", "", "{}").unwrap();
+        assert_eq!(c.validate_discovered(), Err("duplicate catalog name"));
+        c.truncate(3);
+        assert_eq!(c.validate_discovered(), Ok(()));
     }
 
     #[test]
