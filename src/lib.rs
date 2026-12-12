@@ -15,6 +15,7 @@ pub mod provider;
 mod provider_support;
 pub mod runtime;
 mod skills;
+mod sse;
 pub mod transcript;
 pub mod transport;
 pub mod viewport;

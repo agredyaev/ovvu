@@ -12,7 +12,6 @@ pub const MODELS_URL: &str = "https://api.openai.com/v1/models";
 pub const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 const MAX_EVENT: usize = crate::journal::MAX_PAYLOAD;
-const MAX_STREAM: usize = 16 * MAX_EVENT;
 
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -329,60 +328,32 @@ struct Event<'a> {
 /// the explicit completed event. Unknown nonterminal events are ignored;
 /// the text-only adapter refuses tool calls rather than executing them.
 pub fn stream(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     mut delta: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut line = Vec::new();
-    let mut frame = Vec::new();
-    let mut total = 0usize;
-    loop {
-        line.clear();
-        // Bound each line and the entire stream even on missing delimiters.
-        let limit = (MAX_EVENT + 1).min(MAX_STREAM.saturating_sub(total) + 1);
-        let n = std::io::Read::take(&mut reader, limit as u64).read_until(b'\n', &mut line)?;
-        total += n;
-        if n == 0 || total > MAX_STREAM || n > MAX_EVENT || line.last() != Some(&b'\n') {
-            return Err(invalid("incomplete or oversized Responses stream"));
-        }
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        if line.is_empty() {
-            if frame.is_empty() {
-                continue;
+    use std::ops::ControlFlow;
+    crate::sse::read(reader, |frame| {
+        let e: Event<'_> =
+            serde_json::from_slice(frame).map_err(|_| invalid("invalid Responses event"))?;
+        match e.kind {
+            "response.output_text.delta" => delta(
+                e.delta
+                    .as_ref()
+                    .map(|text| text.0.as_ref())
+                    .ok_or_else(|| invalid("missing text delta"))?,
+            )?,
+            "response.completed" => return Ok(ControlFlow::Break(())),
+            "response.failed" | "response.incomplete" | "error" => {
+                return Err(invalid("Responses stream failed"));
             }
-            frame.pop();
-            let e: Event<'_> =
-                serde_json::from_slice(&frame).map_err(|_| invalid("invalid Responses event"))?;
-            match e.kind {
-                "response.output_text.delta" => delta(
-                    e.delta
-                        .as_ref()
-                        .map(|text| text.0.as_ref())
-                        .ok_or_else(|| invalid("missing text delta"))?,
-                )?,
-                "response.completed" => return Ok(()),
-                "response.failed" | "response.incomplete" | "error" => {
-                    return Err(invalid("Responses stream failed"));
-                }
-                // No tools are included in the initial request; never dispatch.
-                "response.function_call_arguments.delta"
-                | "response.function_call_arguments.done" => {
-                    return Err(invalid("tool calls not supported"));
-                }
-                _ => {}
+            // No tools are included in the initial request; never dispatch.
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                return Err(invalid("tool calls not supported"));
             }
-            frame.clear();
-        } else if let Some(data) = line.strip_prefix(b"data:") {
-            crate::mcp::append_wire(
-                &mut frame,
-                data.strip_prefix(b" ").unwrap_or(data),
-                MAX_EVENT,
-            )?;
-            crate::mcp::append_wire(&mut frame, b"\n", MAX_EVENT)?;
+            _ => {}
         }
-    }
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
 #[cfg(test)]
