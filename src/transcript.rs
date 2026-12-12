@@ -3,7 +3,7 @@
 //! Markdown source highlighting, not a CommonMark parser.
 use crate::{
     journal::Kind,
-    matrix::{MAX_ROWS, MAX_WIDTH, Screen, Style, visible_chars},
+    matrix::{MAX_ROWS, MAX_WIDTH, Screen, Style, printable_ascii, visible_chars},
     viewport::{ascii_bytes, label},
 };
 
@@ -111,6 +111,7 @@ trait Target {
     fn advance(&mut self, row: u8) -> u8;
     fn put(&mut self, row: u8, col: u8, byte: u8, style: Style);
     fn put_char(&mut self, row: u8, col: u8, c: char, style: Style);
+    fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style);
 }
 
 struct Live<'a> {
@@ -148,6 +149,10 @@ impl Target for Live<'_> {
         self.screen
             .put_char(usize::from(row), self.left + usize::from(col), c, style);
     }
+    fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style) {
+        self.screen
+            .put_span(usize::from(row), self.left + usize::from(col), bytes, style);
+    }
 }
 
 struct Window<'a> {
@@ -176,6 +181,18 @@ impl Target for Window<'_> {
                 offset as usize + self.top,
                 self.left + usize::from(col),
                 byte,
+                style,
+            );
+        }
+    }
+    fn span(&mut self, _: u8, col: u8, bytes: &[u8], style: Style) {
+        if let Some(offset) = self.row.checked_sub(self.first)
+            && offset < (self.bottom - self.top) as u64
+        {
+            self.screen.put_span(
+                offset as usize + self.top,
+                self.left + usize::from(col),
+                bytes,
                 style,
             );
         }
@@ -283,8 +300,57 @@ impl Transcript {
         self.col += 1;
     }
 
+    fn span(&mut self, target: &mut impl Target, mut bytes: &[u8], style: Style) {
+        while !bytes.is_empty() {
+            if self.row == 0 || usize::from(self.col) == target.edge() {
+                self.next_row(target);
+            }
+            let n = bytes.len().min(target.edge() - usize::from(self.col));
+            target.span(self.row, self.col, &bytes[..n], style);
+            self.col += n as u8;
+            bytes = &bytes[n..];
+        }
+    }
+
     fn literal(&mut self, target: &mut impl Target, text: &str, style: Style) {
-        ascii_bytes(text, |b| self.byte(target, b, style));
+        if printable_ascii(text.as_bytes()) {
+            self.span(target, text.as_bytes(), style);
+        } else {
+            ascii_bytes(text, |b| self.byte(target, b, style));
+        }
+    }
+
+    // Only the prefix of a full-mode Markdown line can change its style.
+    // Once a terminal line state is reached, the entire printable span
+    // shares one style; preserve scalar escaping for all other input.
+    fn full_line(&mut self, target: &mut impl Target, text: &str, markdown: bool) {
+        if !markdown {
+            self.literal(target, text, Style::Normal);
+            return;
+        }
+        if !printable_ascii(text.as_bytes()) {
+            ascii_bytes(text, |b| {
+                let style = self.state.highlight(b);
+                self.byte(target, b, style);
+            });
+            return;
+        }
+        let mut bytes = text.as_bytes();
+        while let Some((&b, tail)) = bytes.split_first() {
+            let style = self.state.highlight(b);
+            let stable = match self.state {
+                Line::Body => Some(Style::Normal),
+                Line::Heading => Some(Style::Heading),
+                Line::OpenFence | Line::CloseFence | Line::CodeBody => Some(Style::Code),
+                _ => None,
+            };
+            if stable == Some(style) {
+                self.span(target, bytes, style);
+                break;
+            }
+            self.byte(target, b, style);
+            bytes = tail;
+        }
     }
 
     // The compact grammar is intentionally bounded, not CommonMark. A
@@ -568,14 +634,7 @@ impl Transcript {
             if detail == Detail::Compact {
                 visible_chars(line.unwrap_or(part), |c| self.compact_char(target, c));
             } else {
-                ascii_bytes(line.unwrap_or(part), |b| {
-                    let style = if markdown {
-                        self.state.highlight(b)
-                    } else {
-                        Style::Normal
-                    };
-                    self.byte(target, b, style);
-                });
+                self.full_line(target, line.unwrap_or(part), markdown);
             }
             if line.is_some() {
                 if detail == Detail::Compact {

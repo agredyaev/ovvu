@@ -23,6 +23,19 @@ pub(crate) fn visible_chars(text: &str, mut emit: impl FnMut(char)) {
     }
 }
 
+// Eight ASCII lanes at a time. Reject non-ASCII first; the guarded
+// subtraction and addition cannot borrow/carry into neighboring lanes.
+pub(crate) fn printable_ascii(bytes: &[u8]) -> bool {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const LOW: u64 = 0x2020_2020_2020_2020;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    let (words, tail) = bytes.as_chunks::<8>();
+    words.iter().all(|word| {
+        let v = u64::from_ne_bytes(*word);
+        v & HIGH == 0 && ((v | HIGH) - LOW) & HIGH == HIGH && (v + ONE) & HIGH == 0
+    }) && tail.iter().all(|b| (b' '..=b'~').contains(b))
+}
+
 pub(crate) const MAX_WIDTH: usize = 240;
 pub(crate) const MAX_ROWS: usize = 80;
 
@@ -175,33 +188,70 @@ impl Screen {
         self.styles[..half].fill(0);
     }
 
+    // One contiguous glyph span, one packed style span. Preserve the
+    // adjacent nibble at either boundary (including odd-width padding).
+    fn fill_style(&mut self, row: usize, left: usize, right: usize, style: Style) {
+        if left == right {
+            return;
+        }
+        let base = row * self.style_stride();
+        let code = style as u8;
+        let mut left = left;
+        let mut right = right;
+        if !left.is_multiple_of(2) {
+            self.set_style(row, left, style);
+            left += 1;
+        }
+        if !right.is_multiple_of(2) && right > left {
+            right -= 1;
+            self.set_style(row, right, style);
+        }
+        self.styles[base + left / 2..base + right / 2].fill(code | code << 4);
+    }
+
+    pub(crate) fn put_span(&mut self, row: usize, col: usize, bytes: &[u8], style: Style) {
+        debug_assert!(printable_ascii(bytes));
+        debug_assert!(col + bytes.len() <= self.width);
+        let start = row * self.width + col;
+        self.glyphs[start..start + bytes.len()].copy_from_slice(bytes);
+        self.fill_style(row, col, col + bytes.len(), style);
+    }
+
     /// Clipped row paint; non-ASCII and controls become visible placeholders.
-    /// Full grapheme handling is deferred, not approximated by scalar width.
     pub fn paint(&mut self, row: usize, col: usize, text: &str, style: Style) {
         let (width, rows) = self.size();
         if row >= rows || col >= width {
             return;
         }
+        let count = text.len().min(width - col);
+        let bytes = &text.as_bytes()[..count];
+        if printable_ascii(bytes) {
+            self.put_span(row, col, bytes, style);
+            return;
+        }
         let start = row * width + col;
-        for (i, c) in text.chars().take(width - col).enumerate() {
-            self.glyphs[start + i] = if (' '..='~').contains(&c) {
+        let mut count = 0;
+        for c in text.chars().take(width - col) {
+            self.glyphs[start + count] = if (' '..='~').contains(&c) {
                 c as u8
             } else {
                 b'?'
             };
-            self.set_style(row, col + i, style);
+            count += 1;
         }
+        self.fill_style(row, col, col + count, style);
     }
 
     /// Quiet, trusted ASCII chrome. Never part of untrusted content parsing.
     pub fn horizontal_rule(&mut self, row: usize, left: usize, right: usize) {
         let (width, rows) = self.size();
-        if row >= rows {
+        let left = left.min(width);
+        let right = right.min(width);
+        if row >= rows || left >= right {
             return;
         }
-        for col in left.min(width)..right.min(width) {
-            self.put_ascii(row, col, b'-', Style::Divider);
-        }
+        self.glyphs[row * width + left..row * width + right].fill(b'-');
+        self.fill_style(row, left, right, Style::Divider);
     }
 
     pub fn vertical_rule(&mut self, col: usize, top: usize, bottom: usize) {
@@ -401,41 +451,68 @@ impl Screen {
                 (start, end)
             };
             while i < end {
-                if !changed(i, row, i - row * width) {
-                    if DIFF
-                        && self.unicode.is_none()
-                        && i != 0
-                        && (i - start).is_multiple_of(8)
-                        && end - i >= 8
-                    {
-                        let s = style_start + (i - start) / 2;
-                        let delta = (word8(&glyphs[i..i + 8]) ^ word8(&previous_glyphs[i..i + 8]))
-                            | u64::from(
-                                word4(&styles[s..s + 4]) ^ word4(&previous_styles[s..s + 4]),
-                            );
-                        if delta == 0 {
-                            i += 8;
-                            continue;
-                        }
+                // Compare whole aligned eight-cell blocks before visiting
+                // individual lanes; row equality above handles stable rows.
+                if DIFF
+                    && first != 0
+                    && self.unicode.is_none()
+                    && i != 0
+                    && (i - start).is_multiple_of(8)
+                    && end - i >= 8
+                {
+                    let s = style_start + (i - start) / 2;
+                    let delta = (word8(&glyphs[i..i + 8]) ^ word8(&previous_glyphs[i..i + 8]))
+                        | u64::from(word4(&styles[s..s + 4]) ^ word4(&previous_styles[s..s + 4]));
+                    if delta == 0 {
+                        i += 8;
+                        continue;
                     }
+                }
+                if !changed(i, row, i - row * width) {
                     i += 1;
                     continue;
                 }
-                let start = i;
+                let run_start = i;
                 let style = code_at(styles, stride, row, i - row * width);
                 i += 1;
-                while i < end
-                    && changed(i, row, i - row * width)
-                    && code_at(styles, stride, row, i - row * width) == style
-                {
+                while i < end {
+                    if DIFF && (i - start).is_multiple_of(8) && end - i >= 8 {
+                        let s = style_start + (i - start) / 2;
+                        let packed = u32::from(style) * 0x1111_1111;
+                        if word4(&styles[s..s + 4]) == packed {
+                            // A full frame writes every cell in its trimmed
+                            // region. A diff may skip per-cell tests only
+                            // when all eight glyphs or all eight styles differ.
+                            let all_glyphs_differ = || {
+                                let d =
+                                    word8(&glyphs[i..i + 8]) ^ word8(&previous_glyphs[i..i + 8]);
+                                (((d & 0x7f7f_7f7f_7f7f_7f7f) + 0x7f7f_7f7f_7f7f_7f7f) | d)
+                                    & 0x8080_8080_8080_8080
+                                    == 0x8080_8080_8080_8080
+                            };
+                            let all_styles_differ = || {
+                                let d = word4(&previous_styles[s..s + 4]) ^ packed;
+                                (((d & 0x7777_7777) + 0x7777_7777) | d) & 0x8888_8888 == 0x8888_8888
+                            };
+                            if first == 0 || all_glyphs_differ() || all_styles_differ() {
+                                i += 8;
+                                continue;
+                            }
+                        }
+                    }
+                    if !changed(i, row, i - row * width)
+                        || code_at(styles, stride, row, i - row * width) != style
+                    {
+                        break;
+                    }
                     i += 1;
                 }
-                write!(out, "\x1b[{};{}H", row + 1, start % width + 1)?;
+                write!(out, "\x1b[{};{}H", row + 1, run_start % width + 1)?;
                 if active != Some(style) {
                     out.write_all(style_sgr(style))?;
                     active = Some(style);
                 }
-                let run = &glyphs[start..i];
+                let run = &glyphs[run_start..i];
                 // The trusted prompt marker occupies one ASCII plane cell.
                 // Only these chrome styles substitute a fixed width-one glyph.
                 // No Unicode plane allocation merely to display the prompt.
@@ -452,7 +529,8 @@ impl Screen {
                     for (j, &b) in run.iter().enumerate() {
                         if b == UNICODE {
                             out.write_all(&run[from..j])?;
-                            let c = char::from_u32(plane[start + j]).expect("valid Unicode glyph");
+                            let c =
+                                char::from_u32(plane[run_start + j]).expect("valid Unicode glyph");
                             out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?;
                             from = j + 1;
                         }
@@ -461,7 +539,7 @@ impl Screen {
                 } else {
                     out.write_all(run)?;
                 }
-                count += i - start;
+                count += i - run_start;
             }
         }
         if count != 0 || first == 0 {
@@ -475,6 +553,63 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn printable_ascii_swar_matches_scalar_every_byte_and_lane() {
+        for byte in 0..=255u8 {
+            for lane in 0..19 {
+                let mut bytes = [b' '; 19];
+                bytes[lane] = byte;
+                assert_eq!(printable_ascii(&bytes), (b' '..=b'~').contains(&byte));
+            }
+        }
+        let mut seed = 0x1234_5678u64;
+        let mut bytes = [0u8; 240];
+        for len in 0..=240 {
+            for b in &mut bytes {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 32) as u8;
+            }
+            assert_eq!(
+                printable_ascii(&bytes[..len]),
+                bytes[..len].iter().all(|b| (b' '..=b'~').contains(b))
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_spans_preserve_packed_neighbors_at_every_alignment() {
+        for width in [12, 13, 119, 120, 239, 240] {
+            for left in 0..width {
+                for len in [0, 1, 2, 3, 7, 8, 15, 16, width - left] {
+                    let len = len.min(width - left);
+                    let mut a = Screen::new(width, 3).unwrap();
+                    let mut b = Screen::new(width, 3).unwrap();
+                    for c in 0..width {
+                        a.put_ascii(1, c, b'x', Style::Warning);
+                        b.put_ascii(1, c, b'x', Style::Warning);
+                    }
+                    a.put_span(
+                        1,
+                        left,
+                        &b"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"[..len.min(32)],
+                        Style::Accent,
+                    );
+                    for c in left..left + len.min(32) {
+                        b.put_ascii(1, c, b'y', Style::Accent);
+                    }
+                    assert_eq!(a.glyphs, b.glyphs);
+                    assert_eq!(a.styles, b.styles);
+                    a.horizontal_rule(1, left, left + len);
+                    for c in left..left + len {
+                        b.put_ascii(1, c, b'-', Style::Divider);
+                    }
+                    assert_eq!(a.glyphs, b.glyphs);
+                    assert_eq!(a.styles, b.styles);
+                }
+            }
+        }
+    }
+
     #[test]
     fn prompt_chevrons_are_distinct_and_do_not_allocate_unicode_plane() {
         let mut screen = Screen::new(40, 12).unwrap();
