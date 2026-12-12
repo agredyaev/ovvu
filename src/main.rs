@@ -453,16 +453,15 @@ fn editor_status(screen: &mut Screen, runtime: &Runtime, active: SessionId) -> i
 // Slots are not closed/reused until this shell exits.
 #[derive(Default)]
 struct Shell {
+    #[cfg(feature = "fixtures")]
     labels: Vec<[u8; 24]>,
+    #[cfg(not(feature = "fixtures"))]
+    label: [u8; 24],
     detail: Detail,
 }
 
 impl Shell {
     fn remember(&mut self, id: SessionId, name: &str) {
-        let i = id.number() - 1;
-        if self.labels.len() <= i {
-            self.labels.resize(i + 1, [0; 24]);
-        }
         let mut label = [0; 24];
         let mut chars = name.chars();
         for b in &mut label {
@@ -478,7 +477,19 @@ impl Shell {
         if chars.next().is_some() {
             label[21..].copy_from_slice(b"...");
         }
-        self.labels[i] = label;
+        #[cfg(feature = "fixtures")]
+        {
+            let i = id.number() - 1;
+            if self.labels.len() <= i {
+                self.labels.resize(i + 1, [0; 24]);
+            }
+            self.labels[i] = label;
+        }
+        #[cfg(not(feature = "fixtures"))]
+        {
+            debug_assert_eq!(id.number(), 1);
+            self.label = label;
+        }
     }
     fn path(&mut self, id: SessionId, path: &Path) {
         self.remember(
@@ -489,8 +500,11 @@ impl Shell {
         );
     }
     fn label(&self, id: SessionId) -> &str {
-        self.labels
-            .get(id.number() - 1)
+        #[cfg(feature = "fixtures")]
+        let label = self.labels.get(id.number() - 1);
+        #[cfg(not(feature = "fixtures"))]
+        let label = (id.number() == 1).then_some(&self.label);
+        label
             .map(|b| {
                 let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
                 std::str::from_utf8(&b[..end]).expect("ASCII label")

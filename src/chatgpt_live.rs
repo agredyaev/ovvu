@@ -902,12 +902,7 @@ pub struct Prepared<'c, 'a> {
     wire: Vec<u8>,
 }
 fn validate_model(a: &ureq::Agent, token: &str, model: &str) -> io::Result<()> {
-    let mut listed = false;
-    super::models(&get(a, MODELS_URL, Some(token))?, |slug, _| {
-        listed |= slug == model;
-        Ok(())
-    })?;
-    if !listed {
+    if !super::contains_model(&get(a, MODELS_URL, Some(token))?, model)? {
         return Err(error("model not in account catalog"));
     }
     Ok(())

@@ -310,6 +310,73 @@ pub fn models(bytes: &[u8], mut visit: impl FnMut(&str, &str) -> io::Result<()>)
     Ok(())
 }
 
+// Membership is a validation-only operation: no list of decoded rows
+// and no externally visible callback before the entire catalog is valid.
+// Keep models()'s validation-before-callback contract for CLI listing.
+struct MatchRows<'a>(&'a str);
+impl<'de> serde::de::DeserializeSeed<'de> for MatchRows<'_> {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for MatchRows<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a models array")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut found = false;
+        while let Some(m) = seq.next_element::<Model<'de>>()? {
+            found |= m.visibility == "list" && !m.slug.is_empty() && m.slug == self.0;
+        }
+        Ok(found)
+    }
+}
+struct MatchCatalog<'a>(&'a str);
+impl<'de> serde::de::Visitor<'de> for MatchCatalog<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a model catalog")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        use serde::de::Error;
+        let mut found = None;
+        while let Some(key) = map.next_key::<Text<'de>>()? {
+            if key.0 == "models" {
+                if found.is_some() {
+                    return Err(A::Error::duplicate_field("models"));
+                }
+                found = Some(map.next_value_seed(MatchRows(self.0))?);
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        found.ok_or_else(|| A::Error::missing_field("models"))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        use serde::de::Error;
+        seq.next_element_seed(MatchRows(self.0))?
+            .ok_or_else(|| A::Error::invalid_length(0, &"one catalog field"))
+    }
+}
+/// Check account catalog membership in one pass, validating every row,
+/// even after a match. No intermediate model array is retained.
+pub fn contains_model(bytes: &[u8], model: &str) -> io::Result<bool> {
+    use serde::Deserializer;
+    if bytes.len() > MAX_EVENT {
+        return Err(invalid("model catalog exceeds budget"));
+    }
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let found = decoder
+        .deserialize_struct("Catalog", &["models"], MatchCatalog(model))
+        .map_err(|_| invalid("invalid model catalog"))?;
+    decoder
+        .end()
+        .map_err(|_| invalid("invalid model catalog"))?;
+    Ok(found)
+}
+
 // Serde's direct Cow borrow support does not apply through Option<Cow>.
 // A transparent one-field wrapper borrows plain JSON strings and owns only
 // text that requires unescaping. No retained allocation or additional field.
@@ -407,6 +474,36 @@ mod tests {
         models(br#"{"models":[{"slug":"b","display_name":"B","visibility":"list"},{"slug":"x","display_name":"X","visibility":"hidden"},{"slug":"a","display_name":"A","visibility":"list"}]}"#,|slug,name|{rows.push((slug.to_owned(),name.to_owned()));Ok(())}).unwrap();
         assert_eq!(rows, [("b".into(), "B".into()), ("a".into(), "A".into())]);
     }
+    #[test]
+    fn membership_matches_validating_list_and_rejects_late_malformed_rows() {
+        for bytes in [
+            r#"{"models":[{"slug":"m","display_name":"M","visibility":"list"}]}"#,
+            r#"{"models":[{"slug":"m","display_name":"M","visibility":"hidden"}]}"#,
+            r#"{"mo\u0064els":[{"slug":"\u006d","display_name":"\u004d","visibility":"list"}],"extra":null}"#,
+            r#"{"models":[["m","M","list"]]}"#,
+            r#"[[["m","M","list"]]]"#,
+            r#"{"models":[]}"#,
+            r#"{"models":[{"slug":"m","display_name":"M","visibility":"list"},{"slug":"x","visibility":"list"}]}"#,
+            r#"{"models":[{"slug":"m","display_name":"M","visibility":"list"}],"models":[]}"#,
+            r#"{"models":null}"#,
+            r#"{"models":[]} trailing"#,
+            r#"{}"#,
+            r#"{"models":[{"slug":"m","display_name":5,"visibility":"list"}]}"#,
+            r#"[[],[]]"#,
+        ] {
+            for model in ["m", "x", ""] {
+                let mut expected = false;
+                let old = models(bytes.as_bytes(), |slug, _| {
+                    expected |= slug == model;
+                    Ok(())
+                })
+                .map(|_| expected);
+                let new = contains_model(bytes.as_bytes(), model);
+                assert_eq!(old.ok(), new.ok(), "{bytes} / {model}");
+            }
+        }
+    }
+
     #[test]
     fn sse_text_and_terminal() {
         let bytes=b":keepalive\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\ndata: \"delta\":\"lo\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";

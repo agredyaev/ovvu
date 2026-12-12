@@ -147,12 +147,10 @@ impl Catalog {
     }
     pub fn find(&self, kind: EntryKind, name: &str) -> Option<usize> {
         let empty = kind == EntryKind::Skill;
-        self.details
-            .empty_rows()
-            .enumerate()
-            .find_map(|(i, is_empty)| {
-                (is_empty == empty && self.names.get(i) == Some(name.as_bytes())).then_some(i)
-            })
+        self.names
+            .rows()
+            .zip(self.details.empty_rows())
+            .position(|(bytes, is_empty)| is_empty == empty && bytes == name.as_bytes())
     }
 
     /// Load one selected skill into caller-owned scratch, from a trusted root.
