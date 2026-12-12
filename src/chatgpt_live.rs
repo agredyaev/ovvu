@@ -46,9 +46,9 @@ fn host_id() -> io::Result<String> {
     }
     Ok(s)
 }
-impl Local<'_> {
+impl Local {
     fn host(&self) -> io::Result<String> {
-        if let Some(b) = self.read("host")? {
+        if let Some(b) = self.read(c"host")? {
             let s = String::from_utf8(b).map_err(|_| error("invalid host identifier"))?;
             if !s.starts_with("urn:uuid:") || s.len() != 45 {
                 return Err(error("invalid host identifier"));
@@ -56,18 +56,18 @@ impl Local<'_> {
             return Ok(s);
         }
         let s = host_id()?;
-        self.write("host", s.as_bytes())?;
+        self.write(c"host", s.as_bytes())?;
         Ok(s)
     }
     #[cfg(test)]
     fn profile(&self) -> io::Result<Option<Profile>> {
-        self.read("connection.json")?
+        self.read(c"connection.json")?
             .map(|b| serde_json::from_slice(&b).map_err(|_| error("invalid protected profile")))
             .transpose()
     }
     fn save<S: Serialize>(&self, p: &Profile<S>) -> io::Result<()> {
         self.write(
-            "connection.json",
+            c"connection.json",
             &serde_json::to_vec(p).map_err(|_| error("cannot encode protected profile"))?,
         )
     }
@@ -374,7 +374,7 @@ fn verified_identity(token: &str, jwks: &[u8], client: &str) -> io::Result<Ident
 }
 pub fn login(dir: &Path) -> io::Result<()> {
     let local = Local::open(dir, true)?;
-    let prior_bytes = local.read("connection.json")?;
+    let prior_bytes = local.read(c"connection.json")?;
     let prior = prior_bytes.as_deref().map(parse_profile).transpose()?;
     let host = local.host()?;
     if prior.as_ref().is_some_and(|p| p.host.as_ref() != host) {
@@ -449,13 +449,19 @@ fn parse_profile(bytes: &[u8]) -> io::Result<Profile<Borrowed<'_>>> {
     serde_json::from_slice(bytes).map_err(|_| error("invalid protected profile"))
 }
 fn connected_with(
-    local: &Local<'_>,
+    local: &Local,
+    expected: Option<(&str, u64)>,
     renew: impl FnOnce(Profile<Borrowed<'_>>) -> io::Result<(Box<str>, u64)>,
 ) -> io::Result<(Box<str>, u64)> {
     let bytes = local
-        .read("connection.json")?
+        .read(c"connection.json")?
         .ok_or_else(|| error("sign in with ChatGPT first"))?;
     let p = parse_profile(&bytes)?;
+    if expected.is_some_and(|(token, expiry)| {
+        p.tokens.access_token.as_ref() != token || p.expires_at != expiry
+    }) {
+        return Err(error("active profile credentials changed; reconnect"));
+    }
     if p.host.as_ref() != local.host()? || !p.tokens.usable() {
         return Err(error(
             "connection invalid or plan usage not granted; sign in again",
@@ -499,7 +505,7 @@ fn refresh_form(p: &Profile<Borrowed<'_>>) -> io::Result<String> {
         .finish())
 }
 fn refresh_result(
-    local: &Local<'_>,
+    local: &Local,
     mut p: Profile<Borrowed<'_>>,
     status: u16,
     bytes: &[u8],
@@ -607,8 +613,12 @@ fn refresh_result(
     }
     Ok(live_token(replacement))
 }
-fn connected(local: &Local<'_>, a: &ureq::Agent) -> io::Result<(Box<str>, u64)> {
-    connected_with(local, |p| {
+fn connected(
+    local: &Local,
+    a: &ureq::Agent,
+    expected: Option<(&str, u64)>,
+) -> io::Result<(Box<str>, u64)> {
+    connected_with(local, expected, |p| {
         let form = refresh_form(&p)?;
         let mut response = a
             .post(TOKEN)
@@ -639,7 +649,7 @@ fn connected(local: &Local<'_>, a: &ureq::Agent) -> io::Result<(Box<str>, u64)> 
 pub fn list(dir: &Path) -> io::Result<()> {
     let local = Local::open(dir, false)?;
     let a = agent();
-    let (access_token, _) = connected(&local, &a)?;
+    let (access_token, _) = connected(&local, &a, None)?;
     let b = get(&a, MODELS_URL, Some(&access_token))?;
     super::models(&b, |slug, name| {
         println!("{slug:?} {name:?}");
@@ -753,7 +763,7 @@ fn response_diagnostic(
 /// Validated, exclusively locked account and selected model. No credentials
 /// leave this module; the caller explicitly supplies the text conversation.
 pub struct Connection<'a> {
-    _lock: std::fs::File,
+    local: Local,
     access_token: Box<str>,
     expires_at: u64,
     agent: ureq::Agent,
@@ -772,17 +782,10 @@ impl<'a> Connection<'a> {
         }
         let local = Local::open(dir, false)?;
         let agent = agent();
-        let (access_token, expires_at) = connected(&local, &agent)?;
-        let mut listed = false;
-        super::models(&get(&agent, MODELS_URL, Some(&access_token))?, |slug, _| {
-            listed |= slug == model;
-            Ok(())
-        })?;
-        if !listed {
-            return Err(error("model not in account catalog"));
-        }
+        let (access_token, expires_at) = connected(&local, &agent, None)?;
+        validate_model(&agent, &access_token, model)?;
         Ok(Self {
-            _lock: local.into_lock(),
+            local,
             access_token,
             expires_at,
             agent,
@@ -793,14 +796,29 @@ impl<'a> Connection<'a> {
     /// Close this selected account's transport scope, including blocked reads.
     /// The caller must persist cancellation intent first. This does not confirm
     /// a remote terminal outcome and the closed Agent must not be reused.
+    #[cfg(test)]
     pub fn shutdown(&self) {
         self.agent.clone().shutdown();
     }
 
-    pub fn prepare(&self, input: &[Message<'_>]) -> io::Result<Prepared<'_, 'a>> {
+    fn renew_if_needed(
+        &mut self,
+        renew: impl FnOnce(&Self) -> io::Result<(Box<str>, u64)>,
+    ) -> io::Result<()> {
+        self.local.check()?;
         if expires_soon(self.expires_at)? {
-            return Err(error("connection expired; sign in again"));
+            let (access_token, expires_at) = renew(self)?;
+            self.local.check()?;
+            if expires_soon(expires_at)? {
+                return Err(error("renewed credentials expire too soon"));
+            }
+            self.access_token = access_token;
+            self.expires_at = expires_at;
         }
+        Ok(())
+    }
+
+    pub fn prepare(&mut self, input: &[Message<'_>]) -> io::Result<Prepared<'_, 'a>> {
         let mut wire = Vec::new();
         super::encode(self.model, input, &mut wire)?;
         Ok(Prepared {
@@ -810,7 +828,7 @@ impl<'a> Connection<'a> {
     }
 
     pub fn prepare_history(
-        &self,
+        &mut self,
         prompt: &str,
         visit: impl FnMut(
             &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
@@ -818,9 +836,6 @@ impl<'a> Connection<'a> {
     ) -> io::Result<Prepared<'_, 'a>> {
         let mut wire = Vec::new();
         super::encode_history(self.model, prompt, &mut wire, visit)?;
-        if expires_soon(self.expires_at)? {
-            return Err(error("connection expired; sign in again"));
-        }
         Ok(Prepared {
             connection: self,
             wire,
@@ -828,7 +843,7 @@ impl<'a> Connection<'a> {
     }
 
     pub fn generate(
-        &self,
+        &mut self,
         input: &[Message<'_>],
         emit: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -883,20 +898,40 @@ impl<'a> Connection<'a> {
 /// Encoded request bound to the exact validated connection. Owned wire only;
 /// no history copy or credentials leave the adapter.
 pub struct Prepared<'c, 'a> {
-    connection: &'c Connection<'a>,
+    connection: &'c mut Connection<'a>,
     wire: Vec<u8>,
 }
+fn validate_model(a: &ureq::Agent, token: &str, model: &str) -> io::Result<()> {
+    let mut listed = false;
+    super::models(&get(a, MODELS_URL, Some(token))?, |slug, _| {
+        listed |= slug == model;
+        Ok(())
+    })?;
+    if !listed {
+        return Err(error("model not in account catalog"));
+    }
+    Ok(())
+}
 impl Prepared<'_, '_> {
+    // The existing worker owns the mutable connection. A cancellation closure
+    // retains only an Arc-backed Agent handle, not credentials or a new worker.
+    pub fn interrupt(&self) -> impl FnMut() + use<> {
+        let agent = self.connection.agent.clone();
+        move || agent.clone().shutdown()
+    }
     pub fn generate(self, emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
-        if expires_soon(self.connection.expires_at)? {
-            return Err(error("connection expired; sign in again"));
-        }
+        self.connection.renew_if_needed(|c| {
+            let (token, expiry) =
+                connected(&c.local, &c.agent, Some((&c.access_token, c.expires_at)))?;
+            validate_model(&c.agent, &token, c.model)?;
+            Ok((token, expiry))
+        })?;
         self.connection.send(&self.wire, emit)
     }
 }
 
 pub fn test(dir: &Path, model: &str) -> io::Result<()> {
-    let connection = Connection::open(dir, model)?;
+    let mut connection = Connection::open(dir, model)?;
     println!("Using ChatGPT plan. One explicit smoke request. Manage usage: {USAGE}");
     let mut out = io::stdout().lock();
     connection.generate(
@@ -1225,7 +1260,7 @@ mod tests {
         p.tokens.refresh_token = "old+refresh&fixture".into();
         local.save(&p).unwrap();
         assert_eq!(
-            connected_with(&local, |_| panic!("fresh profile must not renew"))
+            connected_with(&local, None, |_| panic!("fresh profile must not renew"))
                 .unwrap()
                 .0
                 .as_ref(),
@@ -1233,7 +1268,7 @@ mod tests {
         );
         p.expires_at = t.saturating_sub(1);
         local.save(&p).unwrap();
-        let prior = local.read("connection.json").unwrap().unwrap();
+        let prior = local.read(c"connection.json").unwrap().unwrap();
         let parsed = parse_profile(&prior).unwrap();
         let form = refresh_form(&parsed).unwrap();
         assert_eq!(
@@ -1250,7 +1285,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"id_token":token,"access_token":"new-access","refresh_token":refresh,"token_type":"Bearer","scope":scope,"expires_in":expires})).unwrap()
         };
         let apply = |status, bytes: &[u8]| {
-            connected_with(&local, |profile| {
+            connected_with(&local, None, |profile| {
                 refresh_result(&local, profile, status, bytes, || Ok(jwks.clone()))
             })
         };
@@ -1263,7 +1298,7 @@ mod tests {
             let mut bad = good.clone();
             bad[key] = value;
             assert!(apply(200, &response(&sign(&bad), SCOPES, "new-refresh", 3600)).is_err());
-            assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+            assert_eq!(local.read(c"connection.json").unwrap().unwrap(), prior);
         }
         for bad in [
             response(&valid, SCOPES, p.tokens.refresh_token.as_str(), 3600),
@@ -1272,7 +1307,7 @@ mod tests {
             b"{}".to_vec(),
         ] {
             assert!(apply(200, &bad).is_err());
-            assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+            assert_eq!(local.read(c"connection.json").unwrap().unwrap(), prior);
         }
         for (status, error) in [
             (503, "invalid_grant"),
@@ -1282,10 +1317,10 @@ mod tests {
         ] {
             let body = serde_json::to_vec(&serde_json::json!({"error":error})).unwrap();
             assert!(apply(status, &body).is_err());
-            assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+            assert_eq!(local.read(c"connection.json").unwrap().unwrap(), prior);
         }
-        assert!(connected_with(&local, |_| Err(error("fixture network failure"))).is_err());
-        assert_eq!(local.read("connection.json").unwrap().unwrap(), prior);
+        assert!(connected_with(&local, None, |_| Err(error("fixture network failure"))).is_err());
+        assert_eq!(local.read(c"connection.json").unwrap().unwrap(), prior);
         let mut no_nonce = good.clone();
         no_nonce.as_object_mut().unwrap().remove("nonce");
         let renewed = sign(&no_nonce);
@@ -1300,12 +1335,14 @@ mod tests {
         assert_eq!(saved.expires_at, expiry);
         assert_eq!(fixture_connected(&local).unwrap().0.as_ref(), "new-access");
         // Scope reduction is durable but never permits inference or another refresh.
-        local.write("connection.json", &prior).unwrap();
+        local.write(c"connection.json", &prior).unwrap();
         assert!(apply(200, &response(&valid, "openid", "new-refresh", 3600)).is_err());
         let disabled = local.profile().unwrap().unwrap();
         assert_eq!(disabled.tokens.refresh_token, "new-refresh");
         assert!(!disabled.tokens.enabled());
-        assert!(connected_with(&local, |_| panic!("disabled profile must not renew")).is_err());
+        assert!(
+            connected_with(&local, None, |_| panic!("disabled profile must not renew")).is_err()
+        );
         // Known terminal refresh errors clear tokens and keep the registration.
         for code in [
             "invalid_grant",
@@ -1315,7 +1352,7 @@ mod tests {
             "refresh_token_invalidated",
             "refresh_token_reused",
         ] {
-            local.write("connection.json", &prior).unwrap();
+            local.write(c"connection.json", &prior).unwrap();
             let body = serde_json::to_vec(&serde_json::json!({"error":code})).unwrap();
             assert!(apply(400, &body).is_err());
             let saved = local.profile().unwrap().unwrap();
@@ -1328,7 +1365,9 @@ mod tests {
                     && saved.tokens.refresh_token.is_empty()
                     && saved.tokens.id_token.is_empty()
             );
-            assert!(connected_with(&local, |_| panic!("cleared profile must not renew")).is_err());
+            assert!(
+                connected_with(&local, None, |_| panic!("cleared profile must not renew")).is_err()
+            );
         }
         let (prefix, signature) = valid.rsplit_once('.').unwrap();
         let mut bytes = URL_SAFE_NO_PAD.decode(signature).unwrap();
@@ -1402,10 +1441,79 @@ mod tests {
         }
     }
 
-    // Exact GEN96 layout, compiled only into the offline test binary.
+    // Historical path-based profile admission; test-only baseline, no live
+    // credentials/network. Keep the old path+lock layout for existing probes.
+    #[allow(dead_code)]
+    struct PreviousLocal<'a> {
+        dir: &'a Path,
+        lock: std::fs::File,
+    }
+    impl<'a> PreviousLocal<'a> {
+        fn open(dir: &'a Path) -> io::Result<Self> {
+            use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+            let private = |meta: &fs::Metadata, directory| {
+                (if directory {
+                    meta.is_dir()
+                } else {
+                    meta.is_file()
+                }) && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.permissions().mode() & 0o077 == 0
+            };
+            if !private(&fs::symlink_metadata(dir)?, true) {
+                return Err(error("invalid baseline directory"));
+            }
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dir.join("lock"))?;
+            if !private(&lock.metadata()?, false)
+                || unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+            {
+                return Err(error("invalid baseline lock"));
+            }
+            Ok(Self { dir, lock })
+        }
+        fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(self.dir.join(name))?;
+            let meta = file.metadata()?;
+            if !meta.is_file()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.permissions().mode() & 0o077 != 0
+            {
+                return Err(error("invalid baseline file"));
+            }
+            let mut bytes = Vec::new();
+            file.take((crate::journal::MAX_PAYLOAD + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > crate::journal::MAX_PAYLOAD {
+                return Err(error("baseline file exceeds budget"));
+            }
+            Ok(bytes)
+        }
+    }
+
+    // Exact previously accepted Connection fields; offline fresh-profile A/B.
+    #[allow(dead_code)]
+    struct PreviousConnection<'a> {
+        _lock: std::fs::File,
+        access_token: Box<str>,
+        expires_at: u64,
+        agent: ureq::Agent,
+        model: &'a str,
+    }
+
+    // Exact historical full-profile layout.
     #[allow(dead_code)]
     struct LegacyConnection<'a> {
-        _local: Local<'a>,
+        _local: PreviousLocal<'a>,
         profile: Profile,
         agent: ureq::Agent,
         model: &'a str,
@@ -1428,11 +1536,11 @@ mod tests {
         }
     }
 
-    fn fixture_connected(local: &Local<'_>) -> io::Result<(Box<str>, u64)> {
-        connected_with(local, |_| Err(error("expired fixture; no network")))
+    fn fixture_connected(local: &Local) -> io::Result<(Box<str>, u64)> {
+        connected_with(local, None, |_| Err(error("expired fixture; no network")))
     }
 
-    fn legacy_connected(local: &Local<'_>) -> io::Result<Profile> {
+    fn legacy_connected(local: &Local) -> io::Result<Profile> {
         let p = local
             .profile()?
             .ok_or_else(|| error("sign in with ChatGPT first"))?;
@@ -1477,20 +1585,20 @@ mod tests {
         let host = local.host().unwrap();
         let mut p = fixture_profile(host.clone(), 2048);
         local.save(&p).unwrap();
-        let bytes = local.read("connection.json").unwrap().unwrap();
+        let bytes = local.read(c"connection.json").unwrap().unwrap();
         let full = legacy_connected(&local).unwrap();
         let (token, expiry) = fixture_connected(&local).unwrap();
         assert_eq!(token.as_ref(), full.tokens.access_token);
         assert_eq!(expiry, full.expires_at);
-        assert_eq!(local.read("connection.json").unwrap().unwrap(), bytes);
+        assert_eq!(local.read(c"connection.json").unwrap().unwrap(), bytes);
         assert!(std::mem::size_of::<Connection>() < std::mem::size_of::<LegacyConnection>());
         assert_eq!(
             std::mem::size_of::<Option<Connection>>(),
             std::mem::size_of::<Connection>()
         );
         // Same model, token, expiry and Prepared boundary, no HTTP call.
-        let connection = Connection {
-            _lock: local.into_lock(),
+        let mut connection = Connection {
+            local,
             access_token: token,
             expires_at: expiry,
             agent: agent(),
@@ -1572,7 +1680,7 @@ mod tests {
             &format!("\"{}\"", p.tokens.access_token),
             &format!("\"\\u0061{}\"", &p.tokens.access_token[1..]),
         );
-        local.write("connection.json", escaped.as_bytes()).unwrap();
+        local.write(c"connection.json", escaped.as_bytes()).unwrap();
         let b: Profile<Borrowed<'_>> = serde_json::from_str(&escaped).unwrap();
         assert!(matches!(b.subject.0, Cow::Owned(_)));
         assert!(matches!(b.tokens.access_token.0, Cow::Owned(_)));
@@ -1586,7 +1694,7 @@ mod tests {
             let mut bad = v.clone();
             bad.as_object_mut().unwrap().remove(key);
             local
-                .write("connection.json", &serde_json::to_vec(&bad).unwrap())
+                .write(c"connection.json", &serde_json::to_vec(&bad).unwrap())
                 .unwrap();
             assert!(legacy_connected(&local).is_err());
             assert!(fixture_connected(&local).is_err());
@@ -1612,16 +1720,39 @@ mod tests {
                     t.remove(key);
                 }
                 local
-                    .write("connection.json", &serde_json::to_vec(&bad).unwrap())
+                    .write(c"connection.json", &serde_json::to_vec(&bad).unwrap())
                     .unwrap();
                 assert!(legacy_connected(&local).is_err());
                 assert!(fixture_connected(&local).is_err());
             }
         }
         local
-            .write("connection.json", b"{\"host\":\"x\",\"host\":\"y\"}")
+            .write(c"connection.json", b"{\"host\":\"x\",\"host\":\"y\"}")
             .unwrap();
         assert!(fixture_connected(&local).is_err());
+    }
+
+    fn report_profile(
+        mode: &str,
+        size: usize,
+        retained: usize,
+        start: Instant,
+        before: (u64, u64),
+        live_before: u64,
+    ) {
+        let elapsed = start.elapsed().as_nanos();
+        let after = crate::process::probe::snapshot();
+        let live = crate::process::probe::live_bytes();
+        println!(
+            "profile_probe mode={mode} size={size} retained_strings={retained} ns={elapsed} allocs={} requested_bytes={} live_bytes={}",
+            after.0 - before.0,
+            after.1 - before.1,
+            live - live_before
+        );
+        io::stdout().flush().unwrap();
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "done");
     }
 
     #[test]
@@ -1636,11 +1767,16 @@ mod tests {
         // Fixture is created in the external harness before process launch;
         // measuring a fresh reader avoids contaminating RSS with fixture writes.
         let path = std::path::PathBuf::from(std::env::var_os("OVVU_PROFILE_FIXTURE").unwrap());
-        let local = Local::open(&path, false).unwrap();
+        let before = crate::process::probe::snapshot();
+        let live_before = crate::process::probe::live_bytes();
         let start = Instant::now();
         match mode.as_str() {
             "old" => {
-                let profile = legacy_connected(&local).unwrap();
+                let local = PreviousLocal::open(&path).unwrap();
+                let profile: Profile =
+                    serde_json::from_slice(&local.read("connection.json").unwrap()).unwrap();
+                assert_eq!(profile.host.as_bytes(), local.read("host").unwrap());
+                assert!(profile.tokens.usable() && !expires_soon(profile.expires_at).unwrap());
                 let c = LegacyConnection {
                     _local: local,
                     profile,
@@ -1661,7 +1797,11 @@ mod tests {
                 std::hint::black_box(&c);
             }
             "gen97" => {
-                let p = legacy_connected(&local).unwrap();
+                let local = PreviousLocal::open(&path).unwrap();
+                let p: Profile =
+                    serde_json::from_slice(&local.read("connection.json").unwrap()).unwrap();
+                assert_eq!(p.host.as_bytes(), local.read("host").unwrap());
+                assert!(p.tokens.usable() && !expires_soon(p.expires_at).unwrap());
                 // Exact GEN97 field set; only used in the test oracle.
                 let c = (
                     local,
@@ -1683,30 +1823,258 @@ mod tests {
                 assert_eq!(line.trim(), "done");
                 std::hint::black_box(&c);
             }
-            "new" => {
-                let (access_token, expires_at) = fixture_connected(&local).unwrap();
-                let c = Connection {
-                    _lock: local.into_lock(),
+            "previous" => {
+                let local = PreviousLocal::open(&path).unwrap();
+                let a = agent();
+                let (access_token, expires_at) = {
+                    let bytes = local.read("connection.json").unwrap();
+                    let p = parse_profile(&bytes).unwrap();
+                    assert_eq!(p.host.as_ref().as_bytes(), local.read("host").unwrap());
+                    assert!(p.tokens.usable() && !expires_soon(p.expires_at).unwrap());
+                    live_token(p)
+                };
+                let c = PreviousConnection {
+                    _lock: local.lock,
                     access_token,
                     expires_at,
-                    agent: agent(),
+                    agent: a,
                     model: "fixture",
                 };
                 assert_eq!(c.access_token.len(), 2048);
-                println!(
-                    "profile_probe mode={mode} size={} retained_strings={} ns={}",
+                report_profile(
+                    &mode,
                     std::mem::size_of_val(&c),
                     c.access_token.len(),
-                    start.elapsed().as_nanos()
+                    start,
+                    before,
+                    live_before,
                 );
-                io::stdout().flush().unwrap();
-                let mut line = String::new();
-                io::stdin().read_line(&mut line).unwrap();
-                assert_eq!(line.trim(), "done");
+                std::hint::black_box(&c);
+            }
+            "new" => {
+                let local = Local::open(&path, false).unwrap();
+                let a = agent();
+                let (access_token, expires_at) = fixture_connected(&local).unwrap();
+                let c = Connection {
+                    local,
+                    access_token,
+                    expires_at,
+                    agent: a,
+                    model: "fixture",
+                };
+                assert_eq!(c.access_token.len(), 2048);
+                report_profile(
+                    &mode,
+                    std::mem::size_of_val(&c),
+                    c.access_token.len(),
+                    start,
+                    before,
+                    live_before,
+                );
                 std::hint::black_box(&c);
             }
             _ => panic!("unknown probe mode"),
         }
+    }
+
+    #[test]
+    #[ignore = "matched offline hot credential admission A/B; no network"]
+    fn active_admission_ab() {
+        let path = std::env::temp_dir().join(format!("ovvu-admission-{}", opaque().unwrap()));
+        let local = Local::open(&path, true).unwrap();
+        let host = local.host().unwrap();
+        let p = fixture_profile(host, 2048);
+        local.save(&p).unwrap();
+        let (access_token, expires_at) = fixture_connected(&local).unwrap();
+        let mut c = Connection {
+            local,
+            access_token,
+            expires_at,
+            agent: agent(),
+            model: "fixture",
+        };
+        const N: usize = 10000;
+        for round in 0..11 {
+            for mode in if round % 2 == 0 {
+                ["previous", "new"]
+            } else {
+                ["new", "previous"]
+            } {
+                let before = crate::process::probe::snapshot();
+                let live = crate::process::probe::live_bytes();
+                let start = Instant::now();
+                for _ in 0..N {
+                    if mode == "previous" {
+                        assert!(!expires_soon(std::hint::black_box(c.expires_at)).unwrap());
+                    } else {
+                        std::hint::black_box(&mut c)
+                            .renew_if_needed(|_| panic!("fresh fixture must not renew"))
+                            .unwrap();
+                    }
+                }
+                let ns = start.elapsed().as_nanos();
+                let after = crate::process::probe::snapshot();
+                assert_eq!(crate::process::probe::live_bytes(), live);
+                println!(
+                    "admission_ab round={round} mode={mode} iterations={N} ns={ns} allocs={} requested_bytes={}",
+                    after.0 - before.0,
+                    after.1 - before.1
+                );
+            }
+        }
+        drop(c);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn active_renewal_is_lazy_bound_and_fail_closed() {
+        let path = std::env::temp_dir().join(format!("ovvu-active-{}", opaque().unwrap()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let local = Local::open(&path, true).unwrap();
+        let host = local.host().unwrap();
+        let mut p = fixture_profile(host, 2048);
+        local.save(&p).unwrap();
+        let (access_token, expires_at) = fixture_connected(&local).unwrap();
+        let mut c = Connection {
+            local,
+            access_token,
+            expires_at,
+            agent: agent(),
+            model: "fixture",
+        };
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Connection>(), 96);
+        assert_eq!(
+            std::mem::size_of::<Local>(),
+            2 * std::mem::size_of::<std::fs::File>()
+        );
+        c.renew_if_needed(|_| panic!("fresh token must not renew"))
+            .unwrap();
+        assert_eq!(c.expires_at, expires_at);
+        // Advance the synthetic expiry without sleeping or reading real credentials.
+        p.expires_at = now().unwrap();
+        c.expires_at = p.expires_at;
+        c.local.save(&p).unwrap();
+        p.tokens.access_token = "changed-access".into();
+        c.local.save(&p).unwrap();
+        assert!(
+            c.renew_if_needed(|c| connected_with(
+                &c.local,
+                Some((&c.access_token, c.expires_at)),
+                |_| panic!("changed credentials must not renew")
+            ))
+            .is_err()
+        );
+        assert_eq!(c.access_token.len(), 2048);
+        p.tokens.access_token = c.access_token.to_string();
+        c.local.save(&p).unwrap();
+        assert!(
+            c.renew_if_needed(|_| Err(error("fixture catalog denied")))
+                .is_err()
+        );
+        assert!(c.renew_if_needed(|_| Ok(("expired".into(), 0))).is_err());
+        assert_eq!(c.expires_at, p.expires_at);
+        let replacement_expiry = now().unwrap() + 3600;
+        c.renew_if_needed(|c| {
+            connected_with(
+                &c.local,
+                Some((&c.access_token, c.expires_at)),
+                |mut old| {
+                    old.tokens.access_token = Borrowed("rotated-access".into());
+                    old.tokens.refresh_token = Borrowed("rotated-refresh".into());
+                    old.expires_at = replacement_expiry;
+                    c.local.save(&old)?;
+                    Ok(live_token(old))
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(c.access_token.as_ref(), "rotated-access");
+        assert_eq!(c.expires_at, replacement_expiry);
+        assert_eq!(
+            c.local.profile().unwrap().unwrap().tokens.refresh_token,
+            "rotated-refresh"
+        );
+        c.renew_if_needed(|_| panic!("rotation must not repeat"))
+            .unwrap();
+        assert!(Local::open(&path, false).is_err());
+        fs::rename(path.join("lock"), path.join("old-lock")).unwrap();
+        fs::write(path.join("lock"), b"").unwrap();
+        fs::set_permissions(path.join("lock"), fs::Permissions::from_mode(0o600)).unwrap();
+        // Fresh access token is not sufficient when the held lock is detached.
+        assert!(
+            c.renew_if_needed(|_| panic!("detached lock must not renew"))
+                .is_err()
+        );
+        assert!(
+            c.generate(
+                &[Message {
+                    role: Role::User,
+                    content: "fixture"
+                }],
+                |_| panic!("must not infer")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn descriptor_scope_survives_path_replacement_without_redirection() {
+        let base = std::env::temp_dir().join(format!("ovvu-fd-{}", opaque().unwrap()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fs::create_dir(&base).unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let path = base.join("profile");
+        let moved = base.join("moved");
+        let local = Local::open(&path, true).unwrap();
+        local.write(c"connection.json", b"old").unwrap();
+        fs::rename(&path, &moved).unwrap();
+        let other = Local::open(&path, true).unwrap();
+        other.write(c"connection.json", b"other").unwrap();
+        local.write(c"connection.json", b"rotated").unwrap();
+        assert_eq!(local.read(c"connection.json").unwrap().unwrap(), b"rotated");
+        assert_eq!(other.read(c"connection.json").unwrap().unwrap(), b"other");
+        assert!(Local::open(&moved, false).is_err());
+        for name in [
+            c"",
+            c".",
+            c"..",
+            c"../profile/connection.json",
+            c"/tmp/file",
+            c"lock",
+        ] {
+            assert!(local.write(name, b"bad").is_err());
+        }
+        let alias = moved.join("alias");
+        fs::hard_link(moved.join("connection.json"), &alias).unwrap();
+        assert!(local.read(c"connection.json").is_err());
+        assert!(local.write(c"connection.json", b"bad").is_err());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(moved.join("connection.json")).unwrap();
+        std::os::unix::fs::symlink(path.join("connection.json"), moved.join("connection.json"))
+            .unwrap();
+        assert!(local.write(c"connection.json", b"bad").is_err());
+        assert_eq!(other.read(c"connection.json").unwrap().unwrap(), b"other");
+        let symlink = base.join("symlink");
+        std::os::unix::fs::symlink(&path, &symlink).unwrap();
+        assert!(Local::open(&symlink, false).is_err());
+        assert!(Local::open(&symlink.join("."), false).is_err());
+        let trailing = std::path::PathBuf::from(format!("{}/", symlink.display()));
+        assert!(Local::open(&trailing, false).is_err());
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(local.check().is_err());
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -1723,10 +2091,10 @@ mod tests {
         assert!(Local::open(&path, false).is_err());
         let host = local.host().unwrap();
         assert_eq!(local.host().unwrap(), host);
-        local.write("connection.json", b"fixture-one").unwrap();
-        local.write("connection.json", b"fixture-two").unwrap();
+        local.write(c"connection.json", b"fixture-one").unwrap();
+        local.write(c"connection.json", b"fixture-two").unwrap();
         assert_eq!(
-            local.read("connection.json").unwrap().unwrap(),
+            local.read(c"connection.json").unwrap().unwrap(),
             b"fixture-two"
         );
         assert_eq!(
@@ -1738,10 +2106,10 @@ mod tests {
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        assert!(local.read("connection.json").is_err());
+        assert!(local.read(c"connection.json").is_err());
         fs::remove_file(path.join("connection.json")).unwrap();
         std::os::unix::fs::symlink(path.join("host"), path.join("connection.json")).unwrap();
-        assert!(local.read("connection.json").is_err());
+        assert!(local.read(c"connection.json").is_err());
         drop(local);
         assert_eq!(Local::open(&path, false).unwrap().host().unwrap(), host);
     }

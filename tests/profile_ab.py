@@ -6,7 +6,7 @@ from native_idle_macos import sample
 parser=argparse.ArgumentParser()
 parser.add_argument("binary",type=pathlib.Path)
 parser.add_argument("--out",type=pathlib.Path,default=pathlib.Path("target/gen98-profile-ab.json"))
-parser.add_argument("--baseline",choices=["old","gen97"],default="gen97")
+parser.add_argument("--baseline",choices=["old","gen97","previous"],default="gen97")
 a=parser.parse_args()
 binary=a.binary.resolve()
 rows=[]
@@ -40,7 +40,7 @@ for size in (2048,65536):
      p.stdin.write(b"done\n");p.stdin.flush()
      out,err=p.communicate(timeout=5)
      assert p.returncode==0,(out,err)
-     rows.append(dict(round=r,case=size,mode=mode,struct_bytes=int(d["size"]),retained_string_bytes=int(d["retained_strings"]),prepare_ns=int(d["ns"]),rss_bytes=m.resident,footprint_bytes=m.footprint,process_cpu_ns=m.user_ns+m.system_ns,interrupt_wkups=m.interrupt_wkups,pkg_idle_wkups=m.pkg_idle_wkups))
+     rows.append(dict(round=r,case=size,mode=mode,struct_bytes=int(d["size"]),retained_string_bytes=int(d["retained_strings"]),prepare_ns=int(d["ns"]),rss_bytes=m.resident,footprint_bytes=m.footprint,process_cpu_ns=m.user_ns+m.system_ns,interrupt_wkups=m.interrupt_wkups,pkg_idle_wkups=m.pkg_idle_wkups,**{k:int(d[k]) for k in ("allocs","requested_bytes","live_bytes") if k in d}))
     finally:
      if p.poll() is None:p.kill();p.wait(timeout=5)
 fixture_root.cleanup()
@@ -50,11 +50,11 @@ for size in (2048,65536):
  for mode in (a.baseline,"new"):
   group=[x for x in rows if x["case"]==size and x["mode"]==mode and x["round"]>0]
   assert len(group)==5
-  result[mode]={k:statistics.median(x[k] for x in group) for k in ("struct_bytes","retained_string_bytes","prepare_ns","rss_bytes","footprint_bytes","process_cpu_ns","interrupt_wkups","pkg_idle_wkups")}
+  result[mode]={k:statistics.median(x[k] for x in group) for k in group[0] if k not in ("round","case","mode")}
  assert result["new"]["struct_bytes"]<=result[a.baseline]["struct_bytes"]
  assert result["new"]["retained_string_bytes"]<=result[a.baseline]["retained_string_bytes"]
  summary[str(size)]=result
  print(size,json.dumps(result),flush=True)
 a.out.write_text(json.dumps(dict(binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),rows=rows,summary=summary),indent=2))
 # Numeric sender input only. Host and trapper items must be configured by the operator.
-a.out.with_suffix(".sender.txt").write_text("".join(f"- ovvu.bench[gen98,profile,{case},{mode},{metric}] {value}\n" for case,modes in summary.items() for mode,metrics in modes.items() for metric,value in metrics.items()))
+a.out.with_suffix(".sender.txt").write_text("".join(f"- ovvu.bench[{a.baseline},profile,{case},{mode},{metric}] {value}\n" for case,modes in summary.items() for mode,metrics in modes.items() for metric,value in metrics.items()))

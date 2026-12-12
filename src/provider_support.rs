@@ -4,11 +4,12 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
+    ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
+        io::{AsRawFd, FromRawFd},
     },
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -35,57 +36,105 @@ pub(crate) fn opaque() -> io::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(random::<32>()?))
 }
 fn private(meta: &fs::Metadata, dir: bool) -> bool {
-    (if dir { meta.is_dir() } else { meta.is_file() })
-        && meta.uid() == unsafe { libc::geteuid() }
+    (if dir {
+        meta.is_dir()
+    } else {
+        meta.is_file() && meta.nlink() == 1
+    }) && meta.uid() == unsafe { libc::geteuid() }
         && meta.permissions().mode() & 0o077 == 0
 }
-/// Caller chooses a private directory outside the project. Reject public
-/// directories and symlink files; lock serializes all profile operations.
-pub(crate) struct Local<'a> {
-    dir: &'a Path,
-    _lock: File,
+/// Private, exclusively locked profile. All file operations are relative to
+/// the opened directory, never a later resolution of the original path.
+pub(crate) struct Local {
+    dir: File,
+    lock: File,
 }
-impl<'a> Local<'a> {
-    pub(crate) fn open(dir: &'a Path, create: bool) -> io::Result<Self> {
+fn name_only(name: &CStr) -> io::Result<()> {
+    let b = name.to_bytes();
+    if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
+        return Err(error("invalid profile filename"));
+    }
+    Ok(())
+}
+fn open_at(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
+    name_only(name)?;
+    // SAFETY: dir is open, name is NUL-terminated, mode is supplied for O_CREAT.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+impl Local {
+    pub(crate) fn open(path: &Path, create: bool) -> io::Result<Self> {
+        // Remove trailing separators/dot before O_NOFOLLOW checks the leaf.
+        let path = path.components().as_path();
         if create {
-            match fs::DirBuilder::new().mode(0o700).create(dir) {
+            match fs::DirBuilder::new().mode(0o700).create(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
         }
-        if !private(&fs::symlink_metadata(dir)?, true) {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        if !private(&dir.metadata()?, true) {
             return Err(error(
                 "profile directory must be private and owner-controlled",
             ));
         }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("lock"))?;
+        let lock = open_at(&dir, c"lock", libc::O_RDWR | libc::O_CREAT)?;
         if !private(&lock.metadata()?, false) {
             return Err(error("invalid profile lock"));
         }
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(error("profile is already in use"));
         }
-        Ok(Self { dir, _lock: lock })
+        let local = Self { dir, lock };
+        local.check()?;
+        Ok(local)
     }
-    // Transfer the existing lock without retaining the profile directory.
-    // The fd remains exclusively owned and closes at connection teardown.
-    pub(crate) fn into_lock(self) -> File {
-        self._lock
-    }
-    pub(crate) fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.dir.join(name))
+    // Verify that the held lock still names the same file in this directory.
+    // Same-UID malicious mutation is outside this owner-only boundary.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        let dir = self.dir.metadata()?;
+        let held = self.lock.metadata()?;
+        let mut named = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the directory is owned, the name is NUL-terminated, and
+        // fstatat initializes the output on success without following symlinks.
+        if unsafe {
+            libc::fstatat(
+                self.dir.as_raw_fd(),
+                c"lock".as_ptr(),
+                named.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
         {
+            return Err(io::Error::last_os_error());
+        }
+        let named = unsafe { named.assume_init() };
+        // dev_t and ino_t have platform-dependent widths.
+        #[allow(clippy::unnecessary_cast)]
+        let same = (held.dev(), held.ino()) == (named.st_dev as u64, named.st_ino as u64);
+        if !private(&dir, true) || !private(&held, false) || !same {
+            return Err(error("profile lock or directory changed"));
+        }
+        Ok(())
+    }
+    pub(crate) fn read(&self, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+        self.check()?;
+        let file = match open_at(&self.dir, name, libc::O_RDONLY) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -100,26 +149,46 @@ impl<'a> Local<'a> {
         }
         Ok(Some(bytes))
     }
-    pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() > MAX {
-            return Err(error("profile file exceeds budget"));
+    pub(crate) fn write(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+        name_only(name)?;
+        if name == c"lock" || bytes.len() > MAX {
+            return Err(error("invalid profile write or budget exceeded"));
         }
-        let path = self.dir.join(format!(".tmp-{}", opaque()?));
+        self.check()?;
+        let temp = CString::new(format!(".tmp-{}", opaque()?)).expect("ASCII random filename");
+        let mut f = open_at(
+            &self.dir,
+            &temp,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        )?;
         let result = (|| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?;
             f.write_all(bytes)?;
             f.sync_all()?;
-            drop(f);
-            fs::rename(&path, self.dir.join(name))?;
-            File::open(self.dir)?.sync_all()
+            self.check()?;
+            // Reject existing unsafe destinations; never follow a symlink.
+            match open_at(&self.dir, name, libc::O_RDONLY) {
+                Ok(existing) if private(&existing.metadata()?, false) => {}
+                Ok(_) => return Err(error("invalid profile destination")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            // SAFETY: both names are valid single components in the owned dir.
+            if unsafe {
+                libc::renameat(
+                    self.dir.as_raw_fd(),
+                    temp.as_ptr(),
+                    self.dir.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.dir.sync_all()
         })();
         if result.is_err() {
-            let _ = fs::remove_file(path);
+            // SAFETY: remove only the temporary name we successfully created.
+            unsafe { libc::unlinkat(self.dir.as_raw_fd(), temp.as_ptr(), 0) };
         }
         result
     }

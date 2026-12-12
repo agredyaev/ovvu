@@ -16,24 +16,39 @@ use std::{
 struct Counted;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE: AtomicU64 = AtomicU64::new(0);
 // SAFETY: layouts and pointers forwarded unchanged to System.
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
         BYTES.fetch_add(l.size() as u64, Relaxed);
-        unsafe { System.alloc(l) }
+        let p = unsafe { System.alloc(l) };
+        if !p.is_null() {
+            LIVE.fetch_add(l.size() as u64, Relaxed);
+        }
+        p
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
         BYTES.fetch_add(l.size() as u64, Relaxed);
-        unsafe { System.alloc_zeroed(l) }
+        let p = unsafe { System.alloc_zeroed(l) };
+        if !p.is_null() {
+            LIVE.fetch_add(l.size() as u64, Relaxed);
+        }
+        p
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
         BYTES.fetch_add(n as u64, Relaxed);
-        unsafe { System.realloc(p, l, n) }
+        let result = unsafe { System.realloc(p, l, n) };
+        if !result.is_null() {
+            LIVE.fetch_add(n as u64, Relaxed);
+            LIVE.fetch_sub(l.size() as u64, Relaxed);
+        }
+        result
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        LIVE.fetch_sub(l.size() as u64, Relaxed);
         unsafe { System.dealloc(p, l) }
     }
 }
@@ -41,6 +56,10 @@ unsafe impl GlobalAlloc for Counted {
 static ALLOC: Counted = Counted;
 pub(crate) fn snapshot() -> (u64, u64) {
     (ALLOCS.load(Relaxed), BYTES.load(Relaxed))
+}
+#[cfg(feature = "chatgpt-plan")]
+pub(crate) fn live_bytes() -> u64 {
+    LIVE.load(Relaxed)
 }
 fn usage(who: i32) -> libc::rusage {
     let mut r = std::mem::MaybeUninit::uninit();

@@ -362,7 +362,7 @@ pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
             }
             Key::Enter if phase == Phase::Idle && !view.editor.text().trim().is_empty() => {
                 let selected = connection
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| io::Error::other("connection scope closed"))?;
                 let prepared = selected.prepare_history(view.editor.text(), |visitor| {
                     runtime.visit(session, visitor)
@@ -370,6 +370,7 @@ pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
                 match prepared {
                     Err(_) => notice = Some("Cannot prepare request; check profile/budget"),
                     Ok(request) => {
+                        let interrupt = request.interrupt();
                         view.history = 0;
                         view.replay(&mut runtime, session)?;
                         // Durable submit precedes thread creation and network send.
@@ -390,7 +391,7 @@ pub(super) fn run(path: &Path, profile: &Path, model: &str) -> io::Result<()> {
                             (session, turn),
                             &mut view,
                             &mut out,
-                            (move |emit| request.generate(emit), || selected.shutdown()),
+                            (move |emit| request.generate(emit), interrupt),
                             |scratch, saturated| {
                                 if saturated {
                                     keys::read_with(
