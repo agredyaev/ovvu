@@ -1,6 +1,6 @@
 //! Single-owner turn projection. No transport execution or implicit retries.
 use crate::journal::{Event, Journal, Kind};
-use std::{borrow::Cow, io, path::Path};
+use std::{borrow::Cow, io, num::NonZeroU64, path::Path};
 
 pub const MAX_OPEN_SESSIONS: usize = 128;
 const MAX_CHILD_TEXT: usize = 64 * 1024;
@@ -40,15 +40,30 @@ fn spawn_request(action: &str) -> io::Result<Spawn<'_>> {
 
 /// Runtime-local handle. Slot generation prevents stale handles after detach/reopen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SessionId {
-    slot: usize,
-    generation: u64,
-}
+#[repr(transparent)]
+pub struct SessionId(NonZeroU64);
+
+const SLOT_BITS: u32 = MAX_OPEN_SESSIONS.trailing_zeros();
+const SLOT_MASK: u64 = MAX_OPEN_SESSIONS as u64 - 1;
+const MAX_GENERATION: u64 = u64::MAX >> SLOT_BITS;
+const _: () = assert!(MAX_OPEN_SESSIONS.is_power_of_two());
 
 impl SessionId {
+    // Slots are bounded; generation zero is never issued. Exhausted slots
+    // are retired, never wrapped. The encoding is runtime-local, not wire.
+    fn new(slot: usize, generation: u64) -> Self {
+        debug_assert!(slot < MAX_OPEN_SESSIONS && (1..=MAX_GENERATION).contains(&generation));
+        Self(NonZeroU64::new((generation << SLOT_BITS) | slot as u64).expect("live generation"))
+    }
+    fn slot(self) -> usize {
+        (self.0.get() & SLOT_MASK) as usize
+    }
+    fn generation(self) -> u64 {
+        self.0.get() >> SLOT_BITS
+    }
     /// One-based slot label for local navigation; not an authority token.
     pub fn number(self) -> usize {
-        self.slot + 1
+        self.slot() + 1
     }
 }
 
@@ -164,7 +179,7 @@ impl Runtime {
             .journals
             .iter()
             .enumerate()
-            .position(|(i, j)| j.is_none() && self.generations[i] < u64::MAX)
+            .position(|(i, j)| j.is_none() && self.generations[i] < MAX_GENERATION)
         {
             return Ok(i);
         }
@@ -189,10 +204,7 @@ impl Runtime {
         self.journals[slot] = Some(journal);
         self.phases[slot] = phase;
         self.starts[slot] = start;
-        SessionId {
-            slot,
-            generation: self.generations[slot],
-        }
+        SessionId::new(slot, self.generations[slot])
     }
 
     pub fn create(&mut self, path: &Path) -> io::Result<SessionId> {
@@ -229,8 +241,8 @@ impl Runtime {
     }
 
     fn slot(&self, id: SessionId) -> io::Result<usize> {
-        let i = id.slot;
-        if self.generations.get(i) != Some(&id.generation)
+        let i = id.slot();
+        if self.generations.get(i) != Some(&id.generation())
             || !self.journals.get(i).is_some_and(Option::is_some)
         {
             return Err(invalid("stale session handle"));
@@ -276,10 +288,9 @@ impl Runtime {
             .iter()
             .enumerate()
             .filter_map(|(slot, journal)| {
-                journal.as_ref().map(|_| SessionId {
-                    slot,
-                    generation: self.generations[slot],
-                })
+                journal
+                    .as_ref()
+                    .map(|_| SessionId::new(slot, self.generations[slot]))
             })
     }
 
@@ -1317,6 +1328,38 @@ mod tests {
     }
 
     #[test]
+    fn compact_handles_retire_exhausted_slots_without_aliasing() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<SessionId>(), 8);
+        assert_eq!(size_of::<Option<SessionId>>(), 8);
+        assert_eq!(size_of::<TurnId>(), 16);
+        assert_eq!(size_of::<ToolCallId>(), 24);
+        for slot in 0..MAX_OPEN_SESSIONS {
+            for generation in [1, 2, MAX_GENERATION - 1, MAX_GENERATION] {
+                let id = SessionId::new(slot, generation);
+                assert_eq!((id.slot(), id.generation()), (slot, generation));
+            }
+        }
+        let a = Temp::new();
+        let b = Temp::new();
+        let c = Temp::new();
+        let mut r = Runtime::default();
+        let old = r.create(&a.0).unwrap();
+        r.close(old).unwrap();
+        r.generations[old.slot()] = MAX_GENERATION - 1;
+        let last = r.create(&b.0).unwrap();
+        assert_eq!(last.slot(), old.slot());
+        assert_eq!(last.generation(), MAX_GENERATION);
+        assert!(r.phase(old).is_err());
+        r.close(last).unwrap();
+        let next = r.create(&c.0).unwrap();
+        assert_ne!(next.slot(), old.slot());
+        assert!(r.phase(last).is_err());
+        assert_eq!(r.phase(next).unwrap(), Phase::Idle);
+        assert!(r.sessions().eq([next]));
+    }
+
+    #[test]
     fn slot_reuse_rejects_stale_session_and_turn() {
         let p = Temp::new();
         let q = Temp::new();
@@ -1326,8 +1369,8 @@ mod tests {
         r.finish(t, 1, Outcome::Failed).unwrap();
         r.close(s).unwrap();
         let new = r.create(&q.0).unwrap();
-        assert_eq!(s.slot, new.slot);
-        assert_ne!(s.generation, new.generation);
+        assert_eq!(s.slot(), new.slot());
+        assert_ne!(s.generation(), new.generation());
         let fresh = r.submit(new, 2, "new", |_, _| Ok(())).unwrap();
         assert_eq!(fresh.start, t.start);
         assert!(r.delta(t, 3, "stale").is_err());
@@ -1884,7 +1927,7 @@ mod tests {
         let s = r.create(&p.0).unwrap();
         let t = r.submit(s, 1, "prompt", |_, _| Ok(())).unwrap();
         let a = r.request_tool(t, 2, "first").unwrap();
-        assert_eq!(r.tool_slot(a, Phase::AwaitingApproval).unwrap(), s.slot);
+        assert_eq!(r.tool_slot(a, Phase::AwaitingApproval).unwrap(), s.slot());
         assert!(r.delta(t, 3, "not admissible").is_err());
         assert_eq!(r.pending_action(a).unwrap(), "first");
         r.deny_tool(a, 4, |_| Ok(())).unwrap();
@@ -1897,7 +1940,7 @@ mod tests {
                 .is_err()
         );
         r.approve_tool(b, 8, "second", |_, _| Ok(())).unwrap();
-        assert_eq!(r.tool_slot(b, Phase::ToolRunning).unwrap(), s.slot);
+        assert_eq!(r.tool_slot(b, Phase::ToolRunning).unwrap(), s.slot());
         assert!(
             r.tool_result(a, 9, "stale", |_, _| panic!("stale result"))
                 .is_err()

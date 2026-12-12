@@ -406,7 +406,7 @@ fn child_cancel_does_not_expose_partial_output_or_request_read() {
         Some(Kind::TurnCancelled)
     );
     assert!(result.is_empty());
-    assert_eq!(std::mem::size_of::<mock_run::MockRun>(), 56);
+    assert!(std::mem::size_of::<mock_run::MockRun>() <= 48);
     println!(
         "Delegation inline bytes={}",
         std::mem::size_of::<delegation::Delegation>()

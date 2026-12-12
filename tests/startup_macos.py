@@ -84,8 +84,10 @@ def sample(exe,native,reopen):
 # native PTY p50 (target/gen82-native-startup.json). Keep it fixed across
 # generations; a recent candidate must never become the only baseline.
 REFERENCE_SHA256="93bbc136552e56c17ad3cb1faeb8d6386105b169bd70996ea7286a07ff6e64b4"
-STARTUP_LIMIT_MS=5.0
-STARTUP_TARGET_MS=4.0
+STARTUP_LIMIT_MS=4.0
+# The historical reference was 4.722 ms. A separate environment
+# threshold must not relax the candidate budget.
+REFERENCE_ENV_LIMIT_MS=5.0
 # Provisional practical tolerance for matched medians, not a significance test.
 RELATIVE_LIMIT=1.05
 
@@ -97,17 +99,18 @@ def startup_gate(summary, paths):
         results[str(path)]=dict(
             p50_ms=candidate,
             relative_to_reference=candidate/baseline,
-            absolute_pass=candidate<=STARTUP_LIMIT_MS,
+            absolute_pass=candidate<STARTUP_LIMIT_MS,
             relative_pass=candidate<=baseline*RELATIVE_LIMIT,
-            target_met=candidate<STARTUP_TARGET_MS)
-    if baseline>STARTUP_LIMIT_MS:
+            target_met=candidate<STARTUP_LIMIT_MS)
+    if baseline>REFERENCE_ENV_LIMIT_MS:
         verdict="BLOCKED_REFERENCE_SLOW"
     elif all(r["absolute_pass"] and r["relative_pass"] for r in results.values()):
         verdict="PASS"
     else:
         verdict="FAIL"
     return dict(verdict=verdict,reference_p50_ms=baseline,
-                limit_ms=STARTUP_LIMIT_MS,target_ms=STARTUP_TARGET_MS,
+                limit_ms=STARTUP_LIMIT_MS,target_ms=STARTUP_LIMIT_MS,
+                reference_environment_limit_ms=REFERENCE_ENV_LIMIT_MS,
                 relative_limit=RELATIVE_LIMIT,candidates=results)
 
 def main():
