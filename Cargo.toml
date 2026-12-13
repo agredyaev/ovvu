@@ -6,6 +6,7 @@ edition = "2024"
 [features]
 default = []
 fixtures = []
+quick-codec = ["dep:base64"]
 claude-api = ["ureq/rustls", "dep:ring", "dep:base64"]
 copilot-direct = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded"]
 chatgpt-plan = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded", "dep:jsonwebtoken", "dep:signature"]

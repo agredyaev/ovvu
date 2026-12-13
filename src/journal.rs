@@ -107,7 +107,7 @@ fn crc32_software(a: &[u8], b: &[u8]) -> u32 {
 }
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
-fn crc32(a: &[u8], b: &[u8]) -> u32 {
+pub(crate) fn crc32(a: &[u8], b: &[u8]) -> u32 {
     crc32_software(a, b)
 }
 
@@ -115,7 +115,7 @@ fn crc32(a: &[u8], b: &[u8]) -> u32 {
 // Only compile these instructions when the target guarantees CRC support.
 // Safe slice chunking handles unaligned input and the complete byte tail.
 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
-fn crc32(a: &[u8], b: &[u8]) -> u32 {
+pub(crate) fn crc32(a: &[u8], b: &[u8]) -> u32 {
     use core::arch::aarch64::{__crc32b, __crc32d};
     let mut x = !0u32;
     for bytes in [a, b] {
