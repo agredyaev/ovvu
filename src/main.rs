@@ -2489,7 +2489,7 @@ fn run() -> io::Result<()> {
         let http = LoopbackHttp::new(port, Duration::from_secs(10))?;
         let mut rpc = Rpc::default();
         let mut catalog = Catalog::default();
-        rpc.discover(&mut catalog, "local", |q, r| http.exchange(q, r))?;
+        http.discover(&mut rpc, &mut catalog, "local")?;
         let mut out = io::BufWriter::new(io::stdout().lock());
         for i in 0..catalog.len() {
             writeln!(

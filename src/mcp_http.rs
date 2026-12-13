@@ -1,6 +1,9 @@
 //! Controlled loopback HTTP transport for the modern MCP codec.
 //! No external URLs, redirects, proxy, credentials, or automatic call retries.
-use crate::mcp::{MAX_MESSAGE, PROTOCOL_VERSION};
+use crate::{
+    catalog::Catalog,
+    mcp::{MAX_MESSAGE, PROTOCOL_VERSION, Rpc},
+};
 use serde::Deserialize;
 use std::{
     io::{self, BufRead, BufReader, Read},
@@ -20,6 +23,22 @@ struct Routing<'a> {
 #[derive(Deserialize)]
 struct RouteParams<'a> {
     name: Option<&'a str>,
+}
+
+impl Routing<'_> {
+    fn list() -> Self {
+        Self {
+            method: "tools/list",
+            params: RouteParams { name: None },
+        }
+    }
+}
+
+fn decode_routing(request: &[u8]) -> io::Result<Routing<'_>> {
+    if request.len() > MAX_MESSAGE {
+        return Err(invalid("oversized request"));
+    }
+    serde_json::from_slice(request).map_err(|_| invalid("invalid request routing"))
 }
 
 /// One explicitly configured local endpoint. Not an authenticated remote client.
@@ -45,21 +64,48 @@ impl LoopbackHttp {
         })
     }
 
+    /// Discover with the method already fixed by Rpc::discover. Only this
+    /// internally encoded wire may skip the raw request routing decoder.
+    pub fn discover(
+        &self,
+        rpc: &mut Rpc,
+        catalog: &mut Catalog,
+        namespace: &str,
+    ) -> io::Result<usize> {
+        rpc.discover(catalog, namespace, |request, response| {
+            self.exchange_routed(request, response, Routing::list())
+        })
+    }
+
+    /// Raw-byte callers still require independent routing validation.
     pub fn exchange(&self, request: &[u8], response: &mut Vec<u8>) -> io::Result<()> {
+        let route = decode_routing(request).inspect_err(|_| response.clear())?;
+        self.exchange_routed(request, response, route)
+    }
+
+    fn exchange_routed(
+        &self,
+        request: &[u8],
+        response: &mut Vec<u8>,
+        route: Routing<'_>,
+    ) -> io::Result<()> {
         response.clear();
-        let result = self.exchange_inner(request, response);
+        let result = self.exchange_inner(request, response, route);
         if result.is_err() {
             response.clear();
         }
         result
     }
 
-    fn exchange_inner(&self, request: &[u8], response: &mut Vec<u8>) -> io::Result<()> {
+    fn exchange_inner(
+        &self,
+        request: &[u8],
+        response: &mut Vec<u8>,
+        route: Routing<'_>,
+    ) -> io::Result<()> {
         if request.len() > MAX_MESSAGE {
             return Err(invalid("oversized request"));
         }
-        let route: Routing<'_> =
-            serde_json::from_slice(request).map_err(|_| invalid("invalid request routing"))?;
         let mut post = self
             .agent
             .post(&self.url)
@@ -186,6 +232,35 @@ mod tests {
     use std::{io::Cursor, io::Write, net::TcpListener, thread};
 
     #[test]
+    fn generated_discovery_route_matches_wire_for_every_page() {
+        let mut rpc = Rpc::default();
+        let mut catalog = Catalog::default();
+        let mut page = 0;
+        rpc.discover(&mut catalog, "local", |wire, response| {
+            let from_wire = decode_routing(wire)?;
+            let known = Routing::list();
+            assert_eq!(from_wire.method, known.method);
+            assert_eq!(from_wire.params.name, known.params.name);
+            let request: serde_json::Value = serde_json::from_slice(wire).unwrap();
+            page += 1;
+            assert_eq!(request["id"], page);
+            let result = if page == 1 {
+                r#"{"tools":[],"nextCursor":"escaped\u0020cursor"}"#
+            } else {
+                assert_eq!(request["params"]["cursor"], "escaped cursor");
+                r#"{"tools":[]}"#
+            };
+            write!(
+                response,
+                r#"{{"jsonrpc":"2.0","id":{page},"result":{result}}}"#
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(page, 2);
+    }
+
+    #[test]
     fn sse_handles_comments_notifications_multiline_data_and_missing_terminal() {
         let wire = b": keepalive\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,\"result\":{}}\r\n\r\n";
         let mut out = Vec::new();
@@ -281,11 +356,7 @@ mod tests {
         let http = LoopbackHttp::new(port, Duration::from_secs(3)).unwrap();
         let mut rpc = Rpc::default();
         let mut catalog = Catalog::default();
-        assert_eq!(
-            rpc.discover(&mut catalog, "local", |q, r| http.exchange(q, r))
-                .unwrap(),
-            1
-        );
+        assert_eq!(http.discover(&mut rpc, &mut catalog, "local").unwrap(), 1);
         let result = rpc
             .call(
                 &catalog,
@@ -299,5 +370,125 @@ mod tests {
             "hello"
         );
         server.join().unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod routing_probe {
+    use super::*;
+    use crate::{
+        catalog::{Catalog, EntryKind},
+        mcp::Rpc,
+        process::probe::snapshot,
+    };
+    use std::{hint::black_box, io::Write as _, time::Instant};
+
+    // The adapter is the only A/B switch; same Rpc, payloads, response,
+    // validation, timing and allocation oracle in both builds.
+    fn list_route(_request: &[u8]) -> io::Result<Routing<'_>> {
+        Ok(Routing::list())
+    }
+
+    fn digest(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    #[test]
+    #[ignore = "isolated release routing A/B; no network"]
+    fn routing_ab() {
+        for cursor_len in [0, 64, 4096] {
+            let cursor = "x".repeat(cursor_len);
+            let mut rpc = Rpc::default();
+            let mut catalog = Catalog::default();
+            let mut id = 0u64;
+            let probe = std::cell::Cell::new(true);
+            let oracle = std::cell::Cell::new(0u64);
+            let mut op = || {
+                let mut page = 0;
+                let rows = rpc.discover(&mut catalog, "local", |q, r| {
+                    let route = list_route(black_box(q))?;
+                    assert_eq!(route.method, "tools/list");
+                    assert!(route.params.name.is_none());
+                    black_box(route);
+                    if probe.get() {
+                        let decoded: serde_json::Value = serde_json::from_slice(q).unwrap();
+                        assert_eq!(decoded["method"], "tools/list");
+                        assert_eq!(decoded["params"]["cursor"].as_str(), (page == 1).then_some(cursor.as_str()));
+                        oracle.set(oracle.get() ^ digest(q));
+                    }
+                    id += 1;
+                    page += 1;
+                    if cursor_len != 0 && page == 1 {
+                        write!(r, r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[],"nextCursor":"{cursor}"}}}}"#)?;
+                    } else {
+                        write!(r, r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[]}}}}"#)?;
+                    }
+                    Ok(())
+                }).unwrap();
+                assert_eq!(rows, 0);
+                assert_eq!(page, if cursor_len == 0 { 1 } else { 2 });
+            };
+            op();
+            probe.set(false);
+            let oracle = oracle.get();
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..128 {
+                    op();
+                }
+                *sample = start.elapsed().as_nanos() / 128;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case=list-{cursor_len} p50={} p95={} p99={} alloc={} bytes={} wire={oracle:016x}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1
+            );
+        }
+
+        // Calls use the same public raw routing boundary. This diagnostic
+        // isolates the cost of the skipped argument payload. No effect.
+        let mut catalog = Catalog::default();
+        catalog
+            .add(EntryKind::Tool, "local.echo", "", "{}")
+            .unwrap();
+        for n in [0, 4096, 65536, 524288] {
+            let action = format!("local.echo: {{\"text\":\"{}\"}}", "x".repeat(n));
+            let mut rpc = Rpc::default();
+            let prepared = rpc.prepare_call(&catalog, "local", &action).unwrap();
+            let wire = prepared.wire();
+            let mut samples = [0u128; 101];
+            let batch = if n > 65536 { 8 } else { 128 };
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    let route = decode_routing(black_box(wire)).unwrap();
+                    assert_eq!(route.method, "tools/call");
+                    assert_eq!(route.params.name, Some("echo"));
+                    black_box(route);
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case=raw-call-{n} p50={} p95={} p99={} alloc={} bytes={} wire={:016x}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                digest(wire)
+            );
+        }
     }
 }
