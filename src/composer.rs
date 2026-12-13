@@ -1,6 +1,8 @@
 //! Bounded UTF-8 editor with grapheme navigation and escaped ASCII projection.
 //! No terminal cell-width assumptions.
-use crate::matrix::{Screen, Style, printable_ascii, visible_chars};
+#[cfg(test)]
+use crate::matrix::visible_chars;
+use crate::matrix::{Screen, Style, printable_ascii, single_cell};
 use std::io;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
@@ -138,7 +140,7 @@ impl Editor {
     }
 
     /// Cursor-centered scrolling is derived from the draft and width. A
-    /// second bounded scan paints only the visible rows directly into Screen.
+    /// bounded viewport scan paints only the visible rows directly into Screen.
     pub fn paint(&self, screen: &mut Screen) {
         self.paint_mode(screen, false);
     }
@@ -206,12 +208,6 @@ impl Editor {
             .text
             .split('\n')
             .all(|line| printable_ascii(line.as_bytes()));
-        let (cursor_row, cursor_col) = if ascii {
-            ascii_position(&self.text[..self.cursor], width)
-        } else {
-            position(&self.text[..self.cursor], width)
-        };
-        let first = cursor_row.saturating_sub(height - 1);
         screen.clear_rows(top, rows - 1);
         screen.paint(
             top,
@@ -224,7 +220,9 @@ impl Editor {
             },
         );
         let draft_style = if quiet { Style::Muted } else { Style::Normal };
-        if ascii {
+        let (cursor_row, cursor_col) = if ascii {
+            let (cursor_row, cursor_col) = ascii_position(&self.text[..self.cursor], width);
+            let first = cursor_row.saturating_sub(height - 1);
             let mut row = 0;
             let end = first + height;
             for line in self.text.split('\n') {
@@ -242,27 +240,43 @@ impl Editor {
                     break;
                 }
             }
+            (cursor_row - first, cursor_col)
         } else {
+            let (start, mut skip, cursor_row, cursor_col) =
+                unicode_view(&self.text, self.cursor, width, height);
             let (mut row, mut col) = (0, 0);
-            visible_chars(&self.text, |c| {
-                if c == '\n' {
-                    row += 1;
-                    col = 0;
-                } else {
-                    if col == width {
+            for c in self.text[start..].chars() {
+                let mut emit = |c| {
+                    if skip != 0 {
+                        skip -= 1;
+                    } else if c == '\n' {
                         row += 1;
                         col = 0;
+                    } else {
+                        if col == width {
+                            row += 1;
+                            col = 0;
+                        }
+                        if row < height {
+                            screen.put_char(top + row, col + 2 + pad, c, draft_style);
+                        }
+                        col += 1;
                     }
-                    if (first..first + height).contains(&row) {
-                        screen.put_char(top + row - first, col + 2 + pad, c, draft_style);
-                    }
-                    col += 1;
+                };
+                if c == '\n' || single_cell(c) {
+                    emit(c);
+                } else {
+                    c.escape_default().for_each(emit);
                 }
-            });
-        }
+                if row >= height || (row + 1 == height && col == width) {
+                    break;
+                }
+            }
+            (cursor_row, cursor_col)
+        };
         // End of line or draft: the cursor may be on an unoccupied cell.
         // Set the style without replacing a glyph already drawn there.
-        screen.cursor_at(top + cursor_row - first, cursor_col + 2 + pad);
+        screen.cursor_at(top + cursor_row, cursor_col + 2 + pad);
     }
 }
 
@@ -331,6 +345,64 @@ fn ascii_position(text: &str, width: usize) -> (usize, usize) {
     unreachable!("split always yields a line")
 }
 
+// Remember only the starts of the last three projected rows while scanning
+// the prefix once. A row can begin inside an escaped scalar. No retained index.
+fn unicode_view(
+    text: &str,
+    cursor: usize,
+    width: usize,
+    height: usize,
+) -> (usize, usize, usize, usize) {
+    // Each logical LF consumes at least one visual row. Earlier logical
+    // lines cannot enter the viewport, regardless of scalar escape widths.
+    let scan_start = if cursor > width * height {
+        // Bound the lookback to one viewport of UTF-8 bytes. If it
+        // contains too few LF boundaries, retain the original prefix scan.
+        let tail = text.ceil_char_boundary(cursor.saturating_sub(4 * width * height));
+        text[tail..cursor]
+            .rmatch_indices('\n')
+            .nth(height - 1)
+            .map_or(0, |(at, _)| tail + at + 1)
+    } else {
+        0
+    };
+    let mut starts = [(scan_start, 0); 3];
+    let (mut row, mut col) = (0, 0);
+    for (offset, c) in text[scan_start..cursor].char_indices() {
+        let at = scan_start + offset;
+        if c == '\n' {
+            row += 1;
+            col = 0;
+            starts[row % 3] = (at + 1, 0);
+            continue;
+        }
+        let cells = if single_cell(c) {
+            1
+        } else {
+            c.escape_default().count()
+        };
+        // At least ten cells per composer row; an escaped scalar is at most ten.
+        if col + cells > width {
+            row += 1;
+            starts[row % 3] = (at, width - col);
+            col = col + cells - width;
+        } else {
+            col += cells;
+        }
+    }
+    if col == width {
+        row += 1;
+        col = 0;
+        // An exact-width prefix places the cursor on the next row. If
+        // followed by LF, that LF consumes the pending wrap, not another row.
+        starts[row % 3] = (cursor + usize::from(text[cursor..].starts_with('\n')), 0);
+    }
+    let first = row.saturating_sub(height - 1);
+    let (start, skip) = starts[first % 3];
+    (start, skip, row - first, col)
+}
+
+#[cfg(test)]
 fn position(text: &str, width: usize) -> (usize, usize) {
     let (mut row, mut col) = (0, 0);
     visible_chars(text, |c| {
@@ -369,6 +441,14 @@ mod tests {
                     "z".repeat(width + 1)
                 ),
                 "abc\\nПривет 👋\\nxyz".into(),
+                format!("{}Ж\n{}\nЖ", "x".repeat(width - 1), "x".repeat(width)),
+                format!(
+                    "{}👩\u{200d}💻\n\n{}",
+                    "x".repeat(width - 1),
+                    "Ж".repeat(width + 1)
+                ),
+                "e\u{301}👩\u{200d}💻🇪🇸\u{10ffff}\n".repeat(4),
+                format!("{}\n\n{}", "Ж".repeat(width * 3), "Ж".repeat(width * 2)),
             ];
             for text in drafts {
                 let text = text.replace("\\n", "\n");
