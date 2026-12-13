@@ -109,6 +109,7 @@ impl Default for Transcript {
 // No trait object, extra screen or retained transcript.
 trait Target {
     const BULK_ASCII: bool = true;
+    const FAST_PARSER: bool = true;
     fn edge(&self) -> usize;
     fn advance(&mut self, row: u8) -> u8;
     fn put(&mut self, row: u8, col: u8, byte: u8, style: Style);
@@ -485,8 +486,11 @@ impl Transcript {
             && bytes.get(i + 1) != Some(&b'\x60')
     }
 
-    fn pending_inline(&self) -> bool {
+    fn pending_inline<T: Target>(&self) -> bool {
         let token = &self.word[..usize::from(self.len)];
+        if T::FAST_PARSER && !token.contains(&b'`') {
+            return false;
+        }
         token
             .iter()
             .enumerate()
@@ -512,8 +516,12 @@ impl Transcript {
         debug_assert!(detail == Detail::Compact);
         let len = usize::from(self.len);
         let word = self.word;
-        let token = std::str::from_utf8(&word[..len]).expect("complete UTF-8 token");
+        let checked = (!T::FAST_PARSER)
+            .then(|| std::str::from_utf8(&word[..len]).expect("complete UTF-8 token"));
         if matches!(self.state, Line::CodeStart | Line::CodeBody) {
+            let token = checked.unwrap_or_else(|| {
+                std::str::from_utf8(&word[..len]).expect("complete UTF-8 token")
+            });
             for c in token.chars() {
                 self.code_glyph(target, c);
             }
@@ -522,10 +530,18 @@ impl Transcript {
             return;
         }
         let indent = self.indent();
+        let literal = self.state == Line::Plain || (T::FAST_PARSER && !word[..len].contains(&b'`'));
         let bulk = T::BULK_ASCII
             && indent == 0
             && printable_ascii(&word[..len])
-            && (self.state == Line::Plain || !word[..len].contains(&b'`'));
+            && (literal || (!T::FAST_PARSER && !word[..len].contains(&b'`')));
+        // Printable ASCII already proves valid UTF-8; only decode scalar words.
+        let token = if bulk {
+            ""
+        } else {
+            checked
+                .unwrap_or_else(|| std::str::from_utf8(&word[..len]).expect("complete UTF-8 token"))
+        };
         let cells = if bulk { len } else { token.chars().count() };
         if self.col != 0
             && usize::from(self.col) + cells > target.edge()
@@ -538,6 +554,12 @@ impl Transcript {
             self.span(target, &word[..len], style);
         }
         let mut i = if bulk { len } else { 0 };
+        if T::FAST_PARSER && !bulk && literal {
+            for c in token.chars() {
+                self.compact_glyph(target, c, style);
+            }
+            i = len;
+        }
         while i < len {
             if self.state != Line::Plain
                 && Self::tick(&self.word[..len], i)
@@ -605,7 +627,7 @@ impl Transcript {
         true
     }
 
-    fn compact_byte(&mut self, target: &mut impl Target, b: u8) {
+    fn compact_byte<T: Target>(&mut self, target: &mut T, b: u8) {
         if self.state == Line::CodeStart {
             if b == b'\x60' && self.len < 3 {
                 self.word[usize::from(self.len)] = b;
@@ -620,7 +642,7 @@ impl Transcript {
             self.code_glyph(target, char::from(b));
             return;
         }
-        if b == b' ' && (self.state == Line::Plain || !self.pending_inline()) {
+        if b == b' ' && (self.state == Line::Plain || !self.pending_inline::<T>()) {
             if self.compact_prefix(target) {
                 return;
             }
@@ -1033,9 +1055,10 @@ mod tests {
 
     // Freeze the old scalar projection as a compile-time alternate target.
     // Both arms retain the same state machine, journal, geometry and output.
-    struct Scalar<T>(T);
-    impl<T: Target> Target for Scalar<T> {
-        const BULK_ASCII: bool = false;
+    struct Scalar<T, const BULK: bool = false, const FAST: bool = true>(T);
+    impl<T: Target, const BULK: bool, const FAST: bool> Target for Scalar<T, BULK, FAST> {
+        const BULK_ASCII: bool = BULK;
+        const FAST_PARSER: bool = FAST;
         fn edge(&self) -> usize {
             self.0.edge()
         }
@@ -1072,6 +1095,15 @@ mod tests {
         detail: Detail,
         visit: impl FnOnce(&mut dyn FnMut(Event<'_>) -> std::io::Result<()>) -> std::io::Result<u64>,
     ) -> (Screen, Transcript) {
+        project_mode::<BULK, true>(w, h, detail, visit)
+    }
+
+    fn project_mode<const BULK: bool, const FAST: bool>(
+        w: usize,
+        h: usize,
+        detail: Detail,
+        visit: impl FnOnce(&mut dyn FnMut(Event<'_>) -> std::io::Result<()>) -> std::io::Result<u64>,
+    ) -> (Screen, Transcript) {
         let mut screen = Screen::new(w, h).unwrap();
         let mut t = Transcript::default();
         let top = 1;
@@ -1084,10 +1116,10 @@ mod tests {
             edge: w,
             scroll: Scroll::Ring(0),
         };
-        if BULK {
+        if BULK && FAST {
             render(&mut target, &mut t, detail, visit);
         } else {
-            let mut reference = Scalar(target);
+            let mut reference = Scalar::<_, BULK, FAST>(target);
             render(&mut reference, &mut t, detail, visit);
             target = reference.0;
         }
@@ -1098,6 +1130,147 @@ mod tests {
         target.screen.rotate_region(top, bottom, 0, w, offset);
         t.finish(&mut screen, (top, bottom, 0, w), detail);
         (screen, t)
+    }
+
+    #[test]
+    fn simplified_parser_matches_previous_projection() {
+        let cases = [
+            "ASCII body words heading and long words abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop",
+            "Russian: Привет мир, ñ e\u{301} and emoji 👍.",
+            "# Heading long words\n- list abcdefghijklmnopqrstuvwxyz\n1. item\n> quote words",
+            "inline `code with space` `` literal `unclosed and escaped \\`",
+            "```rust\nlet example = 42;\n```\n",
+            "\x1b[2J and\t controls\n\n",
+            " `a` `b c` `` \\` `русский код` ",
+        ];
+        for (w, h) in [(12, 5), (13, 8), (80, 24), (120, 40), (240, 80)] {
+            for detail in [Detail::Compact, Detail::Full] {
+                for split in [false, true] {
+                    let visit = |f: &mut dyn FnMut(Event<'_>) -> std::io::Result<()>| {
+                        let mut n = 0;
+                        for input in cases {
+                            for (kind, text) in [
+                                (Kind::TurnStarted, input),
+                                (Kind::TextDelta, input),
+                                (Kind::TurnCompleted, "stats/1 1000 2 3"),
+                            ] {
+                                if split && kind == Kind::TextDelta {
+                                    for c in text.chars() {
+                                        f(Event {
+                                            sequence: n,
+                                            timestamp_ms: 0,
+                                            kind,
+                                            text: c.encode_utf8(&mut [0; 4]),
+                                        })?;
+                                        n += 1;
+                                    }
+                                } else {
+                                    f(Event {
+                                        sequence: n,
+                                        timestamp_ms: 0,
+                                        kind,
+                                        text,
+                                    })?;
+                                    n += 1;
+                                }
+                            }
+                        }
+                        Ok(n)
+                    };
+                    let (mut a, ta) = project_mode::<true, false>(w, h, detail, visit);
+                    let (mut b, tb) = project_mode::<true, true>(w, h, detail, visit);
+                    let (mut x, mut y) = (Vec::new(), Vec::new());
+                    a.draw(&mut x).unwrap();
+                    b.draw(&mut y).unwrap();
+                    assert_eq!(x, y, "{w} {h} {split}");
+                    assert_eq!(
+                        (ta.row, ta.col, ta.len, ta.state as u8, ta.word),
+                        (tb.row, tb.col, tb.len, tb.state as u8, tb.word)
+                    );
+                }
+            }
+        }
+        assert_eq!(std::mem::size_of::<Transcript>(), 68);
+    }
+
+    #[test]
+    #[ignore = "matched original bulk ASCII parser versus simplified parser"]
+    fn simplified_parser_ab() {
+        use std::time::Instant;
+        fn arm<const FAST: bool>(input: &str, split: bool) -> (u128, usize) {
+            let start = Instant::now();
+            let mut bytes = 0;
+            for _ in 0..32 {
+                let (mut screen, _) = project_mode::<true, FAST>(120, 40, Detail::Compact, |f| {
+                    let mut n = 0;
+                    for _ in 0..32 {
+                        for (kind, text) in [
+                            (Kind::TurnStarted, "fixture"),
+                            (Kind::TextDelta, input),
+                            (Kind::TurnCompleted, "stats/1 1000 2 3"),
+                        ] {
+                            if split && kind == Kind::TextDelta {
+                                for part in text.split_inclusive(' ') {
+                                    f(Event {
+                                        sequence: n,
+                                        timestamp_ms: 0,
+                                        kind,
+                                        text: part,
+                                    })?;
+                                    n += 1;
+                                }
+                            } else {
+                                f(Event {
+                                    sequence: n,
+                                    timestamp_ms: 0,
+                                    kind,
+                                    text,
+                                })?;
+                                n += 1;
+                            }
+                        }
+                    }
+                    Ok(n)
+                });
+                let mut wire = Vec::new();
+                screen.draw(&mut wire).unwrap();
+                bytes += std::hint::black_box(wire.len());
+            }
+            (start.elapsed().as_nanos(), bytes)
+        }
+        for (case, line) in [
+            "History ordinary English words and some code.\n",
+            "History English русский ñ and some `code`.\n",
+            "Русский текст с обычными словами, кириллица и код.\n",
+            "```rust\nlet a = 1;\n```\n\n",
+            "- list with `inline code` and `` repeated \\` markers\n",
+            "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = line.repeat(32);
+            for split in [false, true] {
+                for round in 0..10 {
+                    let mut expected = None;
+                    for variant in [round % 2, 1 - round % 2] {
+                        let (ns, bytes) = if variant == 0 {
+                            arm::<false>(&input, split)
+                        } else {
+                            arm::<true>(&input, split)
+                        };
+                        if let Some(b) = expected {
+                            assert_eq!(bytes, b);
+                        } else {
+                            expected = Some(bytes);
+                        }
+                        println!(
+                            "parser-ab case={case} split={split} round={round} arm={variant} iters=32 ns={ns} ansi={bytes}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
