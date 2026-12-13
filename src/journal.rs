@@ -509,6 +509,26 @@ pub fn visit(path: &Path, f: impl FnMut(Event<'_>) -> io::Result<()>) -> io::Res
     Ok(s.count)
 }
 
+/// Read an already opened descriptor under a shared lock, with a hard scan
+/// budget. The caller owns path admission. No recovery or writes.
+#[cfg(unix)]
+pub(crate) fn visit_bounded(
+    file: File,
+    max_bytes: u64,
+    visitor: impl FnMut(Event<'_>) -> io::Result<()>,
+) -> io::Result<u64> {
+    file.try_lock_shared().map_err(lock_error)?;
+    let mut file = LockedFile(file);
+    if file.metadata()?.len() > max_bytes {
+        return Err(invalid("journal scan exceeds budget"));
+    }
+    let s = scan(&mut file, visitor)?;
+    if s.incomplete {
+        return Err(invalid("incomplete tail"));
+    }
+    Ok(s.count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

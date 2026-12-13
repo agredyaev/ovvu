@@ -13,6 +13,8 @@ pub mod mcp;
 pub mod mcp_http;
 pub mod mcp_stdio;
 #[cfg(unix)]
+pub mod memory;
+#[cfg(unix)]
 pub mod process;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod provider;

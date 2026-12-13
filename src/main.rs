@@ -2522,6 +2522,42 @@ fn run() -> io::Result<()> {
     }
     let path = Path::new(&path);
     match command.as_str() {
+        #[cfg(unix)]
+        "sessions-list" if args.next().is_none() => {
+            let result = ovvu::memory::Scope::open(path)?.list()?;
+            serde_json::to_writer(io::stdout().lock(), &result).map_err(io::Error::other)?;
+            println!();
+        }
+        #[cfg(unix)]
+        "sessions-search" => {
+            let query = args.next().ok_or_else(usage)?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            let result = ovvu::memory::Scope::open(path)?.search(&query)?;
+            serde_json::to_writer(io::stdout().lock(), &result).map_err(io::Error::other)?;
+            println!();
+        }
+        #[cfg(unix)]
+        "sessions-read" => {
+            let name = args.next().ok_or_else(usage)?;
+            let first = args
+                .next()
+                .ok_or_else(usage)?
+                .parse()
+                .map_err(|_| usage())?;
+            let count = args
+                .next()
+                .ok_or_else(usage)?
+                .parse()
+                .map_err(|_| usage())?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            let result = ovvu::memory::Scope::open(path)?.read(&name, first, count)?;
+            serde_json::to_writer(io::stdout().lock(), &result).map_err(io::Error::other)?;
+            println!();
+        }
         #[cfg(all(unix, feature = "claude-api"))]
         "claude-test" => {
             let model = args.next().ok_or_else(usage)?;
