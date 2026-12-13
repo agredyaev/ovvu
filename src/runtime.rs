@@ -583,7 +583,7 @@ impl Runtime {
             return Err(invalid("invalid child identity"));
         }
         self.slot(child)?;
-        let receipt = format!("session.spawn: {name}");
+        let matches_receipt = |text: &str| text.strip_prefix("session.spawn: ") == Some(name);
         let mut requested = false;
         let mut approved = false;
         let mut linked = false;
@@ -592,7 +592,8 @@ impl Runtime {
             match event.kind {
                 Kind::ToolRequested => {
                     requested = false;
-                    if let Ok(request) = spawn_request(event.text)
+                    if event.text.starts_with("session.spawn: ")
+                        && let Ok(request) = spawn_request(event.text)
                         && request.journal == name
                     {
                         requested = true;
@@ -605,7 +606,7 @@ impl Runtime {
                 }
                 Kind::ToolApproved => approved = requested,
                 Kind::ToolResult => {
-                    if approved && event.text == receipt {
+                    if approved && matches_receipt(event.text) {
                         ambiguous |= linked;
                         linked = true;
                     }
@@ -637,7 +638,7 @@ impl Runtime {
         let mut oversized = false;
         let scanned = self.visit(child, |event| {
             if event.sequence == 0 {
-                identity = event.kind == Kind::Note && event.text == receipt;
+                identity = event.kind == Kind::Note && matches_receipt(event.text);
             } else if identity && terminal.is_none() {
                 match event.kind {
                     Kind::TurnStarted if event.sequence == 1 => started = event.text == brief,
@@ -1458,6 +1459,116 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "isolated journal authorization A/B"]
+    fn journal_authorization_ab() {
+        use crate::process::probe::snapshot;
+        use std::{hint::black_box, time::Instant};
+        for (rows, len) in [
+            (0, 32),
+            (16, 32),
+            (256, 32),
+            (4096, 32),
+            (256, 256),
+            (256, 8192),
+            (16, 65536),
+        ] {
+            let root = ChildRoot::new();
+            let mut r = Runtime::default();
+            let parent = r.create(&root.0.join("parent.bin")).unwrap();
+            let t = r.submit(parent, 0, "parent", |_, _| Ok(())).unwrap();
+            let action = r#"session.spawn: {"journal":"review","prompt":"Review exactly this"}"#;
+            let c = r.request_tool(t, 1, action).unwrap();
+            let (child, ct, receipt) = r.spawn_child(c, 2, action, &root.0, |_, _| Ok(())).unwrap();
+            r.tool_result(c, 3, &receipt, |_, _| Ok(())).unwrap();
+            r.delta(ct, 4, "independent result").unwrap();
+            r.finish(ct, 5, Outcome::Completed).unwrap();
+            let payload = "x".repeat(len);
+            for _ in 0..rows / 16 {
+                r.receive_deltas(t, &[(6, payload.as_str()); 16]).unwrap();
+            }
+            let pending = r.request_tool(t, 7, "local.echo: {}").unwrap();
+            let mut brief = String::new();
+            let mut result = String::new();
+            for kind in ["scan", "display", "reject", "child"] {
+                let mut op = || match kind {
+                    "scan" => {
+                        let mut count = 0u64;
+                        let n = r
+                            .visit(parent, |e| {
+                                count = count
+                                    .wrapping_add(e.sequence)
+                                    .wrapping_add(e.text.len() as u64);
+                                Ok(())
+                            })
+                            .unwrap();
+                        (n, count)
+                    }
+                    "display" => {
+                        let a = r.pending_action(pending).unwrap();
+                        assert_eq!(a, "local.echo: {}");
+                        black_box(&a);
+                        (1, a.len() as u64)
+                    }
+                    "reject" => {
+                        let e = r
+                            .approve_tool(pending, 8, "wrong", |_, _| panic!("not authorized"))
+                            .unwrap_err();
+                        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                        black_box(&e);
+                        (2, r.phase(parent).unwrap() as u64)
+                    }
+                    _ => {
+                        assert_eq!(
+                            r.read_child_with_brief(
+                                parent,
+                                child,
+                                "review",
+                                &mut brief,
+                                &mut result
+                            )
+                            .unwrap(),
+                            Some(Kind::TurnCompleted)
+                        );
+                        assert_eq!(brief, "Review exactly this");
+                        assert_eq!(result, "independent result");
+                        black_box((&brief, &result));
+                        (brief.len() as u64, result.len() as u64)
+                    }
+                };
+                let (a, b) = op();
+                let batch = if rows * len >= 1024 * 1024 {
+                    2
+                } else if rows >= 256 {
+                    8
+                } else {
+                    64
+                };
+                let mut samples = [0u128; 51];
+                let before = snapshot();
+                for s in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..batch {
+                        black_box(op());
+                    }
+                    *s = start.elapsed().as_nanos() / batch;
+                }
+                let after = snapshot();
+                samples.sort_unstable();
+                println!(
+                    "case={kind}-{rows}-{len} p50={} p95={} p99={} alloc={} bytes={} wire={a}-{b} ops={}",
+                    samples[25],
+                    samples[48],
+                    samples[50],
+                    after.0 - before.0,
+                    after.1 - before.1,
+                    51 * batch
+                );
+            }
+            assert_eq!(r.phase(parent).unwrap(), Phase::AwaitingApproval);
+        }
+    }
+
+    #[test]
     fn delegated_child_has_independent_lifecycle_and_durable_link() {
         let root = ChildRoot::new();
         let parent_path = root.0.join("parent.bin");
@@ -1818,6 +1929,70 @@ mod tests {
         })
         .unwrap();
         assert_eq!(decisions, [false, false, true]);
+    }
+
+    #[test]
+    fn child_link_requires_exact_receipt_and_ignores_unrelated_requests() {
+        for receipt_text in [
+            "session.spawn: review",
+            "session.spawn: review-extra",
+            "session.spawn: revie",
+            "session.spawn:  review",
+            "session.spawn: review ",
+            "session.spawn: review\n",
+            "session.spawn:review",
+            "session.spawnx: review",
+            "review",
+        ] {
+            let root = ChildRoot::new();
+            let mut r = Runtime::default();
+            let parent = r.create(&root.0.join("parent.bin")).unwrap();
+            let t = r.submit(parent, 1, "parent", |_, _| Ok(())).unwrap();
+            let action = r#"session.spawn: {"journal":"review","prompt":"original brief"}"#;
+            let c = r.request_tool(t, 2, action).unwrap();
+            let (child, ct, _) = r.spawn_child(c, 3, action, &root.0, |_, _| Ok(())).unwrap();
+            r.tool_result(c, 4, receipt_text, |_, _| Ok(())).unwrap();
+            r.delta(ct, 5, "result").unwrap();
+            r.finish(ct, 6, Outcome::Completed).unwrap();
+
+            for unrelated in [
+                "local.echo: {}",
+                "session.spawnx: {}",
+                "session.spawn: {bad",
+            ] {
+                let c = r.request_tool(t, 7, unrelated).unwrap();
+                r.deny_tool(c, 8, |_| Ok(())).unwrap();
+            }
+            let mut brief = String::new();
+            let mut scratch = String::new();
+            let actual = r.read_child_with_brief(parent, child, "review", &mut brief, &mut scratch);
+            if receipt_text == "session.spawn: review" {
+                assert_eq!(actual.unwrap(), Some(Kind::TurnCompleted));
+                assert_eq!(brief, "original brief");
+                assert_eq!(scratch, "result");
+
+                let forged_path = root.0.join("forged.bin");
+                let mut forged = Journal::create(&forged_path).unwrap();
+                forged
+                    .append(Kind::Note, 1, "session.spawn: review-extra")
+                    .unwrap();
+                forged
+                    .append(Kind::TurnStarted, 2, "original brief")
+                    .unwrap();
+                forged.append(Kind::TextDelta, 3, "false verdict").unwrap();
+                forged.append(Kind::TurnCompleted, 4, "").unwrap();
+                drop(forged);
+                let forged = r.open(&forged_path).unwrap();
+                assert!(
+                    r.read_child_with_brief(parent, forged, "review", &mut brief, &mut scratch)
+                        .is_err()
+                );
+            } else {
+                assert!(actual.is_err(), "{receipt_text:?}");
+            }
+            assert!(brief.is_empty());
+            assert!(scratch.is_empty());
+        }
     }
 
     #[test]
