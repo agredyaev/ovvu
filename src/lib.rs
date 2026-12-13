@@ -3,6 +3,8 @@ pub mod catalog;
 pub mod chatgpt_plan;
 pub mod columns;
 pub mod composer;
+#[cfg(all(unix, feature = "copilot-direct"))]
+pub mod copilot_direct;
 pub mod journal;
 pub mod matrix;
 pub mod mcp;
@@ -12,7 +14,7 @@ pub mod mcp_stdio;
 pub mod process;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod provider;
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(all(unix, any(feature = "chatgpt-plan", feature = "copilot-direct")))]
 mod provider_support;
 pub mod runtime;
 mod skills;

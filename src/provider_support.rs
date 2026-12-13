@@ -1,6 +1,7 @@
 //! Shared provider primitives. No provider URLs, account claims, entitlement,
 //! Runtime or Journal ownership. Callers bind their own authority and scope.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(feature = "chatgpt-plan")]
 use jsonwebtoken::{Algorithm, DecodingKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
@@ -220,10 +221,12 @@ pub(crate) fn body(mut r: ureq::http::Response<ureq::Body>) -> io::Result<Vec<u8
 }
 // Use the JWT library's parser and claims validation unchanged. Only public
 // signature verification is delegated to the ring backend already used by TLS.
+#[cfg(feature = "chatgpt-plan")]
 enum RingVerifier {
     Rsa { n: Vec<u8>, e: Vec<u8> },
     Ec([u8; 65]),
 }
+#[cfg(feature = "chatgpt-plan")]
 impl signature::Verifier<Vec<u8>> for RingVerifier {
     fn verify(&self, message: &[u8], sig: &Vec<u8>) -> Result<(), signature::Error> {
         use ring::signature as rs;
@@ -240,6 +243,7 @@ impl signature::Verifier<Vec<u8>> for RingVerifier {
         .map_err(|_| signature::Error::new())
     }
 }
+#[cfg(feature = "chatgpt-plan")]
 impl jsonwebtoken::crypto::JwtVerifier for RingVerifier {
     fn algorithm(&self) -> Algorithm {
         match self {
@@ -248,6 +252,7 @@ impl jsonwebtoken::crypto::JwtVerifier for RingVerifier {
         }
     }
 }
+#[cfg(feature = "chatgpt-plan")]
 fn ring_verifier(
     alg: &Algorithm,
     key: &DecodingKey,
@@ -271,6 +276,7 @@ fn ring_verifier(
     };
     Ok(Box::new(verifier))
 }
+#[cfg(feature = "chatgpt-plan")]
 pub(crate) fn jwt_backend() -> io::Result<()> {
     use jsonwebtoken::{
         crypto::{CryptoProvider, KeyUtils},

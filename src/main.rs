@@ -2504,6 +2504,14 @@ fn run() -> io::Result<()> {
     }
     let path = Path::new(&path);
     match command.as_str() {
+        #[cfg(all(unix, feature = "copilot-direct"))]
+        "copilot-login" => {
+            let client = args.next().ok_or_else(usage)?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            ovvu::copilot_direct::login(path, &client)?;
+        }
         #[cfg(all(unix, feature = "chatgpt-plan"))]
         "chatgpt-login" if args.next().is_none() => ovvu::chatgpt_plan::live::login(path)?,
         #[cfg(all(unix, feature = "chatgpt-plan"))]
