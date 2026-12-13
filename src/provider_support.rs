@@ -13,16 +13,17 @@ use std::{
         io::{AsRawFd, FromRawFd},
     },
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 const MAX: usize = crate::journal::MAX_PAYLOAD;
 fn error(s: &'static str) -> io::Error {
     io::Error::other(s)
 }
 
+#[cfg(any(feature = "chatgpt-plan", feature = "copilot-direct"))]
 pub(crate) fn now() -> io::Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| error("invalid system clock"))?
         .as_secs())
 }

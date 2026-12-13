@@ -2504,6 +2504,18 @@ fn run() -> io::Result<()> {
     }
     let path = Path::new(&path);
     match command.as_str() {
+        #[cfg(all(unix, feature = "claude-api"))]
+        "claude-test" => {
+            let model = args.next().ok_or_else(usage)?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            ovvu::claude_api::test(path, &model)?;
+        }
+        #[cfg(all(unix, feature = "claude-api"))]
+        "claude-login" if args.next().is_none() => ovvu::claude_api::login(path)?,
+        #[cfg(all(unix, feature = "claude-api"))]
+        "claude-models" if args.next().is_none() => ovvu::claude_api::models(path)?,
         #[cfg(all(unix, feature = "copilot-direct"))]
         "copilot-login" => {
             let client = args.next().ok_or_else(usage)?;

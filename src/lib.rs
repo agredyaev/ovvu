@@ -1,6 +1,8 @@
 pub mod acceptance;
 pub mod catalog;
 pub mod chatgpt_plan;
+#[cfg(all(unix, feature = "claude-api"))]
+pub mod claude_api;
 pub mod columns;
 pub mod composer;
 #[cfg(all(unix, feature = "copilot-direct"))]
@@ -14,7 +16,14 @@ pub mod mcp_stdio;
 pub mod process;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod provider;
-#[cfg(all(unix, any(feature = "chatgpt-plan", feature = "copilot-direct")))]
+#[cfg(all(
+    unix,
+    any(
+        feature = "chatgpt-plan",
+        feature = "copilot-direct",
+        feature = "claude-api"
+    )
+))]
 mod provider_support;
 pub mod runtime;
 mod skills;
