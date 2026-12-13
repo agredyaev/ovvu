@@ -48,14 +48,96 @@ struct View {
     model: Option<std::sync::Arc<str>>,
     effort: ovvu::chatgpt_plan::Effort,
 }
+// Operation-local lower bound, not a row index. A compact TurnStarted
+// resets parser state and begins a fresh row. Every later TurnStarted
+// advances at least one row. A source LF immediately after printable ASCII
+// other than a backtick cannot be an exact closer, even across delta splits.
+// Count only these proven advances; never count a potential fence closer.
+// Once a complete viewport has been displaced, the omitted prefix is invisible.
+#[derive(Default)]
+struct Tail {
+    start: Option<u64>,
+    proven: Option<u64>,
+    advances: usize,
+}
+
+impl Tail {
+    fn observe(&mut self, event: journal::Event<'_>, height: usize) {
+        if event.kind == Kind::TurnStarted {
+            if self.start.is_none() || self.advances >= height {
+                self.start = Some(event.sequence);
+                self.advances = 0;
+            } else {
+                self.advances += 1;
+            }
+        }
+        if self.start.is_none() {
+            return;
+        }
+        if self.advances >= height {
+            self.proven = self.start;
+            return;
+        }
+        if matches!(
+            event.kind,
+            Kind::TurnStarted | Kind::TextDelta | Kind::User | Kind::Assistant
+        ) {
+            self.advances += event
+                .text
+                .as_bytes()
+                .windows(2)
+                .filter(|pair| {
+                    pair[1] == b'\n' && (b' '..=b'~').contains(&pair[0]) && pair[0] != b'`'
+                })
+                .take(height - self.advances)
+                .count();
+        }
+        if self.advances >= height {
+            self.proven = self.start;
+        }
+    }
+}
+
 impl View {
     fn open_history(&mut self, runtime: &mut Runtime, path: &Path) -> io::Result<SessionId> {
+        self.open_history_mode::<true>(runtime, path)
+    }
+
+    fn open_history_mode<const SUFFIX: bool>(
+        &mut self,
+        runtime: &mut Runtime,
+        path: &Path,
+    ) -> io::Result<SessionId> {
         let region = conversation_region(&self.screen, self.shell.detail);
-        let session =
+        // File size is only a performance hint, not an admission or integrity
+        // check. Small or full-detail histories keep the original fused path.
+        let session = if SUFFIX
+            && self.shell.detail == Detail::Compact
+            && std::fs::metadata(path).is_ok_and(|m| m.len() >= 64 * 1024)
+        {
+            let mut tail = Tail::default();
+            let height = region.1 - region.0;
+            let session = runtime.open_projected(path, |event| {
+                tail.observe(event, height);
+                Ok(())
+            })?;
+            let first = tail.proven.unwrap_or(0);
+            self.transcript
+                .replay(&mut self.screen, region, self.shell.detail, |visitor| {
+                    runtime.visit(session, |event| {
+                        if event.sequence >= first {
+                            visitor(event)?;
+                        }
+                        Ok(())
+                    })
+                })?;
+            session
+        } else {
             self.transcript
                 .replay(&mut self.screen, region, self.shell.detail, |visitor| {
                     runtime.open_projected(path, visitor)
-                })?;
+                })?
+        };
         self.shell.path(session, path);
         editor_header(&mut self.screen, runtime, session, &self.shell);
         if self.shell.detail == Detail::Full {
@@ -899,7 +981,7 @@ mod tests {
             effort: ovvu::chatgpt_plan::Effort::High,
         };
         let session = if fused {
-            view.open_history(&mut runtime, path).unwrap()
+            view.open_history_mode::<false>(&mut runtime, path).unwrap()
         } else {
             let session = runtime.open(path).unwrap();
             view.shell.path(session, path);
@@ -911,6 +993,224 @@ mod tests {
             .unwrap();
         runtime.close(session).unwrap();
         output
+    }
+
+    fn tail_projection<const SUFFIX: bool>(
+        path: &Path,
+        size: (usize, usize),
+        detail: Detail,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut runtime = Runtime::default();
+        let mut view = View {
+            screen: Screen::new(size.0, size.1).unwrap(),
+            transcript: Transcript::default(),
+            editor: Editor::default(),
+            shell: Shell {
+                detail,
+                ..Default::default()
+            },
+            history: 0,
+            model: Some("gpt-6-luna".into()),
+            effort: Default::default(),
+        };
+        let session = view
+            .open_history_mode::<SUFFIX>(&mut runtime, path)
+            .unwrap();
+        let phase = runtime.phase(session).unwrap();
+        let mut wire = Vec::new();
+        view.draw(phase, None, &mut wire).unwrap();
+        // Compare continuation on the same logical projection, without
+        // mutating the fixture or pretending a recovered turn is live.
+        let mut next = Vec::new();
+        let region = conversation_region(&view.screen, detail);
+        for (kind, text) in [
+            (Kind::TurnStarted, "new prompt"),
+            (Kind::TextDelta, "continued русский text"),
+            (Kind::TurnCompleted, "stats/1 1234 100 200"),
+        ] {
+            view.transcript
+                .push_offset(&mut view.screen, region, kind, text, detail);
+        }
+        view.draw(phase, None, &mut next).unwrap();
+        runtime.close(session).unwrap();
+        (wire, next)
+    }
+
+    fn tail_fixture(path: &Path, case: usize, turns: usize, repeats: usize, pending: bool) {
+        let mut runtime = Runtime::default();
+        let session = runtime.create(path).unwrap();
+        let line = match case {
+            0 => "History ordinary English words and some `code`.\n",
+            1 => "History English русский ñ and some `code`.\n",
+            2 => "Русский текст с обычными словами, кириллица и код.\n",
+            3 => "```rust\nlet a = 1;\n```\n\n",
+            4 => "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            _ => "x\n",
+        }
+        .repeat(repeats);
+        for i in 0..turns {
+            let turn = runtime
+                .submit(session, i as u64 * 3, "synthetic prompt", |_, _| Ok(()))
+                .unwrap();
+            runtime
+                .receive_deltas(turn, &[(i as u64 * 3 + 1, line.as_str()); 16])
+                .unwrap();
+            runtime
+                .complete_with_stats(
+                    turn,
+                    i as u64 * 3 + 2,
+                    journal::TurnStats {
+                        elapsed_ms: 1320,
+                        tokens: Some((1200, 134)),
+                    },
+                )
+                .unwrap();
+        }
+        if pending {
+            let t = runtime
+                .submit(session, 100000, "pending prompt", |_, _| Ok(()))
+                .unwrap();
+            runtime
+                .receive(t, 100001, ProviderEvent::Delta("pending ```\nunfinished"))
+                .unwrap();
+            runtime.receive(t, 100002, ProviderEvent::Lost).unwrap();
+        }
+        runtime.close(session).unwrap();
+    }
+
+    #[test]
+    fn bounded_tail_matches_full_projection() {
+        for case in 0..6 {
+            for pending in [false, true] {
+                let tmp = Temp::new();
+                tail_fixture(
+                    &tmp.0,
+                    case,
+                    if case == 5 { 80 } else { 12 },
+                    if case == 5 { 1 } else { 80 },
+                    pending,
+                );
+                for size in [(40, 8), (100, 24), (120, 40), (240, 80)] {
+                    for detail in [Detail::Compact, Detail::Full] {
+                        assert_eq!(
+                            tail_projection::<false>(&tmp.0, size, detail),
+                            tail_projection::<true>(&tmp.0, size, detail),
+                            "case={case} pending={pending} size={size:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_tail_fallback_split_fences_and_corruption() {
+        // A large single turn without explicit row evidence must take the
+        // full fallback, rather than guess from bytes or the frame count.
+        let tmp = Temp::new();
+        tail_fixture(&tmp.0, 4, 1, 100, false);
+        assert!(fs::metadata(&tmp.0).unwrap().len() >= 64 * 1024);
+        assert_eq!(
+            tail_projection::<false>(&tmp.0, (120, 40), Detail::Compact),
+            tail_projection::<true>(&tmp.0, (120, 40), Detail::Compact)
+        );
+
+        // Closing fences can cross frame boundaries. Include a large old
+        // prefix, a short latest turn and many fragmented fence transitions.
+        let tmp = Temp::new();
+        let mut r = Runtime::default();
+        let id = r.create(&tmp.0).unwrap();
+        for i in 0..24 {
+            let t = r.submit(id, i * 3, "prompt", |_, _| Ok(())).unwrap();
+            let text = "old line.\n".repeat(300);
+            r.receive_deltas(t, &[(i * 3 + 1, text.as_str()); 4])
+                .unwrap();
+            r.complete_with_stats(
+                t,
+                i * 3 + 2,
+                journal::TurnStats {
+                    elapsed_ms: 0,
+                    tokens: None,
+                },
+            )
+            .unwrap();
+        }
+        let t = r.submit(id, 1000, "short final", |_, _| Ok(())).unwrap();
+        for _ in 0..50 {
+            r.receive_deltas(
+                t,
+                &[
+                    (1001, "```rust\n"),
+                    (1001, "x"),
+                    (1001, ".\n"),
+                    (1001, "`"),
+                    (1001, "``"),
+                    (1001, "\n"),
+                    (1001, "next.\n"),
+                ],
+            )
+            .unwrap();
+        }
+        r.receive(t, 1002, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        r.close(id).unwrap();
+        for size in [(40, 8), (120, 40), (240, 80)] {
+            assert_eq!(
+                tail_projection::<false>(&tmp.0, size, Detail::Compact),
+                tail_projection::<true>(&tmp.0, size, Detail::Compact)
+            );
+        }
+        // Corruption of the invisible prefix is still fatal during reopen.
+        let mut bytes = fs::read(&tmp.0).unwrap();
+        bytes[64] ^= 1;
+        fs::write(&tmp.0, &bytes).unwrap();
+        let mut view = View {
+            screen: Screen::new(120, 40).unwrap(),
+            transcript: Transcript::default(),
+            editor: Editor::default(),
+            shell: Shell {
+                detail: Detail::Compact,
+                ..Default::default()
+            },
+            history: 0,
+            model: None,
+            effort: Default::default(),
+        };
+        let mut r = Runtime::default();
+        assert!(view.open_history_mode::<true>(&mut r, &tmp.0).is_err());
+        assert_eq!(r.sessions().count(), 0);
+    }
+
+    #[test]
+    #[ignore = "matched full projection versus bounded tail after full validation"]
+    fn bounded_tail_ab() {
+        use std::time::Instant;
+        for case in 0..5 {
+            for turns in [1, 128] {
+                let tmp = Temp::new();
+                tail_fixture(&tmp.0, case, turns, 12, false);
+                let bytes = fs::metadata(&tmp.0).unwrap().len();
+                assert_eq!(
+                    tail_projection::<false>(&tmp.0, (120, 40), Detail::Compact),
+                    tail_projection::<true>(&tmp.0, (120, 40), Detail::Compact)
+                );
+                for round in 0..12 {
+                    for arm in [round % 2, 1 - round % 2] {
+                        let start = Instant::now();
+                        let result = if arm == 0 {
+                            tail_projection::<false>(&tmp.0, (120, 40), Detail::Compact)
+                        } else {
+                            tail_projection::<true>(&tmp.0, (120, 40), Detail::Compact)
+                        };
+                        let elapsed = start.elapsed().as_nanos();
+                        println!(
+                            "tail-ab case={case} turns={turns} bytes={bytes} round={round} arm={arm} ns={elapsed} ansi={}",
+                            std::hint::black_box(result.0.len() + result.1.len())
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
