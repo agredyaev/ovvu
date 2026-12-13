@@ -1105,21 +1105,95 @@ pub fn transport_bench(dir: &Path, model: &str, pairs: usize) -> io::Result<()> 
         atomic::{AtomicU64, Ordering},
     };
     use ureq::unversioned::{
-        resolver::DefaultResolver,
-        transport::{ConnectionDetails, Connector, DefaultConnector, Transport},
+        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        transport::{
+            Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+        },
     };
 
     #[derive(Debug, Default)]
     struct ConnectStats {
         calls: AtomicU64,
         ns: AtomicU64,
+        dns_calls: AtomicU64,
+        dns_ns: AtomicU64,
+        write_calls: AtomicU64,
+        write_ns: AtomicU64,
+        read_calls: AtomicU64,
+        read_ns: AtomicU64,
+    }
+    fn add_time(counter: &AtomicU64, start: Instant) {
+        counter.fetch_add(
+            start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+    #[derive(Debug)]
+    struct MeasuredResolver {
+        inner: DefaultResolver,
+        stats: Arc<ConnectStats>,
+    }
+    impl Resolver for MeasuredResolver {
+        fn resolve(
+            &self,
+            uri: &ureq::http::Uri,
+            config: &ureq::config::Config,
+            timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            self.stats.dns_calls.fetch_add(1, Ordering::Relaxed);
+            let start = Instant::now();
+            let result = self.inner.resolve(uri, config, timeout);
+            add_time(&self.stats.dns_ns, start);
+            result
+        }
+    }
+    #[derive(Debug)]
+    struct MeasuredTransport {
+        inner: Box<dyn Transport>,
+        stats: Arc<ConnectStats>,
+    }
+    impl Transport for MeasuredTransport {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.inner.buffers()
+        }
+        fn transmit_output(
+            &mut self,
+            amount: usize,
+            timeout: NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            self.stats.write_calls.fetch_add(1, Ordering::Relaxed);
+            let start = Instant::now();
+            let result = self.inner.transmit_output(amount, timeout);
+            add_time(&self.stats.write_ns, start);
+            result
+        }
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            self.stats.read_calls.fetch_add(1, Ordering::Relaxed);
+            let start = Instant::now();
+            let result = self.inner.await_input(timeout);
+            add_time(&self.stats.read_ns, start);
+            result
+        }
+        fn is_open(&mut self) -> bool {
+            self.inner.is_open()
+        }
+        fn is_tls(&self) -> bool {
+            self.inner.is_tls()
+        }
     }
     impl ConnectStats {
-        fn snapshot(&self) -> (u64, u64) {
-            (
-                self.calls.load(Ordering::Relaxed),
-                self.ns.load(Ordering::Relaxed),
-            )
+        fn snapshot(&self) -> [u64; 8] {
+            [
+                &self.calls,
+                &self.ns,
+                &self.dns_calls,
+                &self.dns_ns,
+                &self.write_calls,
+                &self.write_ns,
+                &self.read_calls,
+                &self.read_ns,
+            ]
+            .map(|v| v.load(Ordering::Relaxed))
         }
     }
     #[derive(Debug)]
@@ -1137,11 +1211,15 @@ pub fn transport_bench(dir: &Path, model: &str, pairs: usize) -> io::Result<()> 
             self.stats.calls.fetch_add(1, Ordering::Relaxed);
             let start = Instant::now();
             let result = self.inner.connect(details, chained);
-            self.stats.ns.fetch_add(
-                start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                Ordering::Relaxed,
-            );
-            result
+            add_time(&self.stats.ns, start);
+            result.map(|transport| {
+                transport.map(|inner| {
+                    Box::new(MeasuredTransport {
+                        inner,
+                        stats: self.stats.clone(),
+                    }) as Box<dyn Transport>
+                })
+            })
         }
     }
 
@@ -1177,7 +1255,11 @@ pub fn transport_bench(dir: &Path, model: &str, pairs: usize) -> io::Result<()> 
         let mut first = None;
         let mut terminal = None;
         let mut output = String::new();
+        let mut at_headers = before;
+        let mut ready = Duration::ZERO;
         c.send_with(wire, Some(&io), |reader| {
+            ready = start.elapsed();
+            at_headers = connects.snapshot();
             consume_smoke(reader, |text| {
                 if !text.is_empty() && first.is_none() {
                     first = Some(start.elapsed());
@@ -1199,8 +1281,25 @@ pub fn transport_bench(dir: &Path, model: &str, pairs: usize) -> io::Result<()> 
         let total = ms(start.elapsed());
         let headers = ms(io.headers.get());
         let after = connects.snapshot();
-        let new_connects = after.0 - before.0;
-        let connector_ms = (after.1 - before.1) as f64 / 1_000_000.0;
+        let new_connects = after[0] - before[0];
+        let to_headers: [u64; 8] = std::array::from_fn(|i| at_headers[i] - before[i]);
+        let rest: [u64; 8] = std::array::from_fn(|i| after[i] - at_headers[i]);
+        let ns_ms = |ns: u64| ns as f64 / 1_000_000.0;
+        let connector_ms = ns_ms(after[1] - before[1]);
+        let measured_ms = ns_ms(to_headers[1] + to_headers[3] + to_headers[5] + to_headers[7]);
+        println!(
+            "[trace] before_sse_dns_calls={} dns_ms={:.3} tcp_tls_ms={:.3} tls_write_calls={} tls_write_ms={:.3} tls_read_calls={} tls_read_ms={:.3} pre_sse_other_ms={:.3} after_sse_tls_read_calls={} after_sse_tls_read_ms={:.3}",
+            to_headers[2],
+            ns_ms(to_headers[3]),
+            ns_ms(to_headers[1]),
+            to_headers[4],
+            ns_ms(to_headers[5]),
+            to_headers[6],
+            ns_ms(to_headers[7]),
+            (ms(ready) - measured_ms).max(0.0),
+            rest[6],
+            ns_ms(rest[7])
+        );
         println!(
             "[ab] headers_ms={headers:.3} ttft_ms={ttft:.3} completed_ms={completed:.3} total_ms={total:.3} drain_ms={:.3} tail_bytes={} new_connector_calls={new_connects} connector_ms={connector_ms:.3}",
             ms(io.tail_time.get()),
@@ -1223,7 +1322,10 @@ pub fn transport_bench(dir: &Path, model: &str, pairs: usize) -> io::Result<()> 
                     inner: DefaultConnector::default(),
                     stats: connects.clone(),
                 },
-                DefaultResolver::default(),
+                MeasuredResolver {
+                    inner: DefaultResolver::default(),
+                    stats: connects.clone(),
+                },
             );
             let label = if arm == 0 { "stop" } else { "drain" };
             println!("[ab] pair={} arm={label} phase=prime", i + 1);
