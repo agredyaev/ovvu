@@ -127,6 +127,7 @@ impl View {
         runtime: &mut Runtime,
         path: &Path,
     ) -> io::Result<SessionId> {
+        self.cursor = Default::default();
         let region = conversation_region(&self.screen, self.shell.detail);
         // File size is only a performance hint, not an admission or integrity
         // check. Small or full-detail histories keep the original fused path.
@@ -277,10 +278,18 @@ impl View {
             let first = if anchor == 0 {
                 // Initial count establishes an absolute anchor. Retain at most
                 // two operation-local candidates, spaced by four viewports.
-                let mut count = HistoryPage::new_region(&mut self.screen, region, u64::MAX);
-                let mut previous = ovvu::transcript::HistoryCursor::default();
+                let mut count = ovvu::transcript::HistoryCount::new(region.3);
+                // Reentering history at the same geometry may resume the
+                // existing append-only prefix checkpoint. Still validate
+                // every physical frame, including the skipped projection.
+                let start = self.cursor;
+                count.resume(start);
+                let mut previous = start;
                 let mut current = previous;
                 runtime.visit(session, |event| {
+                    if event.sequence < start.sequence {
+                        return Ok(());
+                    }
                     if count.rows() >= current.row.saturating_add(page * 4) {
                         previous = current;
                         current = count.checkpoint(event.sequence);
@@ -405,6 +414,7 @@ impl View {
             return Ok(false);
         }
         self.screen.resize(geometry.0, geometry.1)?;
+        self.cursor = Default::default();
         self.history = 0;
         self.replay(runtime, session)?;
         Ok(true)
@@ -840,6 +850,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                 } else {
                     Detail::Compact
                 };
+                view.cursor = Default::default();
                 view.history = 0;
                 view.replay(&mut runtime, session)?;
             }
@@ -1437,6 +1448,9 @@ mod tests {
             v.event(Kind::TextDelta, text);
         }
         capture(&r, &mut v);
+        if !SUFFIX {
+            v.cursor = Default::default();
+        }
         v.scroll(&mut r, id, Key::PageUp).unwrap();
         capture(&r, &mut v);
         let geometry = if size == (80, 24) {
@@ -1448,6 +1462,7 @@ mod tests {
             assert!(v.resize(&mut r, id, geometry).unwrap());
         } else {
             v.screen.resize(geometry.0, geometry.1).unwrap();
+            v.cursor = Default::default();
             v.history = 0;
             v.replay_mode::<false>(&mut r, id).unwrap();
         }
@@ -1497,6 +1512,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn history_reentry_validates_skipped_prefix() {
+        let tmp = Temp::new();
+        tail_fixture(&tmp.0, 0, 12, 12, false);
+        let (mut r, id, mut v) = navigation_view(&tmp.0, Detail::Compact, (120, 40));
+        v.scroll(&mut r, id, Key::PageUp).unwrap();
+        assert!(v.cursor.sequence > 0);
+        v.scroll(&mut r, id, Key::Latest).unwrap();
+        assert_eq!(v.history, 0);
+        assert!(v.cursor.sequence > 0);
+        let mut bytes = fs::read(&tmp.0).unwrap();
+        bytes[64] ^= 1;
+        fs::write(&tmp.0, bytes).unwrap();
+        assert!(v.scroll(&mut r, id, Key::PageUp).is_err());
+        assert!(r.visit(id, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn history_reentry_matches_fresh_count_after_resize() {
+        let tmp = Temp::new();
+        tail_fixture(&tmp.0, 1, 12, 12, false);
+        let (mut r, id, mut v) = navigation_view(&tmp.0, Detail::Compact, (120, 40));
+        v.scroll(&mut r, id, Key::PageUp).unwrap();
+        assert!(v.cursor.sequence > 0);
+        v.scroll(&mut r, id, Key::Latest).unwrap();
+        assert!(v.resize(&mut r, id, (80, 24)).unwrap());
+        assert_eq!(v.cursor.sequence, 0);
+        let mut a = Vec::new();
+        v.screen.invalidate();
+        v.scroll(&mut r, id, Key::PageUp).unwrap();
+        v.draw(r.phase(id).unwrap(), None, &mut a).unwrap();
+        let anchor = v.history;
+        v.scroll(&mut r, id, Key::Latest).unwrap();
+        v.cursor = Default::default();
+        v.screen.invalidate();
+        let mut b = Vec::new();
+        v.scroll_mode::<false>(&mut r, id, Key::PageUp).unwrap();
+        v.draw(r.phase(id).unwrap(), None, &mut b).unwrap();
+        assert_eq!(anchor, v.history);
+        assert_eq!(a, b);
+        r.close(id).unwrap();
     }
 
     #[test]

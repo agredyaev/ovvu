@@ -288,6 +288,61 @@ pub struct HistoryCursor {
     transcript: Transcript,
 }
 
+// Counting needs exact parser state and row advances, but never a screen
+// or a visible-window test for each emitted glyph.
+struct RowCount {
+    edge: usize,
+    row: u64,
+}
+
+impl Target for RowCount {
+    fn edge(&self) -> usize {
+        self.edge
+    }
+    fn advance(&mut self, _: u8) -> u8 {
+        self.row = self.row.saturating_add(1);
+        1
+    }
+    fn put(&mut self, _: u8, _: u8, _: u8, _: Style) {}
+    fn put_char(&mut self, _: u8, _: u8, _: char, _: Style) {}
+    fn span(&mut self, _: u8, _: u8, _: &[u8], _: Style) {}
+}
+
+pub struct HistoryCount {
+    transcript: Transcript,
+    target: RowCount,
+}
+impl HistoryCount {
+    pub fn new(edge: usize) -> Self {
+        assert!((12..=255).contains(&edge));
+        Self {
+            transcript: Transcript::default(),
+            target: RowCount { edge, row: 0 },
+        }
+    }
+    pub fn resume(&mut self, cursor: HistoryCursor) {
+        self.target.row = cursor.row;
+        self.transcript = cursor.transcript;
+    }
+    pub fn checkpoint(&self, sequence: u64) -> HistoryCursor {
+        HistoryCursor {
+            sequence,
+            row: self.target.row,
+            transcript: self.transcript,
+        }
+    }
+    pub fn push_detail(&mut self, kind: Kind, text: &str, detail: Detail) {
+        self.transcript
+            .push_to(&mut self.target, kind, text, detail);
+    }
+    pub fn finish(&mut self, detail: Detail) {
+        self.transcript.finish_token(&mut self.target, detail);
+    }
+    pub fn rows(&self) -> u64 {
+        self.target.row
+    }
+}
+
 pub struct HistoryPage<'a> {
     transcript: Transcript,
     window: Window<'a>,
