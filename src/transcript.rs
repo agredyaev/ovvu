@@ -107,6 +107,7 @@ impl Default for Transcript {
 // Static projection targets share one wrapping/label/Markdown implementation.
 // No trait object, extra screen or retained transcript.
 trait Target {
+    const BULK_ASCII: bool = true;
     fn edge(&self) -> usize;
     fn advance(&mut self, row: u8) -> u8;
     fn put(&mut self, row: u8, col: u8, byte: u8, style: Style);
@@ -479,7 +480,7 @@ impl Transcript {
         }
     }
 
-    fn flush_word(&mut self, target: &mut impl Target, detail: Detail) {
+    fn flush_word<T: Target>(&mut self, target: &mut T, detail: Detail) {
         if self.len == 0 {
             return;
         }
@@ -496,7 +497,11 @@ impl Transcript {
             return;
         }
         let indent = self.indent();
-        let cells = token.chars().count();
+        let bulk = T::BULK_ASCII
+            && indent == 0
+            && printable_ascii(&word[..len])
+            && (self.state == Line::Plain || !word[..len].contains(&b'`'));
+        let cells = if bulk { len } else { token.chars().count() };
         if self.col != 0
             && usize::from(self.col) + cells > target.edge()
             && cells + indent <= target.edge()
@@ -504,7 +509,10 @@ impl Transcript {
             self.wrap_indent(target);
         }
         let style = self.compact_style();
-        let mut i = 0;
+        if bulk {
+            self.span(target, &word[..len], style);
+        }
+        let mut i = if bulk { len } else { 0 };
         while i < len {
             if self.state != Line::Plain
                 && Self::tick(&self.word[..len], i)
@@ -997,6 +1005,225 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Freeze the old scalar projection as a compile-time alternate target.
+    // Both arms retain the same state machine, journal, geometry and output.
+    struct Scalar<T>(T);
+    impl<T: Target> Target for Scalar<T> {
+        const BULK_ASCII: bool = false;
+        fn edge(&self) -> usize {
+            self.0.edge()
+        }
+        fn advance(&mut self, row: u8) -> u8 {
+            self.0.advance(row)
+        }
+        fn put(&mut self, row: u8, col: u8, byte: u8, style: Style) {
+            self.0.put(row, col, byte, style)
+        }
+        fn put_char(&mut self, row: u8, col: u8, c: char, style: Style) {
+            self.0.put_char(row, col, c, style)
+        }
+        fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style) {
+            self.0.span(row, col, bytes, style)
+        }
+    }
+
+    fn render<T: Target>(
+        target: &mut T,
+        t: &mut Transcript,
+        detail: Detail,
+        visit: impl FnOnce(&mut dyn FnMut(Event<'_>) -> std::io::Result<()>) -> std::io::Result<u64>,
+    ) {
+        visit(&mut |e| {
+            t.push_to(target, e.kind, e.text, detail);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn project<const BULK: bool>(
+        w: usize,
+        h: usize,
+        detail: Detail,
+        visit: impl FnOnce(&mut dyn FnMut(Event<'_>) -> std::io::Result<()>) -> std::io::Result<u64>,
+    ) -> (Screen, Transcript) {
+        let mut screen = Screen::new(w, h).unwrap();
+        let mut t = Transcript::default();
+        let top = 1;
+        let bottom = h - 1;
+        let mut target = Live {
+            screen: &mut screen,
+            top,
+            bottom,
+            left: 0,
+            edge: w,
+            scroll: Scroll::Ring(0),
+        };
+        if BULK {
+            render(&mut target, &mut t, detail, visit);
+        } else {
+            let mut reference = Scalar(target);
+            render(&mut reference, &mut t, detail, visit);
+            target = reference.0;
+        }
+        let offset = match target.scroll {
+            Scroll::Ring(n) => usize::from(n),
+            Scroll::Copy => 0,
+        };
+        target.screen.rotate_region(top, bottom, 0, w, offset);
+        t.finish(&mut screen, (top, bottom, 0, w), detail);
+        (screen, t)
+    }
+
+    #[test]
+    fn bulk_ascii_word_projection_matches_scalar() {
+        let cases = [
+            "ASCII body words heading and long words abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop",
+            "Russian: Привет мир, ñ e\u{301} and emoji 👍.",
+            "# Heading long words\n- list abcdefghijklmnopqrstuvwxyz\n1. item\n> quote words",
+            "inline `code with space` `` literal `unclosed and escaped \\`",
+            "```rust\nlet example = 42;\n```\n",
+            "\x1b[2J and\t controls\n\n",
+        ];
+        for (w, h) in [(12, 5), (13, 8), (80, 24), (120, 40), (240, 80)] {
+            for detail in [Detail::Compact, Detail::Full] {
+                for split in [false, true] {
+                    let visit = |f: &mut dyn FnMut(Event<'_>) -> std::io::Result<()>| {
+                        let mut n = 0;
+                        for input in cases {
+                            for (kind, text) in [
+                                (Kind::TurnStarted, input),
+                                (Kind::TextDelta, input),
+                                (Kind::TurnCompleted, "stats/1 1000 2 3"),
+                            ] {
+                                if split && kind == Kind::TextDelta {
+                                    for c in text.chars() {
+                                        f(Event {
+                                            sequence: n,
+                                            timestamp_ms: 0,
+                                            kind,
+                                            text: c.encode_utf8(&mut [0; 4]),
+                                        })?;
+                                        n += 1;
+                                    }
+                                } else {
+                                    f(Event {
+                                        sequence: n,
+                                        timestamp_ms: 0,
+                                        kind,
+                                        text,
+                                    })?;
+                                    n += 1;
+                                }
+                            }
+                        }
+                        Ok(n)
+                    };
+                    let (mut a, mut ta) = project::<false>(w, h, detail, visit);
+                    let (mut b, mut tb) = project::<true>(w, h, detail, visit);
+                    let (mut x, mut y) = (Vec::new(), Vec::new());
+                    a.draw(&mut x).unwrap();
+                    b.draw(&mut y).unwrap();
+                    assert_eq!(x, y, "{w} {h} {split}");
+                    ta.push_offset(
+                        &mut a,
+                        (1, h - 1, 0, w),
+                        Kind::TurnStarted,
+                        "next continuation",
+                        detail,
+                    );
+                    tb.push_offset(
+                        &mut b,
+                        (1, h - 1, 0, w),
+                        Kind::TurnStarted,
+                        "next continuation",
+                        detail,
+                    );
+                    x.clear();
+                    y.clear();
+                    a.draw(&mut x).unwrap();
+                    b.draw(&mut y).unwrap();
+                    assert_eq!(x, y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "matched scalar/bulk word projection including full journal validation"]
+    fn history_word_ab() {
+        use crate::runtime::Runtime;
+        use std::{fs, time::Instant};
+        let path =
+            std::env::temp_dir().join(format!("ovvu-history-word-ab-{}.bin", std::process::id()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let mut runtime = Runtime::default();
+        let session = runtime.create(&path).unwrap();
+        let _cleanup = Cleanup(path.clone());
+        for case in 0..3 {
+            let input = match case {
+                0 => "History fixture with ordinary English words and some `code`.\n",
+                1 => "History fixture with English, русский, ñ and some `code`.\n",
+                _ => "Русский текст с обычными словами, кириллица и код.\n",
+            }
+            .repeat(12);
+            // Separate journal per distribution. All variants read the same bytes.
+            let p = path.with_extension(format!("{case}.bin"));
+            let mut r = Runtime::default();
+            let id = r.create(&p).unwrap();
+            let _guard = Cleanup(p.clone());
+            for i in 0..128 {
+                let t = r
+                    .submit(id, i * 3, "synthetic history", |_, _| Ok(()))
+                    .unwrap();
+                r.receive_deltas(t, &[(i * 3 + 1, input.as_str()); 16])
+                    .unwrap();
+                r.complete_with_stats(
+                    t,
+                    i * 3 + 2,
+                    crate::journal::TurnStats {
+                        elapsed_ms: 1320,
+                        tokens: Some((1200, 134)),
+                    },
+                )
+                .unwrap();
+            }
+            let bytes = fs::metadata(&p).unwrap().len();
+            let draw = |r: &mut Runtime, bulk: bool| {
+                let (mut screen, _) = if bulk {
+                    project::<true>(120, 40, Detail::Compact, |f| r.visit(id, f))
+                } else {
+                    project::<false>(120, 40, Detail::Compact, |f| r.visit(id, f))
+                };
+                let mut wire = Vec::new();
+                screen.draw(&mut wire).unwrap();
+                wire
+            };
+            assert_eq!(draw(&mut r, false), draw(&mut r, true));
+            for round in 0..10 {
+                for arm in [round % 2, 1 - round % 2, 2] {
+                    let start = Instant::now();
+                    let n = if arm == 2 {
+                        r.visit(id, |_| Ok(())).unwrap() as usize
+                    } else {
+                        std::hint::black_box(draw(&mut r, arm == 1)).len()
+                    };
+                    println!(
+                        "history-word case={case} bytes={bytes} round={round} arm={arm} ns={} output={n}",
+                        start.elapsed().as_nanos()
+                    );
+                }
+            }
+            r.close(id).unwrap();
+        }
+        runtime.close(session).unwrap();
+    }
+
     #[test]
     fn replay_ring_matches_incremental_projection_and_continuation() {
         for (w, h, region) in [

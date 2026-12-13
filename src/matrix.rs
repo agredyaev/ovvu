@@ -420,12 +420,23 @@ impl Screen {
     }
 
     fn draw_variant<const DIFF: bool>(&mut self, out: &mut impl Write) -> io::Result<usize> {
+        if self.unicode.is_none() {
+            self.draw_mixed::<DIFF, false>(out)
+        } else {
+            self.draw_mixed::<DIFF, true>(out)
+        }
+    }
+
+    fn draw_mixed<const DIFF: bool, const MIXED: bool>(
+        &mut self,
+        out: &mut impl Write,
+    ) -> io::Result<usize> {
         let n = self.cells();
         // Preserve the first old glyph on the stack, invalidate before I/O
         // (including panic), and compare all other old glyphs in place.
         let first = self.glyphs[n];
         self.glyphs[n] = 0;
-        let count = self.emit::<DIFF>(out, first)?;
+        let count = self.emit::<DIFF, MIXED>(out, first)?;
         if count != 0 {
             self.glyphs.copy_within(..n, n);
             if let Some(plane) = self.unicode.as_mut() {
@@ -439,7 +450,11 @@ impl Screen {
         Ok(count)
     }
 
-    fn emit<const DIFF: bool>(&self, out: &mut impl Write, first: u8) -> io::Result<usize> {
+    fn emit<const DIFF: bool, const MIXED: bool>(
+        &self,
+        out: &mut impl Write,
+        first: u8,
+    ) -> io::Result<usize> {
         let (width, rows) = self.size();
         let n = self.cells();
         let (glyphs, previous_glyphs) = self.glyphs.split_at(n);
@@ -505,15 +520,23 @@ impl Screen {
                 // individual lanes; row equality above handles stable rows.
                 if DIFF
                     && first != 0
-                    && self.unicode.is_none()
+                    && (MIXED || self.unicode.is_none())
                     && i != 0
                     && (i - start).is_multiple_of(8)
                     && end - i >= 8
                 {
                     let s = style_start + (i - start) / 2;
-                    let delta = (word8(&glyphs[i..i + 8]) ^ word8(&previous_glyphs[i..i + 8]))
+                    let glyph_word = word8(&glyphs[i..i + 8]);
+                    let delta = (glyph_word ^ word8(&previous_glyphs[i..i + 8]))
                         | u64::from(word4(&styles[s..s + 4]) ^ word4(&previous_styles[s..s + 4]));
-                    if delta == 0 {
+                    if delta == 0
+                        && (!MIXED
+                            || glyph_word & 0x8080_8080_8080_8080 == 0
+                            || self
+                                .unicode
+                                .as_ref()
+                                .is_some_and(|p| p[i..i + 8] == p[n + i..n + i + 8]))
+                    {
                         i += 8;
                         continue;
                     }
@@ -1331,6 +1354,137 @@ mod swar_ab {
         let elapsed = start.elapsed().as_nanos();
         assert_eq!(wire.capacity(), capacity);
         (elapsed, bytes)
+    }
+
+    fn mixed_fixture(w: usize, h: usize, case: usize) -> Screen {
+        let mut r = Screen::new(w, h).unwrap();
+        for row in 0..h {
+            r.paint(row, 0, &"x".repeat(w), Style::Normal);
+            if case == 1 || case == 2 {
+                for col in (3..w).step_by(if case == 1 { 31 } else { 2 }) {
+                    r.put_char(row, col, 'Ж', Style::Normal);
+                }
+            }
+        }
+        // Allocated unicode plane but no visible unicode is distinct from ASCII.
+        if case == 3 {
+            r.put_char(0, 0, 'Ж', Style::Normal);
+            r.put_ascii(0, 0, b'x', Style::Normal);
+        }
+        r
+    }
+
+    fn mixed_change(r: &mut Screen, case: usize, i: usize, dense: bool) {
+        let (w, h) = r.size();
+        let byte = if i.is_multiple_of(2) { b'a' } else { b'b' };
+        let ch = if i.is_multiple_of(2) { 'Я' } else { 'Ж' };
+        if dense {
+            for row in 0..h {
+                for col in 0..w {
+                    if case == 2 && col % 2 == 1 {
+                        r.put_char(row, col, ch, Style::Normal);
+                    } else {
+                        r.put_ascii(row, col, byte, Style::Normal);
+                    }
+                }
+            }
+        } else {
+            for row in [0, h / 2, h - 1] {
+                r.put_ascii(row, w - 2, byte, Style::Muted);
+                if case == 1 || case == 2 {
+                    r.put_char(row, 3, ch, Style::Normal);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_block_diff_matches_original_bytes() {
+        for (w, h) in [(12, 4), (119, 39), (120, 40), (240, 80)] {
+            for case in 0..4 {
+                let mut a = mixed_fixture(w, h, case);
+                let mut b = mixed_fixture(w, h, case);
+                for i in 0..12 {
+                    let mut wires = [Vec::new(), Vec::new()];
+                    if i == 7 {
+                        a.invalidate();
+                        b.invalidate();
+                    }
+                    if i != 0 && i != 11 {
+                        mixed_change(&mut a, case, i, i % 4 == 0);
+                        mixed_change(&mut b, case, i, i % 4 == 0);
+                    }
+                    assert_eq!(
+                        a.draw_mixed::<true, false>(&mut wires[0]).unwrap(),
+                        b.draw(&mut wires[1]).unwrap()
+                    );
+                    assert_eq!(wires[0], wires[1], "{w} {h} {case} {i}");
+                }
+            }
+        }
+    }
+
+    fn mixed_bench<const MIXED: bool>(
+        w: usize,
+        h: usize,
+        case: usize,
+        dense: bool,
+        iters: usize,
+    ) -> (u128, usize) {
+        let mut r = mixed_fixture(w, h, case);
+        let mut wire = Vec::with_capacity(w * h * 16 + 1024);
+        if MIXED {
+            r.draw(&mut wire).unwrap()
+        } else {
+            r.draw_mixed::<true, false>(&mut wire).unwrap()
+        };
+        let capacity = wire.capacity();
+        let mut bytes = 0;
+        let mut elapsed = 0;
+        for i in 0..iters {
+            mixed_change(&mut r, case, i, dense);
+            wire.clear();
+            let start = Instant::now();
+            black_box(if MIXED {
+                r.draw(&mut wire).unwrap()
+            } else {
+                r.draw_mixed::<true, false>(&mut wire).unwrap()
+            });
+            elapsed += start.elapsed().as_nanos();
+            bytes += black_box(wire.len());
+        }
+        assert_eq!(wire.capacity(), capacity);
+        (elapsed, bytes)
+    }
+
+    #[test]
+    #[ignore = "paired mixed Unicode block skip, frozen old path"]
+    fn mixed_block_ab() {
+        for (w, h) in [(119, 39), (120, 40), (240, 80)] {
+            for case in 0..4 {
+                for dense in [false, true] {
+                    let iters = if dense { 200 } else { 2000 };
+                    for round in 0..8 {
+                        let mut expected = None;
+                        for variant in [round % 2, 1 - round % 2] {
+                            let (ns, bytes) = if variant == 0 {
+                                mixed_bench::<false>(w, h, case, dense, iters)
+                            } else {
+                                mixed_bench::<true>(w, h, case, dense, iters)
+                            };
+                            if let Some(b) = expected {
+                                assert_eq!(bytes, b);
+                            } else {
+                                expected = Some(bytes);
+                            }
+                            println!(
+                                "mixed w={w} h={h} case={case} dense={dense} round={round} variant={variant} iters={iters} ns={ns} bytes={bytes}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
