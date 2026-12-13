@@ -2580,3 +2580,40 @@ Allocation counts and requested bytes match in all 12 measured cases/phases. Lon
 Regression tests: 42 combinations covering active pending delta continuation, split fences, Unicode, pinned anchors, draft, resize, Compact/Full and exact journals; separate invisible prefix corruption test checks failure and poisoning. Release all-features: 321 passed, 54 ignored, 0 failed. Strict Clippy, fmt, diff check and production release build pass (sandbox xcrun cache permission warning, build succeeds).
 
 Evidence under target/dod-layout-ab/: live-tail-ab.json (A3), live-tail-a3-summary.log, live-tail-a1-ab.json, live-tail-a2-ab.json, live-tail-all-release.log, live-tail-run.py, live-tail-probe-template.txt, live-tail-probe-0/1 and live-tail-candidate-live. Re-run frozen probes with `uv run --no-sync --offline python -I -B target/dod-layout-ab/live-tail-run.py --reuse`. Native PTY/startup, whole-process native RSS and durable streaming improvements are not claimed.
+
+### Durable streaming decomposition and grouped vectored writes
+
+P0 TODO: [x] recover prior writev and cumulative evidence; [x] matched physical commit phase measurements, CPU and exact bytes; [x] isolate historical regression; [x] evaluate grouped writev candidate; [x] full release qualification and acceptance. Sync policy and V1 unchanged.
+
+Historical decomposition: exact 69fea05/e245dd6 detached trees, existing cumulative patches with diagnostic-only phase timers in frame encoding, CRC, write, sync, and committed-group projection. One warmup plus 12 alternating pairs per case; 130 fresh processes, all seed, ANSI and final journal hashes match original cumulative evidence. 514 frames and 34 sync boundaries verified each sample. RUSAGE_SELF CPU around stream; per-frame timing adds overhead (especially short frames); no product instrumentation. File-write phase includes actual writes, not isolated syscall trace; phase medians need not sum to total median.
+
+| Case | Wall A→B ms | Write A→B ms | Sync A→B ms | Paint A→B ms | CPU A→B ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty | 132.33→120.39 | 32.19→14.37 | 95.89→102.76 | 3.48→2.60 | 35.69→18.40 |
+| English | 90.16→86.24 | 6.27→3.15 | 82.81→82.16 | 1.02→0.82 | 8.13→4.72 |
+| Mixed | 95.28→89.21 | 6.46→3.00 | 88.04→84.93 | 1.02→0.81 | 8.35→4.67 |
+| Russian | 85.55→83.85 | 6.25→2.83 | 78.69→79.99 | 1.04→0.78 | 7.93→3.91 |
+| Code | 84.36→87.52 | 6.05→3.08 | 77.19→84.22 | 0.97→0.83 | 7.66→4.45 |
+
+Median per-run candidate sync share 85.01% empty, 95.27–95.69% nonempty. Encoding and CRC each about 0.01–0.015 ms in nonempty cases. Earlier apparent streaming regressions are consistent with sync variability; no evidence of regression in rendering or encoding in this workload. Code remains slower in wall despite less CPU/write/render time. Empty timings show host variability; do not compare uninstrumented historical absolute timing as causal evidence. No further CRC/encoding optimization justified.
+
+Candidate: Linux/macOS grouped vectored write borrows payloads; fixed local arrays of 16 header/checksum pairs and 48 IoSlices (1280 B declared array capacity on 64-bit, not measured stack high-water). Single record and other platforms keep existing per-frame path. Same encoder and partial-write loop shared; preflight, poison-before-write, independent V1 frames, sync policy, publish-after-sync, recovery and caps unchanged. No new retained fields, heap payload copies, dependencies or new durable boundaries. 16 successful full-frame writev calls become one full group call; partial write/EINTR may require more calls. No kernel interposition; call count verified at Write trait boundary. macOS physical tests only; Linux path not physically qualified.
+
+Matched release lib diagnostic: same binary, per-frame vs grouped writes, shared frame encoder, physical File, identical records and sync boundaries, 8 payload/group combinations × durable and write-only diagnostic × 13 alternating pairs (12 measured after warmup); 416 arms, all byte-identical and scan counts verified. Write-only is test-only diagnostic, not a production bypass. Wall and CPU per group from Instant/RUSAGE_SELF; production preflight excluded in this isolated test, unchanged in implementation. Each durable arm 16 groups; write-only 128 groups.
+
+| Payload / batch | Durable wall A→B us/group | Paired wall change | Paired CPU change | Paired write phase change |
+| --- | ---: | ---: | ---: | ---: |
+| 5 / 1 | 2687.39→2749.63 | +12.71% | +1.53% | +3.06% |
+| 5 / 2 | 2933.92→2983.02 | +3.20% | -9.46% | -20.00% |
+| 5 / 4 | 2999.80→3110.10 | +1.76% | -27.69% | -44.13% |
+| 5 / 16 | 3360.94→3113.04 | -7.59% | -64.07% | -82.83% |
+| 64 / 16 | 3531.04→3125.52 | -12.77% | -58.27% | -84.03% |
+| 1024 / 16 | 3595.05→3315.52 | -6.56% | -33.02% | -79.98% |
+| 8192 / 16 | 3627.58→3375.02 | -7.05% | -52.79% | -77.60% |
+| 0 / 16 | 3281.07→3029.14 | -10.40% | -66.62% | -84.09% |
+
+Paired change is median of per-pair B/A-1, not ratio of marginal medians. Group-of-one control uses same path and illustrates sync variability. Write-only full-group CPU -65.9% to -88.6%; no durability or network latency claim. Small batch durable wall not established as improvement, accepted only if release gates pass on basis of reduced CPU and writes. Fault oracle exercises group sizes 1–16, empty/UTF-8/mixed payloads, every partial boundary, EINTR, zero-progress and injected error exact prefixes; existing journal recovery and poisoned-writer tests retained.
+
+Evidence: target/dod-layout-ab/durable-decomp.json, durable-decomp-summary.log, durable-decomp-instrument.py, durable-decomp-run.py; detached durable-decomp-a/b with diagnostic changes; durable-group-ab.log, durable-group-summary.json, durable-group-candidate. Reproduce isolated A/B with cargo test --release --locked --offline --lib grouped_writev -- --include-ignored --nocapture --test-threads=1. Native PTY/startup/RSS and crash/power-loss qualification remain open. No change to sync timing/count or group cap.
+
+Final qualification and decision: strict Clippy requested constant-size as_chunks_mut::<3>() instead of chunks_exact_mut(3); final source independently reran the entire 416-arm experiment and fault oracle. Durable full-group paired wall changes for 0/5/64/1024/8192 B payloads: -5.57/-3.61/-6.57/-9.29/-11.29%; CPU -64.87/-65.12/-57.20/-33.88/-55.51%; write phase -84.27/-83.34/-81.42/-81.98/-80.82%. Batch 2 CPU -17.07%, wall +9.33% with sync +10.44%; batch 4 CPU -38.32%, wall -3.59%; unchanged batch 1 control wall -5.82%. Small-batch wall improvement remains unproven; accept grouped writes for reduced CPU/calls and full-group improvement, without claiming universal wall improvement. Final A/B raw durable-group-final-ab.log and durable-group-final-summary.json. All 416 arms again exact bytes and scan counts; fault oracle passes. Sequential release all-features 322 passed, 55 ignored, 0 failed; Clippy -D warnings, fmt and diff checks pass. An earlier integration run was invalidated by concurrent production build overwriting the fixtures executable in shared target-dir; sequential rerun passes. Production chatgpt-plan build 2162656→2162656 B, no size growth. Frozen A4F2AED baseline SHA256 b71376924200b11a3699b62ba91bc31e9cec478dffe8cd811ad00748bcc2740a; candidate 70043487338bd49e7ce6f6827f5b9177469d8d205250edb908e7a7653eb6c172, durable-group-candidate-live. Sandbox xcrun cache warnings did not prevent builds. No physical native PTY or whole-process RSS claim. Next: native qualification if host allows, otherwise first PageUp work elimination.

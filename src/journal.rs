@@ -547,6 +547,17 @@ impl Journal {
             .ok_or_else(|| invalid("sequence exhausted"))?;
         let before = self.state;
         self.state = WriterState::Poisoned;
+        self.write_delta_frames(deltas)?;
+        self.sync_written(before, next)
+    }
+
+    fn write_delta_frames(&mut self, deltas: &[(u64, &str)]) -> io::Result<()> {
+        // Linux and Darwin accept at least 48 iovecs. Keep the existing
+        // per-frame path on other platforms and for a single record.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if deltas.len() > 1 {
+            return write_delta_group_to(&mut *self.file, self.next, deltas);
+        }
         for (i, &(timestamp, text)) in deltas.iter().enumerate() {
             self.write_frame(
                 Kind::TextDelta,
@@ -555,7 +566,7 @@ impl Journal {
                 text.as_bytes(),
             )?;
         }
-        self.sync_written(before, next)
+        Ok(())
     }
 
     fn write_frame(
@@ -569,13 +580,7 @@ impl Journal {
     }
 }
 
-fn write_frame_to<const VECTORED: bool>(
-    out: &mut impl Write,
-    kind: Kind,
-    seq: u64,
-    timestamp_ms: u64,
-    payload: &[u8],
-) -> io::Result<()> {
+fn frame_parts(kind: Kind, seq: u64, timestamp_ms: u64, payload: &[u8]) -> ([u8; HEADER], [u8; 4]) {
     let mut h = [0; HEADER];
     h[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     h[4..6].copy_from_slice(&(kind as u16).to_le_bytes());
@@ -584,27 +589,60 @@ fn write_frame_to<const VECTORED: bool>(
     let header_crc = crc32(&h[..HEADER_FIELDS], &[]).to_le_bytes();
     h[HEADER_FIELDS..].copy_from_slice(&header_crc);
     let checksum = crc32(&h, payload).to_le_bytes();
-    if VECTORED {
-        let mut slices = [
-            io::IoSlice::new(&h),
-            io::IoSlice::new(payload),
-            io::IoSlice::new(&checksum),
-        ];
-        let mut remaining = &mut slices[..];
-        while !remaining.is_empty() {
-            match out.write_vectored(remaining) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => io::IoSlice::advance_slices(&mut remaining, n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+    (h, checksum)
+}
+
+fn write_slices(out: &mut impl Write, mut remaining: &mut [io::IoSlice<'_>]) -> io::Result<()> {
+    while !remaining.is_empty() {
+        match out.write_vectored(remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => io::IoSlice::advance_slices(&mut remaining, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn write_delta_group_to(out: &mut impl Write, seq: u64, deltas: &[(u64, &str)]) -> io::Result<()> {
+    debug_assert!(!deltas.is_empty() && deltas.len() <= MAX_DELTA_BATCH);
+    // Only the fixed-size frame metadata is staged; payloads are borrowed.
+    let mut parts = [([0; HEADER], [0; 4]); MAX_DELTA_BATCH];
+    for (i, (&(timestamp, text), part)) in deltas.iter().zip(&mut parts).enumerate() {
+        *part = frame_parts(Kind::TextDelta, seq + i as u64, timestamp, text.as_bytes());
+    }
+    let mut slices = [io::IoSlice::new(&[]); MAX_DELTA_BATCH * 3];
+    for ((part, &(_, text)), chunk) in parts.iter().zip(deltas).zip(slices.as_chunks_mut::<3>().0) {
+        chunk[0] = io::IoSlice::new(&part.0);
+        chunk[1] = io::IoSlice::new(text.as_bytes());
+        chunk[2] = io::IoSlice::new(&part.1);
+    }
+    write_slices(out, &mut slices[..deltas.len() * 3])
+}
+
+fn write_frame_to<const VECTORED: bool>(
+    out: &mut impl Write,
+    kind: Kind,
+    seq: u64,
+    timestamp_ms: u64,
+    payload: &[u8],
+) -> io::Result<()> {
+    let (h, checksum) = frame_parts(kind, seq, timestamp_ms, payload);
+    if VECTORED {
+        write_slices(
+            out,
+            &mut [
+                io::IoSlice::new(&h),
+                io::IoSlice::new(payload),
+                io::IoSlice::new(&checksum),
+            ],
+        )
     } else {
         out.write_all(&h)?;
         out.write_all(payload)?;
-        out.write_all(&checksum)?;
+        out.write_all(&checksum)
     }
-    Ok(())
 }
 
 /// Read-only scan with shared OS lock; visitor borrows one reusable payload buffer.
@@ -804,6 +842,168 @@ mod tests {
             };
             write_frame_to::<true>(&mut out, Kind::Note, 1, 42, payload).unwrap();
             assert_eq!(out.calls, 1);
+        }
+    }
+
+    #[test]
+    fn grouped_writev_matches_every_partial_boundary() {
+        let records = std::array::from_fn::<_, MAX_DELTA_BATCH, _>(|i| {
+            (42 + i as u64, ["", "one", "Привет", "longer text\n"][i % 4])
+        });
+        for count in 1..=MAX_DELTA_BATCH {
+            let records = &records[..count];
+            let mut expected = Vec::new();
+            for (i, &(ts, text)) in records.iter().enumerate() {
+                write_frame_to::<false>(
+                    &mut expected,
+                    Kind::TextDelta,
+                    10 + i as u64,
+                    ts,
+                    text.as_bytes(),
+                )
+                .unwrap();
+            }
+            for limit in 1..=expected.len() {
+                let mut out = ShortWriter {
+                    bytes: Vec::new(),
+                    limit,
+                    stop: usize::MAX,
+                    interrupt: true,
+                    zero: false,
+                    calls: 0,
+                };
+                write_delta_group_to(&mut out, 10, records).unwrap();
+                assert_eq!(out.bytes, expected);
+                assert_eq!(out.calls, expected.len().div_ceil(limit) + 1);
+            }
+            for stop in 0..expected.len() {
+                for zero in [false, true] {
+                    let mut out = ShortWriter {
+                        bytes: Vec::new(),
+                        limit: 7,
+                        stop,
+                        interrupt: true,
+                        zero,
+                        calls: 0,
+                    };
+                    let err = write_delta_group_to(&mut out, 10, records).unwrap_err();
+                    assert_eq!(
+                        err.kind(),
+                        if zero {
+                            io::ErrorKind::WriteZero
+                        } else {
+                            io::ErrorKind::BrokenPipe
+                        }
+                    );
+                    assert_eq!(out.bytes, expected[..stop]);
+                }
+            }
+            let mut out = ShortWriter {
+                bytes: Vec::new(),
+                limit: usize::MAX,
+                stop: usize::MAX,
+                interrupt: false,
+                zero: false,
+                calls: 0,
+            };
+            write_delta_group_to(&mut out, 10, records).unwrap();
+            assert_eq!(out.bytes, expected);
+            assert_eq!(out.calls, 1);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "matched grouped writev versus per-frame writev, identical durable policy"]
+    fn grouped_writev_ab() {
+        use std::time::Instant;
+        fn cpu_ns() -> u64 {
+            let mut r = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_SELF, r.as_mut_ptr()) },
+                0
+            );
+            let r = unsafe { r.assume_init() };
+            let ns = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000;
+            ns(r.ru_utime) + ns(r.ru_stime)
+        }
+        fn arm<const GROUPED: bool>(
+            deltas: &[(u64, &str)],
+            count: usize,
+            durable: bool,
+        ) -> (u128, u128, u128, u64, Vec<u8>) {
+            let p = Temp::new();
+            let mut j = Journal::create(&p.0).unwrap();
+            let mut writes = 0;
+            let mut syncs = 0;
+            let cpu = cpu_ns();
+            let wall = Instant::now();
+            for _ in 0..count {
+                let before = j.state;
+                j.state = WriterState::Poisoned;
+                let start = Instant::now();
+                if GROUPED {
+                    j.write_delta_frames(deltas).unwrap();
+                } else {
+                    for (i, &(ts, text)) in deltas.iter().enumerate() {
+                        j.write_frame(Kind::TextDelta, j.next + i as u64, ts, text.as_bytes())
+                            .unwrap();
+                    }
+                }
+                writes += start.elapsed().as_nanos();
+                let next = j.next + deltas.len() as u64;
+                if durable {
+                    let start = Instant::now();
+                    j.sync_written(before, next).unwrap();
+                    syncs += start.elapsed().as_nanos();
+                } else {
+                    // Diagnostic only. No publish/sync bypass in product.
+                    j.next = next;
+                }
+            }
+            let wall = wall.elapsed().as_nanos();
+            let cpu = cpu_ns() - cpu;
+            drop(j);
+            let bytes = std::fs::read(&p.0).unwrap();
+            assert_eq!(
+                visit(&p.0, |_| Ok(())).unwrap(),
+                (deltas.len() * count) as u64
+            );
+            (wall, writes, syncs, cpu, bytes)
+        }
+        for (len, batch) in [
+            (5, 1),
+            (5, 2),
+            (5, 4),
+            (5, 16),
+            (64, 16),
+            (1024, 16),
+            (8192, 16),
+            (0, 16),
+        ] {
+            let text = "x".repeat(len);
+            let records: Vec<_> = (0..batch).map(|i| (42 + i as u64, text.as_str())).collect();
+            for durable in [false, true] {
+                let count = if durable { 16 } else { 128 };
+                for round in 0..13 {
+                    let mut expected = None;
+                    for v in [round % 2, 1 - round % 2] {
+                        let (wall, write, sync, cpu, bytes) = if v == 0 {
+                            arm::<false>(&records, count, durable)
+                        } else {
+                            arm::<true>(&records, count, durable)
+                        };
+                        if let Some(expected) = expected.take() {
+                            assert_eq!(bytes, expected);
+                        } else {
+                            expected = Some(bytes);
+                        }
+                        println!(
+                            "group-writev len={len} batch={batch} durable={durable} groups={count} round={round} arm={v} wall_ns={wall} write_ns={write} sync_ns={sync} cpu_ns={cpu}"
+                        );
+                    }
+                }
+            }
         }
     }
 
