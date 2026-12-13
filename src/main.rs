@@ -42,7 +42,7 @@ fn usage() -> io::Error {
         #[cfg(feature = "fixtures")]
         "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note (text via stdin) | search <journal> <query> | mock <new-journal> allow|deny|cancel | chat <new-journal> [--skill <root> <name>] (offline mock only) | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui-mock <new-journal> allow|deny|cancel | tui-edit|tui-keys <journal> [width rows [--open]] | tui|tui-fixture <journal> [--open] | tui-keys-fixture <journal> [width rows [--open]]",
         #[cfg(not(feature = "fixtures"))]
-        "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] (chatgpt-plan feature)",
+        "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] | chatgpt-memory <new-journal> <profile> <model> <memory-root> (chatgpt-plan feature)",
     )
 }
 // A deterministic offline driver of the actual public core API.
@@ -2582,6 +2582,21 @@ fn run() -> io::Result<()> {
         "chatgpt-login" if args.next().is_none() => ovvu::chatgpt_plan::live::login(path)?,
         #[cfg(all(unix, feature = "chatgpt-plan"))]
         "chatgpt-models" if args.next().is_none() => ovvu::chatgpt_plan::live::list(path)?,
+        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        "chatgpt-memory" => {
+            let profile = args.next().ok_or_else(usage)?;
+            let model = args.next().ok_or_else(usage)?;
+            let root = args.next().ok_or_else(usage)?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            ovvu::chatgpt_plan::live::memory_test(
+                path,
+                Path::new(&profile),
+                &model,
+                Path::new(&root),
+            )?;
+        }
         #[cfg(all(unix, feature = "chatgpt-plan"))]
         "chatgpt-test" => {
             let model = args.next().ok_or_else(usage)?;

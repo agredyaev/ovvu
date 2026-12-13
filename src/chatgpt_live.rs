@@ -851,6 +851,14 @@ impl<'a> Connection<'a> {
     }
 
     fn send(&self, request: &[u8], mut emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        self.send_with(request, |reader| consume_smoke(reader, &mut emit))
+    }
+
+    fn send_with<T>(
+        &self,
+        request: &[u8],
+        consume: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut response = self
             .agent
             .post(RESPONSES_URL)
@@ -869,7 +877,7 @@ impl<'a> Connection<'a> {
             .map(str::to_owned);
         let mut reader = BufReader::new(response.body_mut().as_reader());
         if status == 200 && media == "text/event-stream" {
-            consume_smoke(reader, &mut emit)?;
+            consume(&mut reader)
         } else if status == 200 && media == "missing" {
             // Some direct-route responses may omit the media header. Only accept
             // a recognized SSE prefix; use the same bounded parser and completion
@@ -880,18 +888,37 @@ impl<'a> Connection<'a> {
                 return Err(response_diagnostic(status, media, id.as_deref(), &prefix));
             }
             let prefix = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
-            consume_smoke(std::io::Cursor::new(prefix).chain(reader), &mut emit)?;
+            consume(&mut std::io::Cursor::new(prefix).chain(reader))
         } else {
             let mut diagnostic = Vec::new();
             let _ = reader.take(16384).read_to_end(&mut diagnostic);
-            return Err(response_diagnostic(
+            Err(response_diagnostic(
                 status,
                 media,
                 id.as_deref(),
                 &diagnostic,
-            ));
+            ))
         }
-        Ok(())
+    }
+
+    fn renew(&mut self) -> io::Result<()> {
+        self.renew_if_needed(|c| {
+            let (token, expiry) =
+                connected(&c.local, &c.agent, Some((&c.access_token, c.expires_at)))?;
+            validate_model(&c.agent, &token, c.model)?;
+            Ok((token, expiry))
+        })
+    }
+
+    fn memory_round(
+        &mut self,
+        exchange: &crate::chatgpt_memory::Exchange,
+        emit: &mut dyn FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<crate::chatgpt_memory::Round> {
+        self.renew()?;
+        self.send_with(exchange.wire(), |reader| {
+            crate::chatgpt_memory::stream(reader, emit)
+        })
     }
 }
 
@@ -915,12 +942,7 @@ impl Prepared<'_, '_> {
         move || agent.clone().shutdown()
     }
     pub fn generate(self, emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
-        self.connection.renew_if_needed(|c| {
-            let (token, expiry) =
-                connected(&c.local, &c.agent, Some((&c.access_token, c.expires_at)))?;
-            validate_model(&c.agent, &token, c.model)?;
-            Ok((token, expiry))
-        })?;
+        self.connection.renew()?;
         self.connection.send(&self.wire, emit)
     }
 }
@@ -939,6 +961,82 @@ pub fn test(dir: &Path, model: &str) -> io::Result<()> {
             out.flush()
         },
     )?;
+    writeln!(out, "\nCompleted")?;
+    Ok(())
+}
+
+/// Explicit single-turn, interactive memory qualification. The directory
+/// and destination are selected locally before any tools are advertised.
+/// Each individual read and its transmission require the displayed consent.
+pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> io::Result<()> {
+    use crate::{chatgpt_memory, memory::Scope, runtime::Runtime};
+    use std::io::IsTerminal;
+
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        return Err(error(
+            "memory qualification requires an interactive terminal",
+        ));
+    }
+    fn line(input: &mut impl BufRead, limit: usize) -> io::Result<String> {
+        let mut line = String::new();
+        (&mut *input)
+            .take((limit + 1) as u64)
+            .read_line(&mut line)?;
+        if !line.ends_with('\n') || line.len() > limit {
+            return Err(error("incomplete or oversized terminal input"));
+        }
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+        Ok(line)
+    }
+    let scope = Scope::open(root)?;
+    eprintln!(
+        "Memory scope: {:?}; destination: ChatGPT profile {:?}, model {:?}",
+        root, profile, model
+    );
+    eprintln!(
+        "One turn, at most four approved reads. Initial input contains no old journal contents."
+    );
+    eprint!("Prompt: ");
+    io::stderr().flush()?;
+    let mut input = io::stdin().lock();
+    let prompt = line(&mut input, chatgpt_memory::MAX_PROMPT)?;
+    if prompt.trim().is_empty() {
+        return Err(error("empty memory prompt"));
+    }
+
+    let mut connection = Connection::open(profile, model)?;
+    let mut runtime = Runtime::default();
+    let session = runtime.create(journal)?;
+    let mut out = io::stdout().lock();
+    let result = chatgpt_memory::run_turn(
+        &mut runtime,
+        (session, model, &prompt),
+        &scope,
+        (
+            |exchange: &chatgpt_memory::Exchange, emit: &mut dyn FnMut(&str) -> io::Result<()>| {
+                connection.memory_round(exchange, emit)
+            },
+            |shown: &str| {
+                eprintln!("\nMemory request: {:?}", shown);
+                eprintln!(
+                    "Allow this scoped read and send the resulting text to the selected ChatGPT account?"
+                );
+                eprint!("Type yes to approve, anything else to deny: ");
+                io::stderr().flush()?;
+                Ok(line(&mut input, 32)? == "yes")
+            },
+            |text: &str| {
+                write!(out, "{}", text.escape_debug())?;
+                out.flush()
+            },
+        ),
+    );
+    let closed = runtime.close(session);
+    result?;
+    closed?;
     writeln!(out, "\nCompleted")?;
     Ok(())
 }

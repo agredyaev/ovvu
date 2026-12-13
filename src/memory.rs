@@ -272,9 +272,22 @@ impl Call {
                 let _: Empty = args(body)?;
                 Ok(Self::List)
             }
-            "sessions_search" => Ok(Self::Search(args::<SearchArgs>(body)?.query)),
+            "sessions_search" => {
+                let query = args::<SearchArgs>(body)?.query;
+                if query.is_empty() || query.len() > MAX_QUERY {
+                    return Err(invalid("invalid memory query"));
+                }
+                Ok(Self::Search(query))
+            }
             "sessions_read" => {
                 let r: ReadArgs = args(body)?;
+                if !valid_name(&r.session)
+                    || r.count == 0
+                    || r.count > MAX_EVENTS
+                    || r.first.checked_add(r.count).is_none()
+                {
+                    return Err(invalid("invalid memory range or journal name"));
+                }
                 Ok(Self::Read {
                     session: r.session,
                     first: r.first,
@@ -298,6 +311,11 @@ impl Call {
             } => json(scope.read(&session, first, count)?),
         }
     }
+}
+
+#[cfg(feature = "chatgpt-plan")]
+pub(crate) fn validate_action(action: &str) -> io::Result<()> {
+    Call::parse(action).map(|_| ())
 }
 
 impl Scope<'_> {
