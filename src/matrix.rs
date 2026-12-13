@@ -6,6 +6,9 @@ use unicode_width::UnicodeWidthChar;
 // Only directly printable width-one scalars are admitted. Controls, format
 // characters and unsupported wide/zero-width scalars remain visibly escaped.
 const UNICODE: u8 = 0x80;
+// Fixed, width-one UTF-8 glyphs. Never emit their internal byte values.
+const UP: u8 = 0x81;
+const DOWN: u8 = 0x82;
 pub(crate) fn single_cell(c: char) -> bool {
     if c.is_ascii() {
         return (' '..='~').contains(&c);
@@ -115,7 +118,7 @@ fn style_sgr(code: u8) -> &'static [u8] {
 
 /// One screen, one geometry. Each column contains desired cells followed by
 /// the last successfully emitted cells. A zero previous glyph is reserved for
-/// unknown output state; desired glyphs are always printable ASCII.
+/// unknown output state; desired glyphs are printable ASCII or internal glyph codes.
 pub struct Screen {
     width: usize,
     glyphs: Vec<u8>,
@@ -395,12 +398,34 @@ impl Screen {
     }
 
     pub(crate) fn put_char(&mut self, row: usize, col: usize, c: char, style: Style) {
+        self.put_char_encoded::<true>(row, col, c, style);
+    }
+
+    fn put_char_encoded<const INLINE: bool>(
+        &mut self,
+        row: usize,
+        col: usize,
+        c: char,
+        style: Style,
+    ) {
         if c.is_ascii() {
             self.put_ascii(row, col, c as u8, style);
             return;
         }
         debug_assert!(single_cell(c));
         let i = row * self.width + col;
+        if INLINE {
+            let code = match c {
+                '↑' => UP,
+                '↓' => DOWN,
+                _ => UNICODE,
+            };
+            if code != UNICODE {
+                self.glyphs[i] = code;
+                self.set_style(row, col, style);
+                return;
+            }
+        }
         let len = self.glyphs.len();
         self.unicode
             .get_or_insert_with(|| vec![0; len].into_boxed_slice())[i] = c as u32;
@@ -431,12 +456,19 @@ impl Screen {
         &mut self,
         out: &mut impl Write,
     ) -> io::Result<usize> {
+        self.draw_encoded::<DIFF, MIXED, true>(out)
+    }
+
+    fn draw_encoded<const DIFF: bool, const MIXED: bool, const INLINE: bool>(
+        &mut self,
+        out: &mut impl Write,
+    ) -> io::Result<usize> {
         let n = self.cells();
         // Preserve the first old glyph on the stack, invalidate before I/O
         // (including panic), and compare all other old glyphs in place.
         let first = self.glyphs[n];
         self.glyphs[n] = 0;
-        let count = self.emit::<DIFF, MIXED>(out, first)?;
+        let count = self.emit::<DIFF, MIXED, INLINE>(out, first)?;
         if count != 0 {
             self.glyphs.copy_within(..n, n);
             if let Some(plane) = self.unicode.as_mut() {
@@ -450,7 +482,7 @@ impl Screen {
         Ok(count)
     }
 
-    fn emit<const DIFF: bool, const MIXED: bool>(
+    fn emit<const DIFF: bool, const MIXED: bool, const INLINE: bool>(
         &self,
         out: &mut impl Write,
         first: u8,
@@ -590,21 +622,29 @@ impl Screen {
                 // Only these chrome styles substitute a fixed width-one glyph.
                 // No Unicode plane allocation merely to display the prompt.
                 if style == Style::SentArrow as u8 || style == Style::DraftArrow as u8 {
-                    for &b in run {
+                    for (j, &b) in run.iter().enumerate() {
                         if b == b'>' {
                             out.write_all("❯".as_bytes())?;
+                        } else if INLINE && b >= UNICODE {
+                            self.emit_glyph(out, run_start + j, b)?;
                         } else {
                             out.write_all(&[b])?;
                         }
                     }
-                } else if let Some(plane) = self.unicode.as_ref() {
+                } else if self.unicode.is_some() || (INLINE && !run.is_ascii()) {
                     let mut from = 0;
                     for (j, &b) in run.iter().enumerate() {
-                        if b == UNICODE {
+                        if b == UNICODE || (INLINE && b >= UNICODE) {
                             out.write_all(&run[from..j])?;
-                            let c =
-                                char::from_u32(plane[run_start + j]).expect("valid Unicode glyph");
-                            out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?;
+                            if INLINE {
+                                self.emit_glyph(out, run_start + j, b)?;
+                            } else {
+                                let c = char::from_u32(
+                                    self.unicode.as_ref().expect("Unicode plane")[run_start + j],
+                                )
+                                .expect("valid Unicode glyph");
+                                out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?;
+                            }
                             from = j + 1;
                         }
                     }
@@ -621,11 +661,178 @@ impl Screen {
         }
         Ok(if first == 0 { n } else { count })
     }
+
+    fn emit_glyph(&self, out: &mut impl Write, index: usize, code: u8) -> io::Result<()> {
+        match code {
+            UP => out.write_all("↑".as_bytes()),
+            DOWN => out.write_all("↓".as_bytes()),
+            UNICODE => {
+                let c = char::from_u32(self.unicode.as_ref().expect("Unicode plane")[index])
+                    .expect("valid Unicode glyph");
+                out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())
+            }
+            _ => unreachable!("internal glyph code"),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn glyph_draw<const INLINE: bool>(r: &mut Screen, out: &mut impl Write) -> io::Result<usize> {
+        if r.unicode.is_none() {
+            r.draw_encoded::<true, false, INLINE>(out)
+        } else {
+            r.draw_encoded::<true, true, INLINE>(out)
+        }
+    }
+
+    fn glyph_frame<const INLINE: bool>(r: &mut Screen, case: usize, i: usize, dense: bool) {
+        let (w, h) = r.size();
+        let byte = if i.is_multiple_of(2) { b'a' } else { b'b' };
+        if dense {
+            for row in 0..h {
+                r.put_span(row, 0, &[byte; MAX_WIDTH][..w], Style::Normal);
+            }
+        } else {
+            r.put_ascii(0, 0, byte, Style::Normal);
+            r.put_ascii(h - 1, w - 1, byte, Style::Muted);
+        }
+        if case != 0 {
+            r.put_char_encoded::<INLINE>(
+                h - 2,
+                2,
+                if i.is_multiple_of(2) { '↑' } else { '↓' },
+                Style::Muted,
+            );
+            r.put_char_encoded::<INLINE>(h - 2, 8, '↓', Style::Muted);
+        }
+        if case == 2 {
+            r.put_char_encoded::<INLINE>(
+                1,
+                3,
+                if i.is_multiple_of(2) { 'Ж' } else { 'Я' },
+                Style::Normal,
+            );
+        }
+    }
+
+    #[test]
+    fn inline_arrow_matches_dense_unicode_and_preserves_plane_invariants() {
+        assert!(single_cell('↑') && single_cell('↓'));
+        for size in [(12, 4), (39, 7), (120, 40), (240, 80)] {
+            let (w, h) = size;
+            for case in 0..3 {
+                let mut a = Screen::new(w, h).unwrap();
+                let mut b = Screen::new(w, h).unwrap();
+                for i in 0..48 {
+                    glyph_frame::<false>(&mut a, case, i, i % 4 == 0);
+                    glyph_frame::<true>(&mut b, case, i, i % 4 == 0);
+                    if i % 7 == 0 {
+                        a.scroll_rows(1, h - 1);
+                        b.scroll_rows(1, h - 1);
+                    }
+                    if i % 11 == 0 {
+                        a.rotate_region(1, h - 1, 0, w, 1);
+                        b.rotate_region(1, h - 1, 0, w, 1);
+                    }
+                    if i % 13 == 0 {
+                        a.invalidate();
+                        b.invalidate();
+                    }
+                    let (mut x, mut y) = (Vec::new(), Vec::new());
+                    assert_eq!(
+                        glyph_draw::<false>(&mut a, &mut x).unwrap(),
+                        glyph_draw::<true>(&mut b, &mut y).unwrap()
+                    );
+                    assert_eq!(x, y, "{size:?} {case} {i}");
+                    assert!(std::str::from_utf8(&y).is_ok());
+                    if case == 1 {
+                        assert!(a.unicode.is_some());
+                        assert!(b.unicode.is_none());
+                    }
+                    x.clear();
+                    y.clear();
+                    assert_eq!(glyph_draw::<false>(&mut a, &mut x).unwrap(), 0);
+                    assert_eq!(glyph_draw::<true>(&mut b, &mut y).unwrap(), 0);
+                    assert_eq!(x, y);
+                }
+            }
+        }
+        let mut screen = Screen::new(120, 40).unwrap();
+        let mut transcript = crate::transcript::Transcript::default();
+        for (kind, text) in [
+            (crate::journal::Kind::TurnStarted, "hello"),
+            (crate::journal::Kind::TextDelta, "world"),
+            (crate::journal::Kind::TurnCompleted, "stats/1 1000 2 3"),
+        ] {
+            transcript.push_detail(
+                &mut screen,
+                (35, 120),
+                kind,
+                text,
+                crate::transcript::Detail::Compact,
+            );
+        }
+        assert!(screen.unicode.is_none());
+        let mut wire = Vec::new();
+        screen.draw(&mut wire).unwrap();
+        let text = std::str::from_utf8(&wire).unwrap();
+        assert!(text.contains('↑') && text.contains('↓'));
+    }
+
+    #[test]
+    #[ignore = "matched glyph encoding and rendering, same ANSI bytes"]
+    fn inline_arrow_ab() {
+        use std::time::Instant;
+        fn arm<const INLINE: bool>(
+            w: usize,
+            h: usize,
+            case: usize,
+            dense: bool,
+        ) -> (u128, usize, usize) {
+            let mut r = Screen::new(w, h).unwrap();
+            let mut wire = Vec::with_capacity(w * h * 16 + 1024);
+            glyph_frame::<INLINE>(&mut r, case, 0, true);
+            glyph_draw::<INLINE>(&mut r, &mut wire).unwrap();
+            let mut ns = 0;
+            let mut bytes = 0;
+            for i in 0..1024 {
+                wire.clear();
+                let start = Instant::now();
+                glyph_frame::<INLINE>(&mut r, case, i, dense);
+                glyph_draw::<INLINE>(&mut r, &mut wire).unwrap();
+                ns += start.elapsed().as_nanos();
+                bytes += std::hint::black_box(wire.len());
+            }
+            (ns, bytes, r.unicode.as_ref().map_or(0, |p| p.len() * 4))
+        }
+        for (w, h) in [(120, 40), (240, 80)] {
+            for case in 0..3 {
+                for dense in [false, true] {
+                    for round in 0..10 {
+                        let mut expected = None;
+                        for variant in [round % 2, 1 - round % 2] {
+                            let (ns, bytes, plane) = if variant == 0 {
+                                arm::<false>(w, h, case, dense)
+                            } else {
+                                arm::<true>(w, h, case, dense)
+                            };
+                            if let Some(b) = expected {
+                                assert_eq!(bytes, b)
+                            } else {
+                                expected = Some(bytes)
+                            }
+                            println!(
+                                "glyph-ab w={w} h={h} case={case} dense={dense} round={round} arm={variant} frames=1024 ns={ns} ansi={bytes} plane={plane}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn printable_ascii_swar_matches_scalar_every_byte_and_lane() {
         for byte in 0..=255u8 {
