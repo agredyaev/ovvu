@@ -120,6 +120,7 @@ trait Target {
 #[derive(Clone, Copy)]
 enum Scroll {
     Copy,
+    Batch(u8),
     Ring(u8),
 }
 
@@ -163,11 +164,25 @@ impl Target for Live<'_> {
                 if usize::from(*origin) == self.bottom - self.top {
                     *origin = 0;
                 }
-            } else if self.left == 0 {
-                self.screen.scroll_left(self.top, self.bottom, self.edge);
             } else {
-                self.screen
-                    .scroll_region(self.top, self.bottom, self.left, self.left + self.edge);
+                if self.left == 0 {
+                    self.screen.scroll_left(self.top, self.bottom, self.edge);
+                } else {
+                    self.screen.scroll_region(
+                        self.top,
+                        self.bottom,
+                        self.left,
+                        self.left + self.edge,
+                    );
+                }
+                // A short group uses the cheap copy path. Only switch after
+                // two actual scrolls, not an estimate of source newlines.
+                if let Scroll::Batch(left) = &mut self.scroll {
+                    *left -= 1;
+                    if *left == 0 {
+                        self.scroll = Scroll::Ring(0);
+                    }
+                }
             }
             (self.bottom - 1) as u8
         } else {
@@ -774,10 +789,44 @@ impl Transcript {
             left + edge,
             match target.scroll {
                 Scroll::Ring(n) => usize::from(n),
-                Scroll::Copy => 0,
+                Scroll::Copy | Scroll::Batch(_) => 0,
             },
         );
         result
+    }
+
+    /// Project already committed text fragments in order; normalize once.
+    pub fn push_deltas<'a>(
+        &mut self,
+        screen: &mut Screen,
+        region: (usize, usize, usize, usize),
+        detail: Detail,
+        mut texts: impl ExactSizeIterator<Item = &'a str>,
+    ) {
+        if texts.len() <= 1 {
+            if let Some(text) = texts.next() {
+                self.push_offset(screen, region, Kind::TextDelta, text, detail);
+            }
+            return;
+        }
+        let (top, bottom, left, edge) = region;
+        check_region(screen, top, bottom, left, edge);
+        let mut target = Live {
+            screen,
+            top,
+            bottom,
+            left,
+            edge,
+            scroll: Scroll::Batch(2),
+        };
+        for text in texts {
+            self.push_to(&mut target, Kind::TextDelta, text, detail);
+        }
+        if let Scroll::Ring(origin) = target.scroll {
+            target
+                .screen
+                .rotate_region(top, bottom, left, left + edge, usize::from(origin));
+        }
     }
 
     /// Finalize a read-only projection at end of a durable stream.
@@ -1125,11 +1174,168 @@ mod tests {
         }
         let offset = match target.scroll {
             Scroll::Ring(n) => usize::from(n),
-            Scroll::Copy => 0,
+            Scroll::Copy | Scroll::Batch(_) => 0,
         };
         target.screen.rotate_region(top, bottom, 0, w, offset);
         t.finish(&mut screen, (top, bottom, 0, w), detail);
         (screen, t)
+    }
+
+    fn ring_fixture(
+        w: usize,
+        h: usize,
+        left: usize,
+        edge: usize,
+        detail: Detail,
+        unicode: bool,
+    ) -> (Screen, Transcript) {
+        let mut screen = Screen::new(w, h).unwrap();
+        let mut t = Transcript::default();
+        for row in 0..h {
+            screen.paint(row, 0, &"=".repeat(w), Style::Muted);
+        }
+        for row in 1..h - 3 {
+            screen.clear_region_row(row, left, left + edge);
+        }
+        let region = (1, h - 3, left, edge);
+        t.push_offset(&mut screen, region, Kind::TurnStarted, "fixture", detail);
+        let seed = if unicode {
+            "русский text ↑\n"
+        } else {
+            "ordinary text ↑\n"
+        };
+        for _ in 0..h * 2 {
+            t.push_offset(&mut screen, region, Kind::TextDelta, seed, detail);
+        }
+        (screen, t)
+    }
+
+    fn ring_case(case: usize) -> &'static str {
+        match case {
+            0 => "word ",
+            1 => "word\n",
+            2 => "ordinary text\nordinary text\nordinary text\nordinary text\n",
+            3 => "русский текст ñ\nрусский текст ñ\nрусский текст ñ\nрусский текст ñ\n",
+            4 => "```rust\nlet a = 1;\n```\n# Heading\n",
+            _ => {
+                "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+            }
+        }
+    }
+
+    #[test]
+    fn ring_batch_matches_copy_projection() {
+        for (w, h, left, edge) in [
+            (12, 6, 0, 12),
+            (39, 10, 2, 34),
+            (120, 40, 0, 120),
+            (120, 40, 4, 112),
+            (240, 80, 4, 232),
+        ] {
+            let region = (1, h - 3, left, edge);
+            for detail in [Detail::Compact, Detail::Full] {
+                for unicode in [false, true] {
+                    let (mut a, mut ta) = ring_fixture(w, h, left, edge, detail, unicode);
+                    let (mut b, mut tb) = ring_fixture(w, h, left, edge, detail, unicode);
+                    let (mut x, mut y) = (Vec::new(), Vec::new());
+                    a.draw(&mut x).unwrap();
+                    b.draw(&mut y).unwrap();
+                    assert_eq!(x, y);
+                    for i in 0..100 {
+                        let texts = [
+                            ring_case(i % 6),
+                            "`",
+                            "code",
+                            " with space",
+                            "`",
+                            "\n",
+                            "👍",
+                            "русский",
+                            "\x1b[2J",
+                            "tail ",
+                        ];
+                        let n = 1 + i % texts.len();
+                        for text in &texts[..n] {
+                            ta.push_offset(&mut a, region, Kind::TextDelta, text, detail);
+                        }
+                        tb.push_deltas(&mut b, region, detail, texts[..n].iter().copied());
+                        x.clear();
+                        y.clear();
+                        a.draw(&mut x).unwrap();
+                        b.draw(&mut y).unwrap();
+                        assert_eq!(x, y, "{w} {h} {left} {i}");
+                        assert_eq!(
+                            (ta.row, ta.col, ta.state as u8, ta.len, ta.word),
+                            (tb.row, tb.col, tb.state as u8, tb.len, tb.word)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "matched copy vs batch ring projection and ANSI"]
+    fn ring_batch_ab() {
+        use std::time::Instant;
+        fn arm<const RING: bool>(
+            w: usize,
+            h: usize,
+            left: usize,
+            case: usize,
+            n: usize,
+        ) -> (u128, usize) {
+            let edge = if left == 0 { w } else { (w - left * 2).min(88) };
+            let region = (1, h - 3, left, edge);
+            let detail = Detail::Compact;
+            let (mut screen, mut t) = ring_fixture(w, h, left, edge, detail, case == 3);
+            let mut wire = Vec::with_capacity(w * h * 16 + 1024);
+            screen.draw(&mut wire).unwrap();
+            let cap = wire.capacity();
+            let text = ring_case(case);
+            let mut elapsed = 0;
+            let mut bytes = 0;
+            for _ in 0..512 {
+                wire.clear();
+                let start = Instant::now();
+                if RING {
+                    t.push_deltas(&mut screen, region, detail, std::iter::repeat_n(text, n));
+                } else {
+                    for _ in 0..n {
+                        t.push_offset(&mut screen, region, Kind::TextDelta, text, detail);
+                    }
+                }
+                screen.draw(&mut wire).unwrap();
+                elapsed += start.elapsed().as_nanos();
+                bytes += std::hint::black_box(wire.len());
+            }
+            assert_eq!(wire.capacity(), cap);
+            (elapsed, bytes)
+        }
+        for (w, h, left) in [(120, 40, 0), (120, 40, 4), (240, 80, 6)] {
+            for case in 0..6 {
+                for n in [1, 3, 8, 16] {
+                    for round in 0..8 {
+                        let mut expected = None;
+                        for variant in [round % 2, 1 - round % 2] {
+                            let (ns, bytes) = if variant == 0 {
+                                arm::<false>(w, h, left, case, n)
+                            } else {
+                                arm::<true>(w, h, left, case, n)
+                            };
+                            if let Some(b) = expected {
+                                assert_eq!(bytes, b)
+                            } else {
+                                expected = Some(bytes);
+                            }
+                            println!(
+                                "ring-ab w={w} h={h} left={left} case={case} n={n} round={round} arm={variant} frames=512 ns={ns} ansi={bytes}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

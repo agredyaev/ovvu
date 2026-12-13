@@ -555,8 +555,14 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                     if n != 0 {
                         COMMIT_GROUPS.with(|g| g.set(g.get() + 1));
                     }
-                    for text in &owned[..n] {
-                        view.event(Kind::TextDelta, text.as_str());
+                    if n != 0 && view.history == 0 {
+                        let region = conversation_region(&view.screen, view.shell.detail);
+                        view.transcript.push_deltas(
+                            &mut view.screen,
+                            region,
+                            view.shell.detail,
+                            owned[..n].iter().map(Delta::as_str),
+                        );
                     }
                     dirty |= n != 0;
                     remaining -= n;
