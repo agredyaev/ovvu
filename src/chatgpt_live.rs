@@ -967,7 +967,7 @@ pub fn test(dir: &Path, model: &str) -> io::Result<()> {
 
 /// Explicit single-turn, interactive memory qualification. The directory
 /// and destination are selected locally before any tools are advertised.
-/// Each individual read and its transmission require the displayed consent.
+/// The user may grant a bounded read-only scope for this turn or require each call's consent.
 pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> io::Result<()> {
     use crate::{chatgpt_memory, memory::Scope, runtime::Runtime};
     use std::io::IsTerminal;
@@ -1007,6 +1007,16 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
         return Err(error("empty memory prompt"));
     }
 
+    eprintln!(
+        "Authorize up to four memory tool calls in this scope and transmission of their results to the selected ChatGPT account for this turn only?"
+    );
+    eprint!("Type yes to grant this turn, ask to approve each call, anything else to cancel: ");
+    io::stderr().flush()?;
+    let grant = match line(&mut input, 32)?.as_str() {
+        "yes" => true,
+        "ask" => false,
+        _ => return Err(error("memory scope not authorized")),
+    };
     let mut connection = Connection::open(profile, model)?;
     let mut runtime = Runtime::default();
     let session = runtime.create(journal)?;
@@ -1021,6 +1031,9 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
             },
             |shown: &str| {
                 eprintln!("\nMemory request: {:?}", shown);
+                if grant {
+                    return Ok(true);
+                }
                 eprintln!(
                     "Allow this scoped read and send the resulting text to the selected ChatGPT account?"
                 );
