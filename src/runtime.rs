@@ -110,6 +110,48 @@ pub enum Outcome {
     Failed,
 }
 
+/// Requested effort, not a claim of support. Each adapter owns its wire mapping.
+/// Auto leaves provider defaults unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Effort {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+impl Effort {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Actual provider-reported token counts; missing counts are represented by None.
+/// Each adapter owns the interpretation of its provider's accounting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 /// Borrowed normalized provider input. Approval and tool results are deliberately
 /// absent: they arrive only through trusted local operations.
 pub enum ProviderEvent<'a> {

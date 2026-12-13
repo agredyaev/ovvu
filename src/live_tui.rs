@@ -47,7 +47,7 @@ struct View {
     history: u64,
     cursor: ovvu::transcript::HistoryCursor,
     model: Option<std::sync::Arc<str>>,
-    effort: ovvu::chatgpt_plan::Effort,
+    effort: ovvu::runtime::Effort,
 }
 // Operation-local lower bound, not a row index. A compact TurnStarted
 // resets parser state and begins a fresh row. Every later TurnStarted
@@ -454,7 +454,7 @@ impl Delta {
 enum Receipt {
     #[cfg(test)]
     Legacy,
-    Measured(Option<ovvu::chatgpt_plan::Usage>),
+    Measured(Option<ovvu::runtime::Usage>),
 }
 
 // One scoped worker and one bounded handoff. No detached work. The UI
@@ -867,7 +867,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
             Key::EffortPicker if selection.is_some() && phase == Phase::Idle => {
-                use ovvu::chatgpt_plan::Effort;
+                use ovvu::runtime::Effort;
                 let choices = Effort::ALL.map(Effort::label);
                 match pick(
                     &mut view.screen,
@@ -1075,7 +1075,7 @@ mod tests {
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
-            effort: ovvu::chatgpt_plan::Effort::High,
+            effort: ovvu::runtime::Effort::High,
         };
         let session = if fused {
             view.open_history_mode::<false>(&mut runtime, path).unwrap()
@@ -1324,7 +1324,7 @@ mod tests {
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
-            effort: ovvu::chatgpt_plan::Effort::High,
+            effort: ovvu::runtime::Effort::High,
         };
         view.editor.insert(draft).unwrap();
         view.event(Kind::TurnStarted, "fixture");
@@ -1454,7 +1454,7 @@ mod tests {
 
     #[test]
     fn measured_completion_replays_and_keeps_context_clean() {
-        use ovvu::chatgpt_plan::{Effort, Usage};
+        use ovvu::runtime::{Effort, Usage};
         let tmp = Temp::new();
         let (mut runtime, session, mut view) = setup(&tmp.0);
         let turn = runtime.submit(session, 1, "hello", |_, _| Ok(())).unwrap();

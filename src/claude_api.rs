@@ -117,7 +117,7 @@ pub fn models(dir: &Path) -> io::Result<()> {
 struct Request<'a> {
     model: &'a str,
     max_tokens: u32,
-    messages: [crate::chatgpt_plan::Message<'a>; 1],
+    messages: [crate::provider_wire::Message<'a>; 1],
     stream: bool,
 }
 fn encode(model: &str, prompt: &str, out: &mut Vec<u8>) -> io::Result<()> {
@@ -126,12 +126,12 @@ fn encode(model: &str, prompt: &str, out: &mut Vec<u8>) -> io::Result<()> {
         return Err(invalid("invalid Claude input"));
     }
     if serde_json::to_writer(
-        crate::chatgpt_plan::Writer(out, MAX),
+        crate::provider_wire::Writer(out, MAX),
         &Request {
             model,
             max_tokens: OUTPUT_TOKENS,
-            messages: [crate::chatgpt_plan::Message {
-                role: crate::chatgpt_plan::Role::User,
+            messages: [crate::provider_wire::Message {
+                role: crate::provider_wire::Role::User,
                 content: prompt,
             }],
             stream: true,

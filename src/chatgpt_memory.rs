@@ -1,8 +1,8 @@
 //! Bounded opt-in Responses memory exchange. Local scope and approval are
 //! owned by the caller; the wire codec has no credentials or filesystem access.
 use crate::{
-    chatgpt_plan::{Message, Role, Writer},
     memory::Scope,
+    provider_wire::{Message, Role, Writer},
     runtime::{Outcome, Phase, ProviderEvent, Runtime, SessionId},
 };
 use serde::{Deserialize, Serialize};

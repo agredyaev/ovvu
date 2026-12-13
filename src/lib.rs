@@ -29,6 +29,7 @@ pub mod provider;
     )
 ))]
 mod provider_support;
+pub mod provider_wire;
 #[cfg(feature = "quick-codec")]
 pub mod quick_codec;
 #[cfg(feature = "quick-ws")]

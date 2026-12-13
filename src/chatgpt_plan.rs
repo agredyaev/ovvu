@@ -5,8 +5,14 @@
 #[path = "chatgpt_live.rs"]
 pub mod live;
 
+#[cfg(test)]
+use crate::provider_wire::Event;
+use crate::provider_wire::Text;
+use crate::provider_wire::Writer;
+pub use crate::provider_wire::{Message, Role, encode, stream, stream_usage};
+pub use crate::runtime::{Effort, Usage};
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead};
+use std::io;
 
 pub const MODELS_URL: &str = "https://api.openai.com/v1/models";
 pub const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
@@ -24,64 +30,6 @@ fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 
-// Only text for the initial experiment. No implicit tool execution or
-// historic conversation upload. The caller must explicitly select input.
-#[derive(Serialize)]
-pub struct Message<'a> {
-    pub role: Role,
-    pub content: &'a str,
-}
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    User,
-    Assistant,
-    Developer,
-}
-#[derive(Serialize)]
-struct Request<'a> {
-    model: &'a str,
-    input: &'a [Message<'a>],
-    store: bool,
-    stream: bool,
-}
-pub fn encode(model: &str, input: &[Message<'_>], out: &mut Vec<u8>) -> io::Result<()> {
-    out.clear();
-    if model.is_empty() || model.len() > 256 || input.is_empty() {
-        return Err(invalid("invalid Responses input"));
-    }
-    if serde_json::to_writer(
-        Writer(out, MAX_EVENT),
-        &Request {
-            model,
-            input,
-            store: false,
-            stream: true,
-        },
-    )
-    .is_err()
-    {
-        out.clear();
-        return Err(invalid("Responses request exceeds budget or cannot encode"));
-    }
-    Ok(())
-}
-
-// Shared bounded writer for both ordinary and journal-backed requests.
-pub(crate) struct Writer<'a>(pub(crate) &'a mut Vec<u8>, pub(crate) usize);
-impl io::Write for Writer<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.1 < MAX_EVENT && bytes.len() > self.1.saturating_sub(self.0.len()) {
-            return Err(invalid("speculative request budget"));
-        }
-        crate::mcp::append_wire(self.0, bytes, MAX_EVENT)?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 // Reuse serde_json escaping for adjacent validated UTF-8 fragments. Only
 // the outer message writer emits the string delimiters.
 struct Fragment;
@@ -91,39 +39,6 @@ impl serde_json::ser::Formatter for Fragment {
     }
     fn end_string<W: io::Write + ?Sized>(&mut self, _: &mut W) -> io::Result<()> {
         Ok(())
-    }
-}
-
-/// Explicit request effort. Auto means omit the parameter, not a model claim.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Effort {
-    #[default]
-    Auto,
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-}
-impl Effort {
-    pub const ALL: [Self; 6] = [
-        Self::Auto,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-    ];
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-        }
     }
 }
 
@@ -484,81 +399,6 @@ pub fn contains_model(bytes: &[u8], model: &str) -> io::Result<bool> {
         .end()
         .map_err(|_| invalid("invalid model catalog"))?;
     Ok(found)
-}
-
-// Serde's direct Cow borrow support does not apply through Option<Cow>.
-// A transparent one-field wrapper borrows plain JSON strings and owns only
-// text that requires unescaping. No retained allocation or additional field.
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct Text<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
-
-#[derive(Deserialize)]
-struct Event<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    #[serde(default, borrow)]
-    delta: Option<Text<'a>>,
-}
-/// Decode one response stream, delivering text only. No success without
-/// the explicit completed event. Unknown nonterminal events are ignored;
-/// the text-only adapter refuses tool calls rather than executing them.
-pub fn stream(reader: impl BufRead, delta: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
-    stream_usage(reader, delta).map(|_| ())
-}
-
-/// Actual provider-reported counts (output includes reasoning tokens).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
-pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-}
-
-pub fn stream_usage(
-    reader: impl BufRead,
-    mut delta: impl FnMut(&str) -> io::Result<()>,
-) -> io::Result<Option<Usage>> {
-    use std::ops::ControlFlow;
-    #[derive(Deserialize)]
-    struct Completed {
-        response: Option<CompletedResponse>,
-    }
-    #[derive(Deserialize)]
-    struct CompletedResponse {
-        usage: Option<Usage>,
-    }
-    let mut usage = None;
-    crate::sse::read(reader, |frame| {
-        let e: Event<'_> =
-            serde_json::from_slice(frame).map_err(|_| invalid("invalid Responses event"))?;
-        match e.kind {
-            "response.output_text.delta" => delta(
-                e.delta
-                    .as_ref()
-                    .map(|text| text.0.as_ref())
-                    .ok_or_else(|| invalid("missing text delta"))?,
-            )?,
-            "response.completed" => {
-                // Optional metadata cannot fabricate usage or invalidate
-                // the existing text completion contract.
-                usage = serde_json::from_slice::<Completed>(frame)
-                    .ok()
-                    .and_then(|e| e.response)
-                    .and_then(|r| r.usage);
-                return Ok(ControlFlow::Break(()));
-            }
-            "response.failed" | "response.incomplete" | "error" => {
-                return Err(invalid("Responses stream failed"));
-            }
-            // No tools are included in the initial request; never dispatch.
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                return Err(invalid("tool calls not supported"));
-            }
-            _ => {}
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    Ok(usage)
 }
 
 #[cfg(test)]

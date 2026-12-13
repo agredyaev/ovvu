@@ -703,22 +703,15 @@ fn consume_smoke(
     reader: impl BufRead,
     delta: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    consume_smoke_usage(reader, delta).map(|_| ())
+    crate::provider_wire::nonempty::<false>(reader, delta, "Responses completed without text")
+        .map(|_| ())
 }
 
 fn consume_smoke_usage(
     reader: impl BufRead,
-    mut delta: impl FnMut(&str) -> io::Result<()>,
+    delta: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<Option<super::Usage>> {
-    let mut has_text = false;
-    let usage = super::stream_usage(reader, |text| {
-        has_text |= !text.is_empty();
-        delta(text)
-    })?;
-    if !has_text {
-        return Err(error("Responses completed without text"));
-    }
-    Ok(usage)
+    crate::provider_wire::nonempty::<true>(reader, delta, "Responses completed without text")
 }
 
 // Never emit arbitrary response text or credentials. Only bounded protocol

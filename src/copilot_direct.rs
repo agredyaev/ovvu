@@ -382,10 +382,10 @@ pub fn prepare_responses(
             "model not eligible for Copilot Responses candidate",
         ));
     }
-    crate::chatgpt_plan::encode(
+    crate::provider_wire::encode(
         model,
-        &[crate::chatgpt_plan::Message {
-            role: crate::chatgpt_plan::Role::User,
+        &[crate::provider_wire::Message {
+            role: crate::provider_wire::Role::User,
             content: prompt,
         }],
         out,
@@ -395,17 +395,10 @@ pub fn prepare_responses(
 /// Same bounded Responses stream codec as ChatGPT. No tool dispatch.
 pub fn read_responses(
     reader: impl BufRead,
-    mut delta: impl FnMut(&str) -> io::Result<()>,
+    delta: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut nonempty = false;
-    crate::chatgpt_plan::stream(reader, |text| {
-        nonempty |= !text.is_empty();
-        delta(text)
-    })?;
-    if !nonempty {
-        return Err(invalid("Copilot response contains no text"));
-    }
-    Ok(())
+    crate::provider_wire::nonempty::<false>(reader, delta, "Copilot response contains no text")
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -497,10 +490,10 @@ mod tests {
         let catalog = |rows| serde_json::to_vec(&serde_json::json!({"data":rows})).unwrap();
         prepare_responses(&catalog(vec![row.clone()]), "test-model", "hello", &mut out).unwrap();
         let mut oracle = Vec::new();
-        crate::chatgpt_plan::encode(
+        crate::provider_wire::encode(
             "test-model",
-            &[crate::chatgpt_plan::Message {
-                role: crate::chatgpt_plan::Role::User,
+            &[crate::provider_wire::Message {
+                role: crate::provider_wire::Role::User,
                 content: "hello",
             }],
             &mut oracle,
