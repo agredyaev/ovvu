@@ -44,7 +44,8 @@ impl StdioCall {
         if wire.is_empty()
             || wire.len() > MAX_MESSAGE
             || request.capacity() > MAX_WIRE_CAPACITY
-            || wire.iter().any(|b| matches!(b, b'\r' | b'\n'))
+            || wire.contains(&b'\r')
+            || wire.contains(&b'\n')
         {
             return Err(invalid("invalid stdio request"));
         }
@@ -160,10 +161,14 @@ impl StdioCall {
                     Err(e) => return self.fail(e),
                 };
                 let bytes = &buf[..n];
-                if let Some(end) = bytes.iter().position(|&b| b == b'\n') {
-                    if end + 1 != n {
-                        return self.fail(invalid("unexpected trailing stdio bytes"));
-                    }
+                // No need to compute a delimiter index: LF must be the
+                // final byte of this read, and no earlier LF is permitted.
+                let terminal = bytes[n - 1] == b'\n';
+                let end = n - usize::from(terminal);
+                if bytes[..end].contains(&b'\n') {
+                    return self.fail(invalid("unexpected trailing stdio bytes"));
+                }
+                if terminal {
                     if let Err(e) =
                         append_wire(self.request.wire_mut(), &bytes[..end], MAX_WIRE_CAPACITY)
                     {
@@ -494,6 +499,115 @@ mod tests {
             assert!(job.poll(now, &mut input, &mut output).is_err());
             assert_eq!(output.calls, calls);
             assert!(job.result().is_err());
+        }
+    }
+
+    #[test]
+    fn framing_matches_scalar_oracle_across_partial_reads() {
+        struct Split<'a> {
+            rest: &'a [u8],
+            chunk: usize,
+            reads: usize,
+        }
+        impl Read for Split<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                let n = self.rest.len().min(buf.len()).min(self.chunk);
+                buf[..n].copy_from_slice(&self.rest[..n]);
+                self.rest = &self.rest[n..];
+                Ok(n)
+            }
+        }
+        fn normalize(r: io::Result<&str>) -> Result<String, (io::ErrorKind, String)> {
+            r.map(str::to_owned).map_err(|e| (e.kind(), e.to_string()))
+        }
+        let c = catalog();
+        let now = Instant::now();
+        let original = reply(1);
+        let mut frames = vec![
+            original.clone(),
+            original[..original.len() - 2].to_vec(),
+            b"\n".to_vec(),
+            b"\r\n".to_vec(),
+            b"\xff\n".to_vec(),
+        ];
+        for pos in 0..=original.len() {
+            for b in [b'\r', b'\n', 0xff] {
+                let mut wire = original.clone();
+                wire.insert(pos, b);
+                frames.push(wire);
+            }
+        }
+        for wire in &frames {
+            for chunk in [1, 2, 3, 7, 16, 63, 8192] {
+                let prepared = Rpc::default().prepare_call(&c, "mock", ACTION).unwrap();
+                // Independent pre-change first-LF scalar oracle, with the
+                // same byte budget and exact JSON-RPC result validation.
+                let mut expected = Vec::new();
+                let mut consumed = 0;
+                let mut reads = 0;
+                let expected_result = loop {
+                    reads += 1;
+                    let cap = chunk.min(CHUNK).min(MAX_MESSAGE + 2 - expected.len());
+                    let n = cap.min(wire.len() - consumed);
+                    if n == 0 {
+                        break normalize(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "MCP response EOF",
+                        )));
+                    }
+                    let bytes = &wire[consumed..consumed + n];
+                    consumed += n;
+                    if let Some(end) = bytes.iter().position(|&b| b == b'\n') {
+                        if end + 1 != n {
+                            break normalize(Err(invalid("unexpected trailing stdio bytes")));
+                        }
+                        expected.extend_from_slice(&bytes[..end]);
+                        if expected.last() == Some(&b'\r') {
+                            expected.pop();
+                        }
+                        if expected.is_empty()
+                            || expected.len() > MAX_MESSAGE
+                            || expected.contains(&b'\r')
+                        {
+                            break normalize(Err(invalid("invalid stdio frame")));
+                        }
+                        break normalize(prepared.result(&expected));
+                    }
+                    expected.extend_from_slice(bytes);
+                    if expected.len() > MAX_MESSAGE + 1
+                        || (expected.len() == MAX_MESSAGE + 1 && expected.last() != Some(&b'\r'))
+                    {
+                        break normalize(Err(invalid("oversized stdio response")));
+                    }
+                };
+                let mut job = StdioCall::new(prepared, now + Duration::from_secs(2)).unwrap();
+                let mut input = Split {
+                    rest: wire,
+                    chunk,
+                    reads: 0,
+                };
+                let mut output = Vec::new();
+                let actual = loop {
+                    match job.poll(now, &mut input, &mut output) {
+                        Ok(Progress::Pending) => {}
+                        Ok(Progress::Ready) => break normalize(job.result()),
+                        Err(e) => break normalize(Err(e)),
+                    }
+                };
+                assert_eq!(actual, expected_result, "wire={wire:?}, chunk={chunk}");
+                assert_eq!(input.reads, reads);
+                assert_eq!(wire.len() - input.rest.len(), consumed);
+                assert_eq!(output.iter().filter(|&&b| b == b'\n').count(), 1);
+                assert_eq!(
+                    job.delivery(),
+                    if actual.is_ok() {
+                        Delivery::ResponseValidated
+                    } else {
+                        Delivery::Uncertain
+                    }
+                );
+            }
         }
     }
 
@@ -904,5 +1018,164 @@ mod tests {
         let mut out = Vec::new();
         assert!(job.poll(now, &mut io::empty(), &mut out).is_err());
         assert!(out.is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod framing_probe {
+    use super::*;
+    use crate::{
+        catalog::{Catalog, EntryKind},
+        mcp::Rpc,
+        process::probe::snapshot,
+    };
+    use std::{hint::black_box, io::Cursor, time::Duration};
+
+    struct Split<'a> {
+        input: Cursor<&'a [u8]>,
+        chunk: usize,
+        reads: usize,
+    }
+    impl Read for Split<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            let cap = self.chunk.min(buf.len());
+            self.input.read(&mut buf[..cap])
+        }
+    }
+
+    fn digest(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    #[test]
+    #[ignore = "isolated release stdio framing A/B"]
+    fn framing_ab() {
+        let mut c = Catalog::default();
+        c.add(EntryKind::Tool, "local.echo", "", "{}").unwrap();
+        let now = Instant::now();
+        for (request_size, response_size, chunk, crlf) in [
+            (0, 0, 8192, false),
+            (0, 64, 3, true),
+            (0, 4096, 8192, true),
+            (0, 65536, 8192, false),
+            (0, 524288, 8192, true),
+            (65536, 0, 8192, false),
+            (524288, 0, 8192, false),
+        ] {
+            let action = format!(r#"local.echo: {{"text":"{}"}}"#, "x".repeat(request_size));
+            let mut wire = br#"{"jsonrpc":"2.0","id":"#.to_vec();
+            let id_at = wire.len();
+            wire.extend_from_slice(b"1000000001");
+            wire.extend_from_slice(br#","result":{"content":[{"type":"text","text":""#);
+            wire.extend(std::iter::repeat_n(b'x', response_size));
+            wire.extend_from_slice(if crlf { b"\"}]}}\r\n" } else { b"\"}]}}\n" });
+            let mut rpc = Rpc::default();
+            rpc.advance_floor(1_000_000_000);
+            let mut id = 1_000_000_001u64;
+            let mut op = |verify| {
+                write!(&mut wire[id_at..id_at + 10], "{id}").unwrap();
+                id += 1;
+                let prepared = rpc.prepare_call(&c, "local", black_box(&action)).unwrap();
+                let mut job = StdioCall::new(prepared, now + Duration::from_secs(2)).unwrap();
+                let mut input = Split {
+                    input: Cursor::new(black_box(&wire[..])),
+                    chunk,
+                    reads: 0,
+                };
+                let mut out = io::sink();
+                let mut polls = 0;
+                loop {
+                    polls += 1;
+                    if job.poll(now, &mut input, &mut out).unwrap() == Progress::Ready {
+                        break;
+                    }
+                }
+                let result = job.result().unwrap();
+                black_box(result);
+                let hash = if verify { digest(result.as_bytes()) } else { 0 };
+                let read_count = input.reads;
+                assert_eq!(input.input.position(), wire.len() as u64);
+                rpc.recycle_wire(job.request.into_wire());
+                (hash, polls, read_count)
+            };
+            let (oracle, polls, reads) = op(true);
+            let batch = if request_size + response_size >= 524288 {
+                4
+            } else if request_size + response_size >= 65536 {
+                16
+            } else {
+                128
+            };
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    black_box(op(false));
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case=deferred-{request_size}-{response_size}-{chunk}-{crlf} p50={} p95={} p99={} alloc={} bytes={} wire={oracle:016x}-{polls}-{reads} ops={}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                101 * batch
+            );
+        }
+        for size in [0, 64, 4096, 65536, 524288] {
+            let request = format!(r#"{{"payload":"{}"}}"#, "x".repeat(size));
+            let mut wire = request.as_bytes().to_vec();
+            wire.extend_from_slice(b"\r\n");
+            let mut response = Vec::new();
+            let mut op = || {
+                let mut input = Cursor::new(black_box(&wire[..]));
+                crate::mcp_stdio::exchange(
+                    &mut input,
+                    &mut io::sink(),
+                    black_box(request.as_bytes()),
+                    &mut response,
+                )
+                .unwrap();
+                assert_eq!(response.len(), request.len());
+                black_box(&response);
+            };
+            op();
+            let oracle = digest(request.as_bytes());
+            let batch = if size >= 524288 {
+                4
+            } else if size >= 65536 {
+                16
+            } else {
+                128
+            };
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    op();
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case=blocking-{size} p50={} p95={} p99={} alloc={} bytes={} wire={oracle:016x} ops={}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                101 * batch
+            );
+        }
     }
 }

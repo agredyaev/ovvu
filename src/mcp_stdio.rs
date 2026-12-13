@@ -22,7 +22,8 @@ pub fn exchange(
     response.clear();
     if request.is_empty()
         || request.len() > MAX_MESSAGE
-        || request.iter().any(|b| matches!(b, b'\n' | b'\r'))
+        || request.contains(&b'\n')
+        || request.contains(&b'\r')
         || std::str::from_utf8(request).is_err()
     {
         return Err(invalid("invalid compact stdio request"));
@@ -116,6 +117,36 @@ mod tests {
             assert!(output.is_empty());
             assert!(response.is_empty());
             assert_eq!(input.position(), 0);
+        }
+    }
+
+    #[test]
+    fn compact_request_delimiters_match_scalar_oracle() {
+        for len in [1, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 4096] {
+            for pos in [0, len / 2, len - 1] {
+                for byte in [b'x', b'\r', b'\n', 0xff] {
+                    let mut request = vec![b'x'; len];
+                    request[pos] = byte;
+                    let expected = !request.iter().any(|b| matches!(b, b'\r' | b'\n'))
+                        && std::str::from_utf8(&request).is_ok();
+                    let mut input = Cursor::new(b"{}\r\n");
+                    let mut output = Vec::new();
+                    let mut response = vec![1];
+                    assert_eq!(
+                        exchange(&mut input, &mut output, &request, &mut response).is_ok(),
+                        expected
+                    );
+                    if expected {
+                        request.push(b'\n');
+                        assert_eq!(output, request);
+                        assert_eq!(response, b"{}");
+                    } else {
+                        assert!(output.is_empty());
+                        assert!(response.is_empty());
+                        assert_eq!(input.position(), 0);
+                    }
+                }
+            }
         }
     }
 
