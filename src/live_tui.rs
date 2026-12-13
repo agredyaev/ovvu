@@ -316,6 +316,12 @@ impl View {
             self.screen
                 .paint(h - 1, pad + model.len() + 3, effort, Style::Muted);
         }
+        self.present(out)
+    }
+
+    // Text projection owns only the conversation region. Chrome remains
+    // valid until an input, phase, history or geometry change repaints it.
+    fn present(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.screen.draw(out)?;
         Ok(())
     }
@@ -383,6 +389,8 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
     mut input: impl FnMut(&mut String, bool) -> io::Result<Option<Key>>,
     mut geometry: impl FnMut() -> io::Result<(usize, usize)>,
 ) -> io::Result<bool> {
+    // Establish the running chrome before any delta-only presentation.
+    view.draw(runtime.phase(session)?, None, out)?;
     let started = std::time::Instant::now();
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel::<Delta>(1);
@@ -483,7 +491,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                 break;
             }
             if dirty && view.history == 0 {
-                view.draw(runtime.phase(session)?, None, out)?;
+                view.present(out)?;
             }
             let key = input(&mut scratch, saturated)?;
             if let Some(key) = key
@@ -836,7 +844,6 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                             view.shell.detail,
                         );
                         view.editor.clear();
-                        view.draw(Phase::Running, None, &mut out)?;
                         if drive::<BATCH_SIZE, BATCH_WAIT_MS>(
                             &mut runtime,
                             (session, turn),
@@ -1205,6 +1212,145 @@ mod tests {
                             "tail-ab case={case} turns={turns} bytes={bytes} round={round} arm={arm} ns={elapsed} ansi={}",
                             std::hint::black_box(result.0.len() + result.1.len())
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    fn repaint_fixture(size: (usize, usize), detail: Detail, draft: &str) -> View {
+        let mut view = View {
+            screen: Screen::new(size.0, size.1).unwrap(),
+            transcript: Transcript::default(),
+            editor: Editor::default(),
+            shell: Shell {
+                detail,
+                ..Default::default()
+            },
+            history: 0,
+            model: Some("gpt-6-luna".into()),
+            effort: ovvu::chatgpt_plan::Effort::High,
+        };
+        view.editor.insert(draft).unwrap();
+        view.event(Kind::TurnStarted, "fixture");
+        view
+    }
+
+    fn chrome_delta(case: usize, frame: usize) -> &'static str {
+        match case {
+            0 => "word ",
+            1 => "русский ñ word ",
+            2 => [
+                "# Heading\n",
+                "ordinary word ",
+                "`code`\n",
+                "```rust\n",
+                "let x = 1;\n",
+                "```\n",
+            ][frame % 6],
+            _ => "\n",
+        }
+    }
+
+    #[test]
+    fn delta_only_repaint_matches_full_chrome() {
+        for size in [(12, 4), (39, 7), (100, 24), (120, 40), (240, 80)] {
+            for detail in [Detail::Compact, Detail::Full] {
+                for draft in ["", "draft with words\nsecond line", "русский draft ñ"] {
+                    let mut a = repaint_fixture(size, detail, draft);
+                    let mut b = repaint_fixture(size, detail, draft);
+                    let (mut x, mut y) = (Vec::new(), Vec::new());
+                    a.draw(Phase::Running, None, &mut x).unwrap();
+                    b.draw(Phase::Running, None, &mut y).unwrap();
+                    assert_eq!(x, y);
+                    for i in 0..96 {
+                        x.clear();
+                        y.clear();
+                        let text = chrome_delta(i % 4, i);
+                        a.event(Kind::TextDelta, text);
+                        b.event(Kind::TextDelta, text);
+                        if i == 42 {
+                            a.screen.invalidate();
+                            b.screen.invalidate();
+                        }
+                        a.draw(Phase::Running, None, &mut x).unwrap();
+                        b.present(&mut y).unwrap();
+                        assert_eq!(x, y, "size={size:?} frame={i}");
+                    }
+                    for (kind, phase, text) in [
+                        (Kind::CancelRequested, Phase::Cancelling, ""),
+                        (Kind::TurnCompleted, Phase::Idle, "stats/1 1000 2 3"),
+                    ] {
+                        x.clear();
+                        y.clear();
+                        a.event(kind, text);
+                        b.event(kind, text);
+                        a.draw(phase, None, &mut x).unwrap();
+                        b.draw(phase, None, &mut y).unwrap();
+                        assert_eq!(x, y);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "matched full chrome versus delta-only presentation, same projection and ANSI"]
+    fn event_repaint_ab() {
+        use std::time::Instant;
+        fn arm<const SKIP: bool>(
+            size: (usize, usize),
+            case: usize,
+            detail: Detail,
+        ) -> (u128, u128, usize) {
+            let mut view = repaint_fixture(size, detail, "");
+            let mut wire = Vec::with_capacity(size.0 * size.1 * 16 + 1024);
+            view.draw(Phase::Running, None, &mut wire).unwrap();
+            let cap = wire.capacity();
+            let mut total = 0;
+            let mut present = 0;
+            let mut bytes = 0;
+            for i in 0..2048 {
+                wire.clear();
+                let start = Instant::now();
+                view.event(Kind::TextDelta, chrome_delta(case, i));
+                let painted = Instant::now();
+                if SKIP {
+                    view.present(&mut wire).unwrap();
+                } else {
+                    view.draw(Phase::Running, None, &mut wire).unwrap();
+                }
+                let end = Instant::now();
+                total += (end - start).as_nanos();
+                present += (end - painted).as_nanos();
+                bytes += std::hint::black_box(wire.len());
+            }
+            assert_eq!(wire.capacity(), cap);
+            (total, present, bytes)
+        }
+        for size in [(100, 24), (120, 40), (240, 80)] {
+            for case in 0..4 {
+                for detail in [Detail::Compact, Detail::Full] {
+                    for round in 0..10 {
+                        let mut expected = None;
+                        for variant in [round % 2, 1 - round % 2] {
+                            let (total, present, bytes) = if variant == 0 {
+                                arm::<false>(size, case, detail)
+                            } else {
+                                arm::<true>(size, case, detail)
+                            };
+                            if let Some(b) = expected {
+                                assert_eq!(bytes, b);
+                            } else {
+                                expected = Some(bytes);
+                            }
+                            println!(
+                                "chrome-ab w={} h={} case={case} compact={} round={round} arm={variant} frames=2048 total_ns={total} present_ns={present} ansi={bytes}",
+                                size.0,
+                                size.1,
+                                detail == Detail::Compact
+                            );
+                        }
                     }
                 }
             }
