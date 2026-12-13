@@ -49,18 +49,76 @@ struct View<'a> {
 }
 impl View<'_> {
     fn replay(&mut self, runtime: &mut Runtime, session: SessionId) -> io::Result<()> {
-        self.history = editor_history(
+        if self.history == 0 {
+            editor_replay(
+                &mut self.screen,
+                &mut self.transcript,
+                runtime,
+                session,
+                &self.shell,
+            )?;
+        } else {
+            let first = self.history;
+            self.history = editor_history_at(
+                &mut self.screen,
+                &mut self.transcript,
+                runtime,
+                session,
+                &self.shell,
+                |_| first,
+            )?;
+        }
+        Ok(())
+    }
+    fn scroll(&mut self, runtime: &mut Runtime, session: SessionId, key: Key) -> io::Result<bool> {
+        let region = conversation_region(&self.screen, self.shell.detail);
+        let page = (region.1 - region.0) as u64;
+        let (up, step) = match key {
+            Key::PageUp => (true, page),
+            Key::PageDown => (false, page),
+            Key::WheelUp => (true, 3),
+            Key::WheelDown => (false, 3),
+            Key::Latest => {
+                if self.history == 0 {
+                    return Ok(false);
+                }
+                self.history = 0;
+                self.replay(runtime, session)?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        let anchor = self.history;
+        if !up && anchor == 0 {
+            return Ok(false);
+        }
+        if up && anchor == 1 {
+            return Ok(false);
+        }
+        self.history = editor_history_at(
             &mut self.screen,
             &mut self.transcript,
             runtime,
             session,
             &self.shell,
-            self.history,
+            |latest| {
+                let first = if anchor == 0 { latest } else { anchor };
+                if up {
+                    first.saturating_sub(step)
+                } else {
+                    first.saturating_add(step)
+                }
+            },
         )?;
-        Ok(())
+        Ok(true)
     }
     #[cfg(all(unix, feature = "chatgpt-plan"))]
     fn event(&mut self, kind: Kind, text: &str) {
+        // Historical rows are anchored to their absolute logical row, not
+        // their distance from a growing tail. Commits continue independently.
+        if self.history != 0 {
+            return;
+        }
         let region = conversation_region(&self.screen, self.shell.detail);
         self.transcript
             .push_offset(&mut self.screen, region, kind, text, self.shell.detail);
@@ -88,6 +146,7 @@ impl View<'_> {
         let status = match phase {
             Phase::Idle if self.history != 0 => "History",
             Phase::Idle => "^P Help",
+            Phase::Running if self.history != 0 => "History / Esc stop",
             Phase::Running => "Working / Esc stop",
             Phase::Cancelling => "Closing stream locally",
             Phase::Unresolved => "Unresolved / ^Q quit",
@@ -273,10 +332,15 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
             if disconnected {
                 break;
             }
-            if dirty {
+            if dirty && view.history == 0 {
                 view.draw(runtime.phase(session)?, None, out)?;
             }
             let key = input(&mut scratch, saturated)?;
+            if let Some(key) = key
+                && view.scroll(runtime, session, key)?
+            {
+                view.draw(runtime.phase(session)?, None, out)?;
+            }
             if matches!(key, None | Some(Key::Quit | Key::Cancel)) {
                 quit |= matches!(key, None | Some(Key::Quit));
                 if rx.is_some() {
@@ -380,15 +444,10 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                 view.history = 0;
                 view.replay(&mut runtime, session)?;
             }
-            Key::PageUp | Key::PageDown | Key::Latest => {
-                let region = conversation_region(&view.screen, view.shell.detail);
-                let page = (region.1 - region.0) as u64;
-                view.history = match key {
-                    Some(Key::PageUp) => view.history.saturating_add(page),
-                    Some(Key::PageDown) => view.history.saturating_sub(page),
-                    _ => 0,
-                };
-                view.replay(&mut runtime, session)?;
+            k @ (Key::PageUp | Key::PageDown | Key::WheelUp | Key::WheelDown | Key::Latest) => {
+                if !view.scroll(&mut runtime, session, k)? && !resized {
+                    continue;
+                }
             }
             Key::Palette => {
                 let top = composer::top(view.screen.size().1);
@@ -403,8 +462,8 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                     } else {
                         "No provider / Ctrl+J newline"
                     },
-                    "PgUp/PgDn history / Ctrl+T details",
-                    "Esc stop locally / Ctrl+Q quit",
+                    "Wheel/PgUp/PgDn history / Ctrl+End latest",
+                    "Ctrl+T details / Esc stop / Ctrl+Q quit",
                 ]
                 .iter()
                 .enumerate()
@@ -578,6 +637,59 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1));
         Ok(Some(Key::Idle))
     }
+    #[test]
+    fn history_anchor_survives_new_deltas_and_returns_to_tail() {
+        let tmp = Temp::new();
+        let (mut runtime, session, mut view) = setup(&tmp.0);
+        let turn = runtime
+            .submit(session, 1, "scroll test", |_, _| Ok(()))
+            .unwrap();
+        view.event(Kind::TurnStarted, "scroll test");
+        let text = (0..80).map(|i| format!("row {i:03}\n")).collect::<String>();
+        runtime
+            .receive(turn, 2, ProviderEvent::Delta(&text))
+            .unwrap();
+        view.event(Kind::TextDelta, &text);
+        assert!(view.scroll(&mut runtime, session, Key::WheelUp).unwrap());
+        let anchor = view.history;
+        assert!(anchor > 3);
+        let mut wire = Vec::new();
+        view.draw(Phase::Running, None, &mut wire).unwrap();
+        assert!(
+            wire.windows(b"History / Esc stop".len())
+                .any(|x| x == b"History / Esc stop")
+        );
+        let tail = "new tail\n".repeat(30);
+        runtime
+            .receive(turn, 3, ProviderEvent::Delta(&tail))
+            .unwrap();
+        view.event(Kind::TextDelta, &tail);
+        assert_eq!(view.history, anchor);
+        wire.clear();
+        view.draw(Phase::Running, None, &mut wire).unwrap();
+        assert!(
+            wire.is_empty(),
+            "new deltas must not repaint a pinned history page"
+        );
+        view.scroll(&mut runtime, session, Key::WheelUp).unwrap();
+        assert_eq!(view.history, anchor - 3);
+        view.scroll(&mut runtime, session, Key::WheelDown).unwrap();
+        assert_eq!(view.history, anchor);
+        view.scroll(&mut runtime, session, Key::PageUp).unwrap();
+        assert!(view.history < anchor);
+        view.scroll(&mut runtime, session, Key::Latest).unwrap();
+        assert_eq!(view.history, 0);
+        wire.clear();
+        view.screen.invalidate();
+        view.draw(Phase::Running, None, &mut wire).unwrap();
+        assert!(wire.windows(b"new tail".len()).any(|x| x == b"new tail"));
+        runtime
+            .receive(turn, 4, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        view.event(Kind::TurnCompleted, "");
+        runtime.close(session).unwrap();
+    }
+
     #[test]
     #[ignore = "paced offline SSE-to-journal-to-renderer benchmark; no network or PTY"]
     fn paced_text_stream_resources() {

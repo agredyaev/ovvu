@@ -322,7 +322,7 @@ impl Terminal {
         let guard = Self { saved };
         // Any setup failure drops the guard and restores the terminal.
         let mut out = Output;
-        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?2004h")?;
+        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h")?;
         out.flush()?;
         Ok(guard)
     }
@@ -337,7 +337,7 @@ impl Drop for Terminal {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.saved);
         }
         let mut out = Output;
-        let _ = out.write_all(b"\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
+        let _ = out.write_all(b"\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
     }
 }

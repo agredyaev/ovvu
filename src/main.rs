@@ -624,6 +624,7 @@ fn editor_replay(
 
 // Read-only historical projection. Explicit navigation may scan twice,
 // but neither typing nor idle redraw scans the journal.
+#[cfg(feature = "fixtures")]
 fn editor_history(
     screen: &mut Screen,
     transcript: &mut Transcript,
@@ -636,6 +637,23 @@ fn editor_history(
         editor_replay(screen, transcript, runtime, active, shell)?;
         return Ok(0);
     }
+    let mut tail = 0;
+    let first = editor_history_at(screen, transcript, runtime, active, shell, |latest| {
+        tail = latest;
+        latest.saturating_sub(requested)
+    })?;
+    Ok(if first == 0 { 0 } else { tail - first })
+}
+
+// Return absolute first logical row, or zero for following the live tail.
+fn editor_history_at(
+    screen: &mut Screen,
+    transcript: &mut Transcript,
+    runtime: &mut Runtime,
+    active: SessionId,
+    shell: &Shell,
+    select: impl FnOnce(u64) -> u64,
+) -> io::Result<u64> {
     let region = conversation_region(screen, shell.detail);
     let height = (region.1 - region.0) as u64;
     let total = {
@@ -647,8 +665,9 @@ fn editor_history(
         count.finish(shell.detail);
         count.rows()
     };
-    let offset = requested.min(total.saturating_sub(height));
-    if offset == 0 {
+    let latest = total.saturating_sub(height) + 1;
+    let first = select(latest).clamp(1, latest);
+    if first == latest {
         editor_replay(screen, transcript, runtime, active, shell)?;
         return Ok(0);
     }
@@ -657,14 +676,13 @@ fn editor_history(
     if shell.detail == Detail::Full {
         composer::divider(screen, "");
     }
-    let first = total - height - offset + 1;
     let mut page = HistoryPage::new_region(screen, region, first);
     runtime.visit(active, |event| {
         page.push_detail(event.kind, event.text, shell.detail);
         Ok(())
     })?;
     page.finish(shell.detail);
-    Ok(offset)
+    Ok(first)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1307,8 +1325,8 @@ fn key_command(
         Down => "down",
         Home => "home",
         End => "end",
-        PageUp => "history-up",
-        PageDown => "history-down",
+        PageUp | WheelUp => "history-up",
+        PageDown | WheelDown => "history-down",
         Latest => "history-latest",
         Details => "details",
         ModelPicker => "models",

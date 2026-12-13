@@ -18,6 +18,8 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    WheelUp,
+    WheelDown,
     Latest,
     Details,
     ModelPicker,
@@ -189,6 +191,7 @@ pub fn read_with(
                         b"1;5F" | b"4;5~" => Latest,
                         b"Z" => Prev,
                         b"200~" => paste(next, scratch)?,
+                        mouse if mouse.starts_with(b"<") => sgr_mouse(mouse)?,
                         _ => return Err(invalid("unsupported CSI key")),
                     }
                 }
@@ -231,9 +234,64 @@ pub fn read_with(
     Ok(Some(key))
 }
 
+// SGR 1006 mouse reports are consumed atomically. Clicks and releases
+// never become editor commands or approval keys.
+fn sgr_mouse(seq: &[u8]) -> io::Result<Key> {
+    let (&end, fields) = seq[1..]
+        .split_last()
+        .ok_or_else(|| invalid("invalid SGR mouse"))?;
+    if !matches!(end, b'M' | b'm') {
+        return Err(invalid("invalid SGR mouse"));
+    }
+    let mut fields = fields.split(|&b| b == b';');
+    let mut number = || -> io::Result<u16> {
+        let field = fields.next().ok_or_else(|| invalid("invalid SGR mouse"))?;
+        if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
+            return Err(invalid("invalid SGR mouse"));
+        }
+        std::str::from_utf8(field)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| invalid("invalid SGR mouse"))
+    };
+    let (button, x, y) = (number()?, number()?, number()?);
+    if x == 0 || y == 0 || fields.next().is_some() {
+        return Err(invalid("invalid SGR mouse"));
+    }
+    Ok(match (end, button & !28) {
+        (b'M', 64) => Key::WheelUp,
+        (b'M', 65) => Key::WheelDown,
+        _ => Key::Ignore,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sgr_mouse_is_atomic_and_wheel_is_not_editing() {
+        let mut input = &b"\x1b[<64;120;40M\x1b[<65;1;1M\x1b[<0;2;3M\x1b[<64;1;1my"[..];
+        let mut scratch = String::new();
+        for key in [
+            Key::WheelUp,
+            Key::WheelDown,
+            Key::Ignore,
+            Key::Ignore,
+            Key::Text(b'y'),
+        ] {
+            assert_eq!(read(&mut input, &mut scratch).unwrap(), Some(key));
+            assert!(scratch.is_empty());
+        }
+        for bad in [
+            b"\x1b[<64;0;1M".as_slice(),
+            b"\x1b[<64;1M",
+            b"\x1b[<64;1;1;2M",
+            b"\x1b[<64;1;1",
+        ] {
+            assert!(read(&mut &bad[..], &mut scratch).is_err());
+        }
+    }
+
     #[test]
     fn normalized_keys_and_paste_are_distinct() {
         let mut input = &b"a\x1b[D\x1b[3~\x10\r\n\x1b[200~y\nn\x1b[201~\x11"[..];
