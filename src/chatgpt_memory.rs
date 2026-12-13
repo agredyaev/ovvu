@@ -421,6 +421,106 @@ mod tests {
         );
         format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"found it\"}}\n\n{end}")
     }
+    // Explicit, local-only measurement on the same filesystem and real
+    // journal implementation. No credentials, HTTP or terminal output.
+    #[test]
+    #[ignore = "manual retrieval replay measurement"]
+    fn measure_local_replay() {
+        use std::time::Instant;
+        fn stats(label: &str, values: &mut [f64]) {
+            values.sort_by(f64::total_cmp);
+            let p = |q: f64| values[((values.len() as f64 * q).ceil() as usize).max(1) - 1];
+            println!(
+                "{label} n={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+                values.len(),
+                p(0.5),
+                p(0.95),
+                p(1.0)
+            );
+        }
+        let root = Temp::new();
+        let active = Temp::new();
+        let mut j = Journal::create(&root.0.join("prior.journal")).unwrap();
+        j.append(Kind::Note, 1, "OVVU_MEMORY_PROBE=synthetic-value")
+            .unwrap();
+        drop(j);
+        let scope = Scope::open(&root.0).unwrap();
+        let tool = terminal(serde_json::json!([call(
+            "sessions_search",
+            r#"{"query":"OVVU_MEMORY_PROBE"}"#,
+            "call_1"
+        )]));
+        for count in [1, 16, 64] {
+            let piece = "found ";
+            let delta = format!(
+                "data: {}\n\n",
+                serde_json::json!({"type":"response.output_text.delta","delta":piece})
+            );
+            let mut answer = delta.repeat(count);
+            answer.push_str(&terminal(serde_json::json!([{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":piece.repeat(count)}]}])));
+            let mut codec = Vec::new();
+            let mut durable = Vec::new();
+            for i in 0..32 {
+                let start = Instant::now();
+                assert!(matches!(
+                    stream(Cursor::new(&tool), |_| Ok(())).unwrap(),
+                    Round::Call(_)
+                ));
+                assert!(matches!(
+                    stream(Cursor::new(&answer), |_| Ok(())).unwrap(),
+                    Round::Answer
+                ));
+                let parse = start.elapsed().as_secs_f64() * 1000.0;
+                let mut r = Runtime::default();
+                let s = r
+                    .create(&active.0.join(format!("{count}-{i}.journal")))
+                    .unwrap();
+                let mut round = 0;
+                let mut seen = 0;
+                let start = Instant::now();
+                run_turn(
+                    &mut r,
+                    (s, "m", "Find OVVU_MEMORY_PROBE"),
+                    &scope,
+                    (
+                        |x: &Exchange, emit: &mut dyn FnMut(&str) -> io::Result<()>| {
+                            round += 1;
+                            if round == 1 {
+                                stream(Cursor::new(&tool), emit)
+                            } else {
+                                let wire: serde_json::Value =
+                                    serde_json::from_slice(x.wire()).unwrap();
+                                assert!(
+                                    wire["input"][3]["output"]
+                                        .as_str()
+                                        .unwrap()
+                                        .contains("synthetic-value")
+                                );
+                                stream(Cursor::new(&answer), emit)
+                            }
+                        },
+                        |_: &str| Ok(true),
+                        |_: &str| {
+                            seen += 1;
+                            Ok(())
+                        },
+                    ),
+                )
+                .unwrap();
+                let full = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(round, 2);
+                assert_eq!(seen, count);
+                r.close(s).unwrap();
+                if i >= 2 {
+                    codec.push(parse);
+                    durable.push(full);
+                }
+            }
+            stats(&format!("codec deltas={count}"), &mut codec);
+            stats(&format!("durable turn deltas={count}"), &mut durable);
+        }
+    }
+
     #[test]
     fn wire_contract_and_terminal_admission() {
         let mut x = Exchange::new("m", "remember?").unwrap();

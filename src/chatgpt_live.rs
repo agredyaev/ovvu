@@ -760,6 +760,39 @@ fn response_diagnostic(
         identifier(request_id)
     ))
 }
+// Only the explicit diagnostic CLI supplies an observer. The body reader
+// measures underlying HTTP/TLS reads, including any blocking and scheduling.
+// These are client-observed intervals, not a server inference clock.
+#[derive(Default)]
+struct RoundIo {
+    headers: std::cell::Cell<Duration>,
+    reads: std::cell::Cell<Duration>,
+    calls: std::cell::Cell<u64>,
+    bytes: std::cell::Cell<u64>,
+}
+struct ObservedRead<'a, R> {
+    inner: R,
+    timing: Option<&'a RoundIo>,
+}
+impl<R: Read> Read for ObservedRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(timing) = self.timing else {
+            return self.inner.read(buf);
+        };
+        let start = Instant::now();
+        let result = self.inner.read(buf);
+        timing.reads.set(timing.reads.get() + start.elapsed());
+        timing.calls.set(timing.calls.get() + 1);
+        if let Ok(n) = result.as_ref() {
+            timing.bytes.set(timing.bytes.get() + *n as u64);
+        }
+        result
+    }
+}
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
 /// Validated, exclusively locked account and selected model. No credentials
 /// leave this module; the caller explicitly supplies the text conversation.
 pub struct Connection<'a> {
@@ -851,22 +884,28 @@ impl<'a> Connection<'a> {
     }
 
     fn send(&self, request: &[u8], mut emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
-        self.send_with(request, |reader| consume_smoke(reader, &mut emit))
+        self.send_with(request, None, |reader| consume_smoke(reader, &mut emit))
     }
 
     fn send_with<T>(
         &self,
         request: &[u8],
+        timing: Option<&RoundIo>,
         consume: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut response = self
+        let started = timing.map(|_| Instant::now());
+        let response = self
             .agent
             .post(RESPONSES_URL)
             .header("Authorization", format!("Bearer {}", self.access_token))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
-            .send(request)
-            .map_err(|_| error("Responses request failed; no automatic retry"))?;
+            .send(request);
+        if let (Some(timing), Some(started)) = (timing, started) {
+            timing.headers.set(started.elapsed());
+        }
+        let mut response =
+            response.map_err(|_| error("Responses request failed; no automatic retry"))?;
         let status = response.status().as_u16();
         let media = responses_media_type(&response);
         let id = response
@@ -875,7 +914,10 @@ impl<'a> Connection<'a> {
             .and_then(|v| v.to_str().ok())
             .filter(|v| v.len() <= 100)
             .map(str::to_owned);
-        let mut reader = BufReader::new(response.body_mut().as_reader());
+        let mut reader = BufReader::new(ObservedRead {
+            inner: response.body_mut().as_reader(),
+            timing,
+        });
         if status == 200 && media == "text/event-stream" {
             consume(&mut reader)
         } else if status == 200 && media == "missing" {
@@ -924,7 +966,10 @@ impl<'a> Connection<'a> {
         );
         let start = Instant::now();
         let mut first_text = true;
-        let result = self.send_with(exchange.wire(), |reader| {
+        let timing = RoundIo::default();
+        let mut emit_time = Duration::ZERO;
+        let mut deltas = 0u64;
+        let result = self.send_with(exchange.wire(), Some(&timing), |reader| {
             eprintln!(
                 "[perf] response_ready_ms={:.3}",
                 start.elapsed().as_secs_f64() * 1000.0
@@ -939,7 +984,11 @@ impl<'a> Connection<'a> {
                             start.elapsed().as_secs_f64() * 1000.0
                         );
                     }
-                    emit(text)
+                    let start = Instant::now();
+                    let result = emit(text);
+                    emit_time += start.elapsed();
+                    deltas += 1;
+                    result
                 },
                 || {
                     eprintln!(
@@ -949,11 +998,23 @@ impl<'a> Connection<'a> {
                 },
             )
         });
+        let elapsed = start.elapsed();
+        let headers = timing.headers.get();
+        let reads = timing.reads.get();
         eprintln!(
-            "[perf] provider_round_ms={:.3} request_bytes={} ok={}",
-            start.elapsed().as_secs_f64() * 1000.0,
+            "\n[perf] provider_round_ms={:.3} request_bytes={} ok={}",
+            ms(elapsed),
             exchange.wire().len(),
             result.is_ok()
+        );
+        eprintln!(
+            "[perf] http_send_to_headers_ms={:.3} body_read_ms={:.3} emit_commit_display_ms={:.3} other_client_wall_ms={:.3} body_read_calls={} body_bytes={} text_deltas={deltas}",
+            ms(headers),
+            ms(reads),
+            ms(emit_time),
+            ms(elapsed.saturating_sub(headers + reads + emit_time)),
+            timing.calls.get(),
+            timing.bytes.get()
         );
         result
     }
@@ -1086,6 +1147,7 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
     let local_start = Cell::new(None::<Instant>);
     let manual_wait = Cell::new(std::time::Duration::ZERO);
     let mut rounds = 0u32;
+    let display = Cell::new(Duration::ZERO);
     let result = chatgpt_memory::run_turn(
         &mut runtime,
         (session, model, &prompt),
@@ -1125,13 +1187,19 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
                 Ok(allowed)
             },
             |text: &str| {
-                write!(out, "{}", text.escape_debug())?;
-                out.flush()
+                let started = Instant::now();
+                let result = (|| {
+                    write!(out, "{}", text.escape_debug())?;
+                    out.flush()
+                })();
+                display.set(display.get() + started.elapsed());
+                result
             },
         ),
     );
     let closed = runtime.close(session);
     let elapsed = active_start.elapsed();
+    eprintln!("[perf] terminal_display_total_ms={:.3}", ms(display.get()));
     eprintln!(
         "[perf] active_total_ms={:.3} excluding_tool_consent_ms={:.3} rounds={rounds} ok={}",
         elapsed.as_secs_f64() * 1000.0,
