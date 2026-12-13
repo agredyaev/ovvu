@@ -198,8 +198,25 @@ impl Catalog {
     /// colon-space, opaque arguments. This resolves metadata only.
     /// No argument-schema validation, permission grant or execution.
     pub fn resolve_action<'a>(&self, action: &'a str) -> Option<(usize, &'a str)> {
-        let (name, args) = action.split_once(": ")?;
-        Some((self.find(EntryKind::Tool, name)?, args))
+        let (i, _, args) = self.resolve_named_action(action)?;
+        Some((i, args))
+    }
+
+    // Only the first MAX_NAME + 1 bytes can contain a valid delimiter.
+    // Colon is ASCII and forbidden inside admitted names, so this boundary
+    // also preserves UTF-8 slicing and rejects every invalid prefix.
+    pub(crate) fn resolve_named_action<'a>(
+        &self,
+        action: &'a str,
+    ) -> Option<(usize, &'a str, &'a str)> {
+        let colon = action
+            .as_bytes()
+            .iter()
+            .take(MAX_NAME + 1)
+            .position(|&b| b == b':')?;
+        let (name, suffix) = action.split_at(colon);
+        let args = suffix.strip_prefix(": ")?;
+        Some((self.find(EntryKind::Tool, name)?, name, args))
     }
 }
 

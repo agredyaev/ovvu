@@ -807,12 +807,11 @@ fn call_params<'a>(
     if action.len() > MAX_MESSAGE || !valid_namespace(namespace) {
         return Err(invalid("invalid action or endpoint namespace"));
     }
-    let (index, arguments) = catalog
-        .resolve_action(action)
+    let (_, qualified, arguments) = catalog
+        .resolve_named_action(action)
         .ok_or_else(|| invalid("unknown tool"))?;
-    let (server, name) = catalog
-        .name(index)
-        .and_then(|n| n.split_once('.'))
+    let (server, name) = qualified
+        .split_once('.')
         .ok_or_else(|| invalid("unqualified tool"))?;
     if server != namespace || name.is_empty() {
         return Err(invalid("tool does not belong to endpoint"));
@@ -844,6 +843,106 @@ mod tests {
         )
         .unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn bounded_action_resolution_matches_previous_decoder() {
+        let mut catalog = Catalog::default();
+        for name in [
+            "local.echo",
+            "local.echo.more",
+            "local.",
+            ".echo",
+            "echo",
+            "other.echo",
+        ] {
+            catalog.add(EntryKind::Tool, name, "", "{}").unwrap();
+        }
+        catalog.add(EntryKind::Skill, "echo", "", "").unwrap();
+        catalog.add(EntryKind::Skill, "skill-only", "", "").unwrap();
+        let longest = format!("local.{}", "x".repeat(122));
+        catalog.add(EntryKind::Tool, &longest, "", "{}").unwrap();
+
+        // Independent pre-optimization resolution and call-parameter path.
+        fn old<'a>(c: &'a Catalog, namespace: &str, action: &'a str) -> io::Result<CallParams<'a>> {
+            if action.len() > MAX_MESSAGE || !valid_namespace(namespace) {
+                return Err(invalid("invalid action or endpoint namespace"));
+            }
+            let (index, arguments) = action
+                .split_once(": ")
+                .and_then(|(name, args)| Some((c.find(EntryKind::Tool, name)?, args)))
+                .ok_or_else(|| invalid("unknown tool"))?;
+            let (server, name) = c
+                .name(index)
+                .and_then(|n| n.split_once('.'))
+                .ok_or_else(|| invalid("unqualified tool"))?;
+            if server != namespace || name.is_empty() {
+                return Err(invalid("tool does not belong to endpoint"));
+            }
+            let arguments: &RawValue = parse(arguments.as_bytes())?;
+            if !object(arguments) {
+                return Err(invalid("tool arguments must be a JSON object"));
+            }
+            Ok(CallParams { name, arguments })
+        }
+        fn normalize(
+            r: io::Result<CallParams<'_>>,
+        ) -> Result<(String, String), (io::ErrorKind, String)> {
+            r.map(|p| (p.name.to_owned(), p.arguments.get().to_owned()))
+                .map_err(|e| (e.kind(), e.to_string()))
+        }
+        let mut names = [
+            "local.echo",
+            "local.echo.more",
+            "local.",
+            ".echo",
+            "echo",
+            "other.echo",
+            "skill-only",
+            "",
+            "LOCAL.echo",
+            "local.missing",
+            " local.echo",
+            "local.écho",
+            "local.echo:bad",
+            "local.echo:",
+            "local.echo\n",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        names.extend([
+            longest.clone(),
+            format!("{longest}x"),
+            "é".repeat(64),
+            "x".repeat(4096),
+        ]);
+        for name in &names {
+            for delimiter in [": ", ":", " : ", ":  ", "", ":: ", ":\t"] {
+                for args in ["{}", r#"{"x":"a: b","u":"é"}"#, "[]", "null", "{", "{}", ""] {
+                    let action = format!("{name}{delimiter}{args}");
+                    let expected = action.split_once(": ").and_then(|(name, args)| {
+                        Some((catalog.find(EntryKind::Tool, name)?, args))
+                    });
+                    assert_eq!(catalog.resolve_action(&action), expected, "{action:?}");
+                    for namespace in ["local", "other", "", "bad.dot"] {
+                        assert_eq!(
+                            normalize(call_params(&catalog, namespace, &action)),
+                            normalize(old(&catalog, namespace, &action)),
+                            "{namespace} {action:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for action in [
+            "x".repeat(MAX_MESSAGE + 1),
+            format!("{longest}: {{\"x\":\"{}\"}}", "x".repeat(MAX_MESSAGE - 200)),
+        ] {
+            assert_eq!(
+                normalize(call_params(&catalog, "local", &action)),
+                normalize(old(&catalog, "local", &action))
+            );
+        }
     }
 
     #[test]
@@ -1456,6 +1555,143 @@ mod discovery_probe {
                 after.0 - before.0,
                 after.1 - before.1,
                 101 * batch
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lookup_probe {
+    use super::*;
+    use crate::process::probe::snapshot;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "isolated release catalog lookup A/B"]
+    fn lookup_ab() {
+        for (rows, pos, mixed, long) in [
+            (1, 0, false, false),
+            (16, 0, false, false),
+            (16, 15, false, false),
+            (128, 127, false, false),
+            (1024, 1023, false, false),
+            (1024, 1024, false, false),
+            (1024, 1023, true, false),
+            (1024, 1024, true, false),
+            (1024, 1023, false, true),
+            (1024, 1024, false, true),
+        ] {
+            let name = |i| {
+                if mixed && i % 2 == 0 {
+                    format!("skill{i:04}")
+                } else if long {
+                    format!("local.{}.{i:04}", "x".repeat(90))
+                } else {
+                    format!("local.tool{i:04}")
+                }
+            };
+            let mut catalog = Catalog::default();
+            for i in 0..rows {
+                let kind = if mixed && i % 2 == 0 {
+                    EntryKind::Skill
+                } else {
+                    EntryKind::Tool
+                };
+                catalog
+                    .add_discovered(
+                        kind,
+                        &name(i),
+                        "",
+                        if kind == EntryKind::Tool { "{}" } else { "" },
+                    )
+                    .unwrap();
+            }
+            catalog.validate_discovered().unwrap();
+            let query = if pos == rows && mixed {
+                "local.missing".to_owned()
+            } else {
+                name(pos)
+            };
+            let action = format!("{query}: {{\"x\":1}}");
+            for mode in ["find", "call"] {
+                let op = || -> u64 {
+                    if mode == "find" {
+                        catalog
+                            .find(EntryKind::Tool, black_box(query.as_str()))
+                            .map_or(0, |i| i as u64 + 1)
+                    } else {
+                        call_params(black_box(&catalog), "local", black_box(action.as_str()))
+                            .map_or(0, |p| {
+                                black_box(p.arguments);
+                                p.name.len() as u64
+                            })
+                    }
+                };
+                let expected = if pos == rows {
+                    0
+                } else if mode == "find" {
+                    pos as u64 + 1
+                } else {
+                    query.len() as u64 - 6
+                };
+                assert_eq!(op(), expected);
+                let batch = if rows >= 128 && pos != 0 { 128 } else { 1024 };
+                let mut samples = [0u128; 101];
+                let before = snapshot();
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..batch {
+                        black_box(op());
+                    }
+                    *sample = start.elapsed().as_nanos() / batch;
+                }
+                let after = snapshot();
+                samples.sort_unstable();
+                println!(
+                    "case={mode}-{rows}-{pos}-{mixed}-{long} p50={} p95={} p99={} alloc={} bytes={} wire={expected:016x} ops={}",
+                    samples[50],
+                    samples[95],
+                    samples[99],
+                    after.0 - before.0,
+                    after.1 - before.1,
+                    101 * batch
+                );
+            }
+        }
+        let mut c = Catalog::default();
+        for i in 0..1024 {
+            c.add_discovered(EntryKind::Tool, &format!("other.tool{i:04}"), "", "{}")
+                .unwrap();
+        }
+        let action = "other.tool1023: {}";
+        let long = "x".repeat(4096);
+        for (case, input) in [
+            ("wrong-namespace", action),
+            ("invalid-separator", "other.tool1023:{}"),
+            ("long-no-separator", long.as_str()),
+        ] {
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..128 {
+                    let e = call_params(black_box(&c), "local", black_box(input))
+                        .err()
+                        .unwrap();
+                    black_box(e);
+                }
+                *sample = start.elapsed().as_nanos() / 128;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case={case} p50={} p95={} p99={} alloc={} bytes={} wire=0 ops={}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                101 * 128
             );
         }
     }
