@@ -45,6 +45,7 @@ struct View {
     editor: Editor,
     shell: Shell,
     history: u64,
+    cursor: ovvu::transcript::HistoryCursor,
     model: Option<std::sync::Arc<str>>,
     effort: ovvu::chatgpt_plan::Effort,
 }
@@ -171,6 +172,15 @@ impl View {
         Ok(())
     }
     fn scroll(&mut self, runtime: &mut Runtime, session: SessionId, key: Key) -> io::Result<bool> {
+        self.scroll_mode::<true>(runtime, session, key)
+    }
+
+    fn scroll_mode<const CURSOR: bool>(
+        &mut self,
+        runtime: &mut Runtime,
+        session: SessionId,
+        key: Key,
+    ) -> io::Result<bool> {
         let region = conversation_region(&self.screen, self.shell.detail);
         let page = (region.1 - region.0) as u64;
         let (up, step) = match key {
@@ -195,7 +205,80 @@ impl View {
         if up && anchor == 1 {
             return Ok(false);
         }
-        if anchor != 0 {
+        if CURSOR {
+            let first = if anchor == 0 {
+                // Initial count establishes an absolute anchor. Retain at most
+                // two operation-local candidates, spaced by four viewports.
+                let mut count = HistoryPage::new_region(&mut self.screen, region, u64::MAX);
+                let mut previous = ovvu::transcript::HistoryCursor::default();
+                let mut current = previous;
+                runtime.visit(session, |event| {
+                    if count.rows() >= current.row.saturating_add(page * 4) {
+                        previous = current;
+                        current = count.checkpoint(event.sequence);
+                    }
+                    count.push_detail(event.kind, event.text, self.shell.detail);
+                    Ok(())
+                })?;
+                count.finish(self.shell.detail);
+                let latest = count.rows().saturating_sub(page) + 1;
+                let first = latest.saturating_sub(step).max(1);
+                if first == latest {
+                    self.history = 0;
+                    self.replay(runtime, session)?;
+                    return Ok(true);
+                }
+                self.cursor = if current.row < first {
+                    current
+                } else if previous.row < first {
+                    previous
+                } else {
+                    Default::default()
+                };
+                first
+            } else if up {
+                anchor.saturating_sub(step).max(1)
+            } else {
+                anchor.saturating_add(step)
+            };
+            // Absolute anchors remain stable across appends. A checkpoint
+            // never substitutes for validating the physical journal.
+            if self.cursor.row >= first {
+                self.cursor = Default::default();
+            }
+            self.screen.clear();
+            editor_header(&mut self.screen, runtime, session, &self.shell);
+            if self.shell.detail == Detail::Full {
+                composer::divider(&mut self.screen, "");
+            }
+            let mut projection = HistoryPage::new_region(&mut self.screen, region, first);
+            projection.resume(self.cursor);
+            let mut next = self.cursor;
+            let target = first.saturating_sub(page * 4);
+            runtime.visit(session, |event| {
+                if event.sequence < self.cursor.sequence {
+                    return Ok(());
+                }
+                // On an upward move, the existing absolute anchor proves
+                // that the requested page is before the live tail.
+                if up && projection.rows() >= first.saturating_add(page) {
+                    return Ok(());
+                }
+                if projection.rows() > next.row && projection.rows() < target {
+                    next = projection.checkpoint(event.sequence);
+                }
+                projection.push_detail(event.kind, event.text, self.shell.detail);
+                Ok(())
+            })?;
+            projection.finish(self.shell.detail);
+            self.cursor = next;
+            if !up && first > projection.rows().saturating_sub(page) {
+                self.history = 0;
+                self.replay(runtime, session)?;
+            } else {
+                self.history = first;
+            }
+        } else if anchor != 0 {
             // An absolute pinned anchor already identifies the page.
             // Count while painting; only a return to the tail needs replay.
             let first = if up {
@@ -643,6 +726,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
             ..Default::default()
         },
         history: 0,
+        cursor: Default::default(),
         model,
         effort: Default::default(),
     };
@@ -955,6 +1039,7 @@ mod tests {
                 ..Default::default()
             },
             history: 0,
+            cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
             effort: Default::default(),
         };
@@ -982,6 +1067,7 @@ mod tests {
                 ..Default::default()
             },
             history: 0,
+            cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
             effort: ovvu::chatgpt_plan::Effort::High,
         };
@@ -1015,6 +1101,7 @@ mod tests {
                 ..Default::default()
             },
             history: 0,
+            cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
             effort: Default::default(),
         };
@@ -1178,6 +1265,7 @@ mod tests {
                 ..Default::default()
             },
             history: 0,
+            cursor: Default::default(),
             model: None,
             effort: Default::default(),
         };
@@ -1228,6 +1316,7 @@ mod tests {
                 ..Default::default()
             },
             history: 0,
+            cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
             effort: ovvu::chatgpt_plan::Effort::High,
         };
@@ -1476,6 +1565,132 @@ mod tests {
             times[1][14]
         );
         assert_eq!(fs::read(&tmp.0).unwrap(), original);
+    }
+
+    fn navigation_view(
+        path: &Path,
+        detail: Detail,
+        size: (usize, usize),
+    ) -> (Runtime, SessionId, View) {
+        let mut r = Runtime::default();
+        let mut v = View {
+            screen: Screen::new(size.0, size.1).unwrap(),
+            transcript: Transcript::default(),
+            editor: Editor::default(),
+            shell: Shell {
+                detail,
+                ..Default::default()
+            },
+            history: 0,
+            cursor: Default::default(),
+            model: Some("gpt-6-luna".into()),
+            effort: Default::default(),
+        };
+        let id = v.open_history(&mut r, path).unwrap();
+        (r, id, v)
+    }
+
+    type NavigationFrames = Vec<(bool, u64, Vec<u8>)>;
+
+    fn navigation_run<const CURSOR: bool>(
+        path: &Path,
+        detail: Detail,
+        size: (usize, usize),
+        keys: &[Key],
+    ) -> (NavigationFrames, Vec<u128>) {
+        let (mut r, id, mut v) = navigation_view(path, detail, size);
+        let phase = r.phase(id).unwrap();
+        let mut wire = Vec::new();
+        v.draw(phase, None, &mut wire).unwrap();
+        let mut results = Vec::new();
+        let mut times = Vec::new();
+        for &key in keys {
+            wire.clear();
+            let start = std::time::Instant::now();
+            let moved = v.scroll_mode::<CURSOR>(&mut r, id, key).unwrap();
+            v.draw(phase, None, &mut wire).unwrap();
+            times.push(start.elapsed().as_nanos());
+            results.push((moved, v.history, wire.clone()));
+        }
+        r.close(id).unwrap();
+        (results, times)
+    }
+
+    #[test]
+    fn cursor_navigation_matches_absolute_projection() {
+        for case in 0..6 {
+            let tmp = Temp::new();
+            tail_fixture(&tmp.0, case, 12, 8, false);
+            let mut keys = vec![Key::PageUp; 12];
+            keys.extend([
+                Key::WheelDown,
+                Key::WheelUp,
+                Key::PageDown,
+                Key::Latest,
+                Key::PageUp,
+            ]);
+            keys.extend([Key::PageDown; 4]);
+            for detail in [Detail::Compact, Detail::Full] {
+                for size in [(40, 8), (120, 40), (240, 80)] {
+                    assert_eq!(
+                        navigation_run::<false>(&tmp.0, detail, size, &keys).0,
+                        navigation_run::<true>(&tmp.0, detail, size, &keys).0,
+                        "case={case},size={size:?}"
+                    );
+                }
+            }
+        }
+        // Exercise boundary crossing with small turns and reaching the top.
+        let tmp = Temp::new();
+        tail_fixture(&tmp.0, 5, 4, 1, false);
+        let mut keys = vec![Key::PageUp; 100];
+        keys.extend([Key::PageDown; 100]);
+        assert_eq!(
+            navigation_run::<false>(&tmp.0, Detail::Compact, (80, 24), &keys).0,
+            navigation_run::<true>(&tmp.0, Detail::Compact, (80, 24), &keys).0
+        );
+    }
+
+    #[test]
+    #[ignore = "matched absolute history navigation, one reusable parser cursor"]
+    fn history_cursor_ab() {
+        let keys = [
+            Key::PageUp,
+            Key::PageUp,
+            Key::PageUp,
+            Key::WheelUp,
+            Key::WheelDown,
+            Key::PageDown,
+            Key::PageUp,
+            Key::Latest,
+        ];
+        for case in [0, 1, 2, 3, 4] {
+            let tmp = Temp::new();
+            tail_fixture(&tmp.0, case, 128, 12, false);
+            let bytes = fs::metadata(&tmp.0).unwrap().len();
+            for round in 0..10 {
+                let mut reference = None;
+                for arm in [round % 2, 1 - round % 2] {
+                    let (result, times) = if arm == 0 {
+                        navigation_run::<false>(&tmp.0, Detail::Compact, (120, 40), &keys)
+                    } else {
+                        navigation_run::<true>(&tmp.0, Detail::Compact, (120, 40), &keys)
+                    };
+                    if let Some(a) = reference.take() {
+                        assert_eq!(a, result)
+                    } else {
+                        reference = Some(result);
+                    }
+                    println!(
+                        "cursor-ab case={case} bytes={bytes} round={round} arm={arm} first_ns={} pinned_ns={} latest_ns={} total_ns={}",
+                        times[0],
+                        times[1..7].iter().sum::<u128>(),
+                        times[7],
+                        times.iter().sum::<u128>()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1970,6 +2185,7 @@ fn offline_startup_frame_matches_native_key_oracle() {
             ..Default::default()
         },
         history: 0,
+        cursor: Default::default(),
         model: None,
         effort: Default::default(),
     };

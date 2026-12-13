@@ -84,6 +84,7 @@ pub enum Detail {
     Compact,
 }
 
+#[derive(Clone, Copy)]
 pub struct Transcript {
     row: u8,
     col: u8,
@@ -263,6 +264,14 @@ fn check_region(screen: &Screen, top: usize, bottom: usize, left: usize, edge: u
 /// A transient row-window projection. One-based first row, or u64::MAX
 /// for a count-only pass. Does not scroll or retain rows outside the window.
 /// The caller clears the desired region before a painting pass.
+/// One parser checkpoint, not an index or a copy of projected history.
+#[derive(Clone, Copy, Default)]
+pub struct HistoryCursor {
+    pub sequence: u64,
+    pub row: u64,
+    transcript: Transcript,
+}
+
 pub struct HistoryPage<'a> {
     transcript: Transcript,
     window: Window<'a>,
@@ -293,6 +302,22 @@ impl<'a> HistoryPage<'a> {
                 row: 0,
             },
         }
+    }
+
+    pub fn checkpoint(&self, sequence: u64) -> HistoryCursor {
+        HistoryCursor {
+            sequence,
+            row: self.window.row,
+            transcript: self.transcript,
+        }
+    }
+
+    /// The caller must start strictly after the checkpoint row because
+    /// its existing cells are not retained, and use the same geometry/detail.
+    pub fn resume(&mut self, cursor: HistoryCursor) {
+        assert!(self.window.first > cursor.row);
+        self.window.row = cursor.row;
+        self.transcript = cursor.transcript;
     }
 
     pub fn push(&mut self, kind: Kind, text: &str) {
