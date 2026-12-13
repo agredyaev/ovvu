@@ -268,13 +268,23 @@ fn completed(raw: &RawValue, emitted: bool) -> io::Result<Round> {
 
 /// Only a successful terminal response can admit a tool request. Partial
 /// argument deltas do not execute. Transport errors stop without retry.
-pub(super) fn stream(
+#[cfg(test)]
+fn stream(reader: impl BufRead, emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<Round> {
+    stream_observed(reader, emit, || {})
+}
+
+pub(super) fn stream_observed(
     reader: impl BufRead,
     mut emit: impl FnMut(&str) -> io::Result<()>,
+    first_event: impl FnOnce(),
 ) -> io::Result<Round> {
+    let mut first_event = Some(first_event);
     let mut result = None;
     let mut emitted = false;
     crate::sse::read(reader, |frame| {
+        if let Some(first) = first_event.take() {
+            first();
+        }
         let e: Event<'_> =
             serde_json::from_slice(frame).map_err(|_| invalid("invalid memory SSE event"))?;
         match e.kind {

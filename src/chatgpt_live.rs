@@ -915,10 +915,47 @@ impl<'a> Connection<'a> {
         exchange: &crate::chatgpt_memory::Exchange,
         emit: &mut dyn FnMut(&str) -> io::Result<()>,
     ) -> io::Result<crate::chatgpt_memory::Round> {
+        use std::time::Instant;
+        let renew = Instant::now();
         self.renew()?;
-        self.send_with(exchange.wire(), |reader| {
-            crate::chatgpt_memory::stream(reader, emit)
-        })
+        eprintln!(
+            "[perf] credential_check_ms={:.3}",
+            renew.elapsed().as_secs_f64() * 1000.0
+        );
+        let start = Instant::now();
+        let mut first_text = true;
+        let result = self.send_with(exchange.wire(), |reader| {
+            eprintln!(
+                "[perf] response_ready_ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            crate::chatgpt_memory::stream_observed(
+                reader,
+                |text| {
+                    if first_text {
+                        first_text = false;
+                        eprintln!(
+                            "[perf] first_text_ms={:.3}",
+                            start.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    emit(text)
+                },
+                || {
+                    eprintln!(
+                        "[perf] first_sse_event_ms={:.3}",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                },
+            )
+        });
+        eprintln!(
+            "[perf] provider_round_ms={:.3} request_bytes={} ok={}",
+            start.elapsed().as_secs_f64() * 1000.0,
+            exchange.wire().len(),
+            result.is_ok()
+        );
+        result
     }
 }
 
@@ -970,7 +1007,7 @@ pub fn test(dir: &Path, model: &str) -> io::Result<()> {
 /// The user may grant a bounded read-only scope for this turn or require each call's consent.
 pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> io::Result<()> {
     use crate::{chatgpt_memory, memory::Scope, runtime::Runtime};
-    use std::io::IsTerminal;
+    use std::{cell::Cell, io::IsTerminal, time::Instant};
 
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
         return Err(error(
@@ -991,7 +1028,12 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
         }
         Ok(line)
     }
+    let scope_start = Instant::now();
     let scope = Scope::open(root)?;
+    eprintln!(
+        "[perf] scope_open_ms={:.3}",
+        scope_start.elapsed().as_secs_f64() * 1000.0
+    );
     eprintln!(
         "Memory scope: {:?}; destination: ChatGPT profile {:?}, model {:?}",
         root, profile, model
@@ -1002,7 +1044,12 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
     eprint!("Prompt: ");
     io::stderr().flush()?;
     let mut input = io::stdin().lock();
+    let input_start = Instant::now();
     let prompt = line(&mut input, chatgpt_memory::MAX_PROMPT)?;
+    eprintln!(
+        "[perf] prompt_input_ms={:.3}",
+        input_start.elapsed().as_secs_f64() * 1000.0
+    );
     if prompt.trim().is_empty() {
         return Err(error("empty memory prompt"));
     }
@@ -1012,26 +1059,53 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
     );
     eprint!("Type yes to grant this turn, ask to approve each call, anything else to cancel: ");
     io::stderr().flush()?;
+    let consent_start = Instant::now();
     let grant = match line(&mut input, 32)?.as_str() {
         "yes" => true,
         "ask" => false,
         _ => return Err(error("memory scope not authorized")),
     };
+    eprintln!(
+        "[perf] consent_input_ms={:.3}",
+        consent_start.elapsed().as_secs_f64() * 1000.0
+    );
+    let active_start = Instant::now();
     let mut connection = Connection::open(profile, model)?;
+    eprintln!(
+        "[perf] connection_open_ms={:.3}",
+        active_start.elapsed().as_secs_f64() * 1000.0
+    );
+    let journal_start = Instant::now();
     let mut runtime = Runtime::default();
     let session = runtime.create(journal)?;
+    eprintln!(
+        "[perf] journal_create_ms={:.3}",
+        journal_start.elapsed().as_secs_f64() * 1000.0
+    );
     let mut out = io::stdout().lock();
+    let local_start = Cell::new(None::<Instant>);
+    let manual_wait = Cell::new(std::time::Duration::ZERO);
+    let mut rounds = 0u32;
     let result = chatgpt_memory::run_turn(
         &mut runtime,
         (session, model, &prompt),
         &scope,
         (
             |exchange: &chatgpt_memory::Exchange, emit: &mut dyn FnMut(&str) -> io::Result<()>| {
+                if let Some(start) = local_start.take() {
+                    eprintln!(
+                        "[perf] local_tool_transaction_ms={:.3}",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                rounds += 1;
+                eprintln!("[perf] round={rounds}");
                 connection.memory_round(exchange, emit)
             },
             |shown: &str| {
                 eprintln!("\nMemory request: {:?}", shown);
                 if grant {
+                    local_start.set(Some(Instant::now()));
                     return Ok(true);
                 }
                 eprintln!(
@@ -1039,7 +1113,16 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
                 );
                 eprint!("Type yes to approve, anything else to deny: ");
                 io::stderr().flush()?;
-                Ok(line(&mut input, 32)? == "yes")
+                let start = Instant::now();
+                let allowed = line(&mut input, 32)? == "yes";
+                let waited = start.elapsed();
+                manual_wait.set(manual_wait.get() + waited);
+                eprintln!(
+                    "[perf] tool_consent_input_ms={:.3}",
+                    waited.as_secs_f64() * 1000.0
+                );
+                local_start.set(Some(Instant::now()));
+                Ok(allowed)
             },
             |text: &str| {
                 write!(out, "{}", text.escape_debug())?;
@@ -1048,6 +1131,13 @@ pub fn memory_test(journal: &Path, profile: &Path, model: &str, root: &Path) -> 
         ),
     );
     let closed = runtime.close(session);
+    let elapsed = active_start.elapsed();
+    eprintln!(
+        "[perf] active_total_ms={:.3} excluding_tool_consent_ms={:.3} rounds={rounds} ok={}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.saturating_sub(manual_wait.get()).as_secs_f64() * 1000.0,
+        result.is_ok() && closed.is_ok()
+    );
     result?;
     closed?;
     writeln!(out, "\nCompleted")?;
