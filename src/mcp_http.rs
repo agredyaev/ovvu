@@ -2,7 +2,7 @@
 //! No external URLs, redirects, proxy, credentials, or automatic call retries.
 use crate::{
     catalog::Catalog,
-    mcp::{MAX_MESSAGE, PROTOCOL_VERSION, Rpc},
+    mcp::{MAX_MESSAGE, PROTOCOL_VERSION, ResultSpan, Rpc, response_span, sse_response_span},
 };
 use serde::Deserialize;
 use std::{
@@ -72,37 +72,51 @@ impl LoopbackHttp {
         catalog: &mut Catalog,
         namespace: &str,
     ) -> io::Result<usize> {
-        rpc.discover(catalog, namespace, |request, response| {
-            self.exchange_routed(request, response, Routing::list())
+        rpc.discover_decoded(catalog, namespace, |id, request, response| {
+            self.exchange_routed(request, response, Routing::list(), |frame, sse| {
+                if sse {
+                    decoded_sse_frame(id, frame)
+                } else {
+                    response_span(id, frame).map(Some)
+                }
+            })
         })
     }
 
     /// Raw-byte callers still require independent routing validation.
     pub fn exchange(&self, request: &[u8], response: &mut Vec<u8>) -> io::Result<()> {
         let route = decode_routing(request).inspect_err(|_| response.clear())?;
-        self.exchange_routed(request, response, route)
+        self.exchange_routed(request, response, route, |frame, sse| {
+            if sse {
+                raw_sse_frame(frame)
+            } else {
+                Ok(Some(()))
+            }
+        })
     }
 
-    fn exchange_routed(
+    fn exchange_routed<T>(
         &self,
         request: &[u8],
         response: &mut Vec<u8>,
         route: Routing<'_>,
-    ) -> io::Result<()> {
+        classify: impl FnMut(&[u8], bool) -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
         response.clear();
-        let result = self.exchange_inner(request, response, route);
+        let result = self.exchange_inner(request, response, route, classify);
         if result.is_err() {
             response.clear();
         }
         result
     }
 
-    fn exchange_inner(
+    fn exchange_inner<T>(
         &self,
         request: &[u8],
         response: &mut Vec<u8>,
         route: Routing<'_>,
-    ) -> io::Result<()> {
+        mut classify: impl FnMut(&[u8], bool) -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
         if request.len() > MAX_MESSAGE {
             return Err(invalid("oversized request"));
         }
@@ -155,9 +169,11 @@ impl LoopbackHttp {
             if response.len() > MAX_MESSAGE {
                 return Err(invalid("HTTP response exceeds budget"));
             }
-            Ok(())
+            classify(response, false)?.ok_or_else(|| invalid("missing JSON response"))
         } else {
-            read_sse(BufReader::new(reader), response)
+            read_sse_frames(BufReader::new(reader), response, |frame| {
+                classify(frame, true)
+            })
         }
     }
 }
@@ -171,9 +187,38 @@ struct Message<'a> {
     id: Option<&'a serde_json::value::RawValue>,
 }
 
-// Only request-scoped notifications and one final response are supported.
-// Return the raw response event, leaving exact ID/envelope checks to Rpc.
-fn read_sse(mut reader: impl BufRead, output: &mut Vec<u8>) -> io::Result<()> {
+fn raw_sse_frame(frame: &[u8]) -> io::Result<Option<()>> {
+    let m: Message<'_> =
+        serde_json::from_slice(frame).map_err(|_| invalid("invalid SSE JSON-RPC message"))?;
+    if m.jsonrpc != "2.0" {
+        return Err(invalid("invalid SSE protocol"));
+    }
+    match (m.method, m.id) {
+        (None, Some(_)) => Ok(Some(())),
+        (Some(method), None) if method.starts_with("notifications/") => Ok(None),
+        _ => Err(invalid("unsupported SSE message direction")),
+    }
+}
+
+fn decoded_sse_frame(id: u64, frame: &[u8]) -> io::Result<Option<ResultSpan>> {
+    // Common object frames (including notifications) are classified and
+    // validated once. Preserve the raw boundary's legacy rejection and
+    // sequence/ignored-value behavior on the exceptional path.
+    if let Ok(decoded) = sse_response_span(id, frame) {
+        return Ok(decoded);
+    }
+    match raw_sse_frame(frame)? {
+        None => Ok(None),
+        Some(()) => response_span(id, frame).map(Some),
+    }
+}
+
+// One framing implementation for both raw and internally decoded responses.
+fn read_sse_frames<T>(
+    mut reader: impl BufRead,
+    output: &mut Vec<u8>,
+    mut classify: impl FnMut(&[u8]) -> io::Result<Option<T>>,
+) -> io::Result<T> {
     let mut line = Vec::new();
     let mut total = 0usize;
     loop {
@@ -200,16 +245,10 @@ fn read_sse(mut reader: impl BufRead, output: &mut Vec<u8>) -> io::Result<()> {
                 continue;
             }
             output.pop(); // SSE joins data lines with LF, removes final LF.
-            let m: Message<'_> = serde_json::from_slice(output)
-                .map_err(|_| invalid("invalid SSE JSON-RPC message"))?;
-            if m.jsonrpc != "2.0" {
-                return Err(invalid("invalid SSE protocol"));
+            if let Some(result) = classify(output)? {
+                return Ok(result);
             }
-            match (m.method, m.id) {
-                (None, Some(_)) => return Ok(()),
-                (Some(method), None) if method.starts_with("notifications/") => output.clear(),
-                _ => return Err(invalid("unsupported SSE message direction")),
-            }
+            output.clear();
             continue;
         }
         if line.starts_with(b":") {
@@ -227,9 +266,223 @@ fn read_sse(mut reader: impl BufRead, output: &mut Vec<u8>) -> io::Result<()> {
 }
 
 #[cfg(test)]
+fn read_sse(reader: impl BufRead, output: &mut Vec<u8>) -> io::Result<()> {
+    read_sse_frames(reader, output, raw_sse_frame)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{io::Cursor, io::Write, net::TcpListener, thread};
+
+    // Independent old direction decoder + strict response decoder remain
+    // the oracle. Compare accepted direction, exact raw result span and
+    // rejection diagnostics for reordered/duplicate/invalid fields.
+    #[test]
+    fn decoded_sse_object_matches_raw_boundary() {
+        fn compare(frame: &[u8]) {
+            let expected = raw_sse_frame(frame).and_then(|kind| match kind {
+                Some(()) => response_span(1, frame).map(Some),
+                None => Ok(None),
+            });
+            let actual = decoded_sse_frame(1, frame);
+            let normalize =
+                |r: io::Result<Option<ResultSpan>>| r.map_err(|e| (e.kind(), e.to_string()));
+            assert_eq!(
+                normalize(actual),
+                normalize(expected),
+                "{:?}",
+                String::from_utf8_lossy(frame)
+            );
+        }
+
+        fn permute(fields: &mut [&str], i: usize, n: &mut usize) {
+            if i == fields.len() {
+                let frame = format!("{{{}}}", fields.join(","));
+                compare(frame.as_bytes());
+                *n += 1;
+            } else {
+                for j in i..fields.len() {
+                    fields.swap(i, j);
+                    permute(fields, i + 1, n);
+                    fields.swap(i, j);
+                }
+            }
+        }
+
+        let mut n = 0;
+        for mut fields in [
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""result":{"tools":[]}"#,
+            ],
+            vec![r#""jsonrpc":"2.0""#, r#""id":1"#, r#""result":null"#],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""error":{"code":-1,"message":"remote"}"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""result":null"#,
+                r#""error":{"code":1,"message":"remote"}"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""result":{}"#,
+                r#""other":null"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""result":{}"#,
+                r#""method":null"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""result":{}"#,
+                r#""result":null"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""result":{}"#,
+                r#""id":2"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""id":1"#,
+                r#""result":{}"#,
+                r#""jsonrpc":"1.0""#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""method":"notifications/progress""#,
+                r#""params":{"progress":1}"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""method":"notifications/progress""#,
+                r#""id":null"#,
+                r#""params":{"progress":1}"#,
+                r#""result":null"#,
+                r#""result":{}"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""method":"notifications/progress""#,
+                r#""id":1"#,
+                r#""params":{}"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""method":"notifications/progress""#,
+                r#""id":null"#,
+                r#""method":"notifications/other""#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""method":"notifications/progress""#,
+                r#""id":null"#,
+                r#""id":1"#,
+            ],
+            vec![
+                r#""jsonrpc":"2.0""#,
+                r#""method":"sampling/createMessage""#,
+                r#""id":null"#,
+            ],
+            vec![
+                r#""\u006asonrpc":"2.0""#,
+                r#""\u0069d":1"#,
+                r#""\u0072esult": {"tools":[]}"#,
+            ],
+        ] {
+            permute(&mut fields, 0, &mut n);
+        }
+        assert!(n > 900);
+
+        for frame in [
+            br#"{"jsonrpc":"2.0","id":null,"result":{}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":"1","result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":1.0,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":-1,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":18446744073709551616,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":true,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":null}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":"1","message":"x"}}"#,
+            br#"{"jsonrpc":"2\u002e0","id":1,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","method":"notifications\u002fprogress"}"#,
+            br#"{"jsonrpc":"2.0","id":1}"#,
+            br#"{"id":1,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":{}} trailing"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":{]"#,
+            br#"["2.0","notifications/progress",null]"#,
+            br#"["2.0",null,1,{}]"#,
+            br#"["2.0",1,{},null]"#,
+            br#"null"#,
+            br#"{}"#,
+            b" \t\r\n{\"id\":1,\"result\": {\"tools\":[]},\"jsonrpc\":\"2.0\"}\n",
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":\"\xff\"}",
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"result\":\"\xff\"}",
+        ] {
+            compare(frame);
+        }
+    }
+
+    #[test]
+    fn decoded_sse_discovery_preserves_late_page_rollback() {
+        use crate::catalog::EntryKind;
+        for last in [
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"new2","inputSchema":{}}]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"new2","inputSchema":{}},{"name":"bad","inputSchema":[]}]}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]},"method":null}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]},"result":null}"#,
+        ] {
+            for decoded in [false, true] {
+                let mut rpc = Rpc::default();
+                let mut catalog = Catalog::default();
+                catalog
+                    .add(EntryKind::Tool, "local.keep", "", "{}")
+                    .unwrap();
+                let mut page = 0;
+                let mut body = || {
+                    page += 1;
+                    if page == 1 {
+                        b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"id\":null}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,\"result\":{\"tools\":[{\"name\":\"new1\",\"inputSchema\":{}}],\"nextCursor\":\"next\"}}\r\n\r\n".to_vec()
+                    } else {
+                        format!("data: {last}\n\n").into_bytes()
+                    }
+                };
+                let result = if decoded {
+                    rpc.discover_decoded(&mut catalog, "local", |id, _, response| {
+                        read_sse_frames(Cursor::new(body()), response, |frame| {
+                            decoded_sse_frame(id, frame)
+                        })
+                    })
+                } else {
+                    rpc.discover(&mut catalog, "local", |_, response| {
+                        read_sse(Cursor::new(body()), response)
+                    })
+                };
+                assert_eq!(page, 2);
+                if last.contains(r#""name":"new2","inputSchema":{}}]}}"#) {
+                    assert_eq!(result.unwrap(), 2);
+                    assert_eq!(catalog.name(2), Some("local.new2"));
+                } else {
+                    assert!(result.is_err(), "{last}");
+                    assert_eq!(catalog.len(), 1);
+                }
+                assert_eq!(catalog.name(0), Some("local.keep"));
+            }
+        }
+    }
 
     #[test]
     fn generated_discovery_route_matches_wire_for_every_page() {
@@ -305,7 +558,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
-            for i in 1..=2 {
+            for i in 1..=3 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
@@ -343,12 +596,20 @@ mod tests {
                 );
                 let (mime, body) = if i == 1 {
                     assert!(lower.contains("mcp-method: tools/list\r\n"));
-                    ("application/json", r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}"#.to_owned())
+                    (
+                        "application/json",
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"nextCursor":"next"}}"#
+                            .to_owned(),
+                    )
+                } else if i == 2 {
+                    assert!(lower.contains("mcp-method: tools/list\r\n"));
+                    assert_eq!(req["params"]["cursor"], "next");
+                    ("text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\r\n\r\ndata: {\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]},\r\ndata: \"id\":2,\"jsonrpc\":\"2.0\"}\r\n\r\n".to_owned())
                 } else {
                     assert!(lower.contains("mcp-method: tools/call\r\n"));
                     assert!(lower.contains("mcp-name: echo\r\n"));
                     assert_eq!(req["params"]["arguments"]["text"], "hello");
-                    ("text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n\n".to_owned())
+                    ("text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n\n".to_owned())
                 };
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }
@@ -488,6 +749,109 @@ mod routing_probe {
                 after.0 - before.0,
                 after.1 - before.1,
                 digest(wire)
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod sse_probe {
+    use super::*;
+    use crate::process::probe::snapshot;
+    use std::{
+        hint::black_box,
+        io::{Cursor, Write as _},
+        time::Instant,
+    };
+
+    fn discover_frame(rpc: &mut Rpc, catalog: &mut Catalog, wire: &[u8]) -> io::Result<usize> {
+        rpc.discover_decoded(catalog, "local", |id, _, response| {
+            read_sse_frames(Cursor::new(wire), response, |frame| {
+                decoded_sse_frame(id, frame)
+            })
+        })
+    }
+
+    fn digest(catalog: &Catalog) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for i in 0..catalog.len() {
+            for s in [catalog.name(i), catalog.description(i), catalog.detail(i)] {
+                for b in s.unwrap().bytes().chain([0xff]) {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        h
+    }
+
+    #[test]
+    #[ignore = "isolated release SSE discovery A/B; no network"]
+    fn sse_ab() {
+        for (rows, schema, notifications) in [
+            (0, 0, 0),
+            (1, 16, 0),
+            (16, 64, 0),
+            (64, 4096, 0),
+            (16, 64, 1),
+            (16, 64, 16),
+            (16, 64, 128),
+        ] {
+            let mut wire = Vec::new();
+            for _ in 0..notifications {
+                wire.extend_from_slice(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n");
+            }
+            wire.extend_from_slice(b"data: {\"jsonrpc\":\"2.0\",\"id\":");
+            let id_at = wire.len();
+            wire.extend_from_slice(b"1000000001");
+            wire.extend_from_slice(b",\"result\":{\"tools\":[");
+            for i in 0..rows {
+                if i != 0 {
+                    wire.push(b',');
+                }
+                write!(wire, r#"{{"name":"tool{i:04}","description":"Example","inputSchema":{{"description":"{}"}}}}"#, "x".repeat(schema)).unwrap();
+            }
+            wire.extend_from_slice(b"]}}\n\n");
+            let mut rpc = Rpc::default();
+            rpc.advance_floor(1_000_000_000);
+            let mut catalog = Catalog::default();
+            let mut id = 1_000_000_001u64;
+            let mut op = |verify| {
+                write!(&mut wire[id_at..id_at + 10], "{id}").unwrap();
+                id += 1;
+                let n = discover_frame(&mut rpc, &mut catalog, black_box(&wire)).unwrap();
+                assert_eq!(n, rows);
+                let hash = if verify { digest(&catalog) } else { 0 };
+                black_box(&catalog);
+                catalog.truncate(0);
+                hash
+            };
+            let oracle = op(true);
+            let batch = if rows * schema > 65536 {
+                4
+            } else if notifications >= 16 {
+                16
+            } else {
+                64
+            };
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    op(false);
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case={rows}-{schema}-{notifications} p50={} p95={} p99={} alloc={} bytes={} wire={oracle:016x} ops={}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                101 * batch
             );
         }
     }

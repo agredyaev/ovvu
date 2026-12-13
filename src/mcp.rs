@@ -283,7 +283,10 @@ fn response_result(id: u64, bytes: &[u8]) -> io::Result<&RawValue> {
     if bytes.len() > MAX_MESSAGE {
         return Err(invalid("response exceeds wire budget"));
     }
-    let response: Response<'_> = parse(bytes)?;
+    validate_response(id, parse(bytes)?)
+}
+
+fn validate_response(id: u64, response: Response<'_>) -> io::Result<&RawValue> {
     if response.jsonrpc != "2.0" || response.id != id {
         return Err(invalid("mismatched JSON-RPC response"));
     }
@@ -296,6 +299,122 @@ fn response_result(id: u64, bytes: &[u8]) -> io::Result<&RawValue> {
         _ => Err(invalid("expected exactly one result or error")),
     }
 }
+/// The exact result range of a strictly validated response. It is local to
+/// the exchange owning these immutable wire bytes; no retained copy.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct ResultSpan(std::ops::Range<usize>);
+
+impl ResultSpan {
+    fn new(bytes: &[u8], result: &RawValue) -> Self {
+        let result = result.get();
+        let start = result.as_ptr().addr() - bytes.as_ptr().addr();
+        Self(start..start + result.len())
+    }
+}
+
+pub(crate) fn response_span(id: u64, bytes: &[u8]) -> io::Result<ResultSpan> {
+    Ok(ResultSpan::new(bytes, response_result(id, bytes)?))
+}
+
+// SSE may carry notifications as well as a strict response. Decode object
+// fields once. Only notification direction permits unknown fields; duplicate
+// response fields and an explicitly present method invalidate a response.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum SseField {
+    Jsonrpc,
+    Id,
+    Method,
+    Result,
+    Error,
+    #[serde(other)]
+    Ignore,
+}
+
+enum SseFrame<'a> {
+    Notification,
+    Response(Response<'a>),
+}
+struct SseFields;
+
+impl<'de> serde::de::Visitor<'de> for SseFields {
+    type Value = SseFrame<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON-RPC SSE object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::{Error, IgnoredAny};
+        let (mut version, mut id, mut method) = (None, None, None);
+        let (mut result, mut error) = (None, None);
+        let mut extra = false;
+        while let Some(field) = map.next_key()? {
+            match field {
+                SseField::Jsonrpc => {
+                    if version.is_some() {
+                        return Err(A::Error::duplicate_field("jsonrpc"));
+                    }
+                    version = Some(map.next_value::<&str>()?);
+                }
+                SseField::Id => {
+                    if id.is_some() {
+                        return Err(A::Error::duplicate_field("id"));
+                    }
+                    id = Some(map.next_value::<Option<u64>>()?);
+                }
+                SseField::Method => {
+                    if method.is_some() {
+                        return Err(A::Error::duplicate_field("method"));
+                    }
+                    method = Some(map.next_value::<Option<&str>>()?);
+                }
+                SseField::Result if result.is_none() => result = Some(map.next_value()?),
+                SseField::Error if error.is_none() => error = Some(map.next_value()?),
+                _ => {
+                    extra = true;
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        let jsonrpc = version.ok_or_else(|| A::Error::missing_field("jsonrpc"))?;
+        match (method.flatten(), id.flatten()) {
+            (Some(name), None) if jsonrpc == "2.0" && name.starts_with("notifications/") => {
+                Ok(SseFrame::Notification)
+            }
+            (None, Some(id)) if method.is_none() && !extra => Ok(SseFrame::Response(Response {
+                jsonrpc,
+                id,
+                result,
+                error,
+            })),
+            _ => Err(A::Error::custom(
+                "invalid SSE JSON-RPC direction or response fields",
+            )),
+        }
+    }
+}
+
+pub(crate) fn sse_response_span(id: u64, bytes: &[u8]) -> io::Result<Option<ResultSpan>> {
+    if bytes.len() > MAX_MESSAGE {
+        return Err(invalid("response exceeds wire budget"));
+    }
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let frame = decoder
+        .deserialize_map(SseFields)
+        .map_err(|_| invalid("invalid SSE JSON-RPC object"))?;
+    decoder
+        .end()
+        .map_err(|_| invalid("invalid SSE JSON-RPC object"))?;
+    match frame {
+        SseFrame::Notification => Ok(None),
+        SseFrame::Response(response) => Ok(Some(ResultSpan::new(
+            bytes,
+            validate_response(id, response)?,
+        ))),
+    }
+}
+
 // Decode directly into the exclusive discovery transaction. No row array
 // or extra scan of tools. Malformed envelope, element, or later page
 // rolls back every appended row before the caller can observe it.
@@ -401,6 +520,20 @@ impl Rpc {
         namespace: &str,
         mut exchange: impl FnMut(&[u8], &mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<usize> {
+        self.discover_decoded(catalog, namespace, |id, request, response| {
+            exchange(request, response)?;
+            response_span(id, response)
+        })
+    }
+
+    /// Internal transport may validate the envelope while classifying its
+    /// terminal frame. The span must refer to the current response buffer.
+    pub(crate) fn discover_decoded(
+        &mut self,
+        catalog: &mut Catalog,
+        namespace: &str,
+        mut exchange: impl FnMut(u64, &[u8], &mut Vec<u8>) -> io::Result<ResultSpan>,
+    ) -> io::Result<usize> {
         if !valid_namespace(namespace) {
             return Err(invalid("invalid endpoint namespace"));
         }
@@ -409,14 +542,18 @@ impl Rpc {
             let mut cursor = String::new();
             let mut qualified = String::new();
             for _ in 0..MAX_PAGES {
-                let result = self.exchange(
+                let id = self.encode(
                     "tools/list",
                     ListParams {
                         cursor: (!cursor.is_empty()).then_some(cursor.as_str()),
                     },
-                    &mut exchange,
                 )?;
-                let mut decoder = serde_json::Deserializer::from_str(result.get());
+                let span = exchange(id, &self.request, &mut self.response)?;
+                let result = self
+                    .response
+                    .get(span.0)
+                    .ok_or_else(|| invalid("invalid response result span"))?;
+                let mut decoder = serde_json::Deserializer::from_slice(result);
                 let next_cursor = decoder
                     .deserialize_struct(
                         "ListPage",
