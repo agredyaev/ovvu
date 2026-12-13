@@ -463,31 +463,61 @@ impl Screen {
         &mut self,
         out: &mut impl Write,
     ) -> io::Result<usize> {
+        self.draw_snapshot::<DIFF, MIXED, INLINE, true>(out)
+    }
+
+    fn draw_snapshot<const DIFF: bool, const MIXED: bool, const INLINE: bool, const ROWS: bool>(
+        &mut self,
+        out: &mut impl Write,
+    ) -> io::Result<usize> {
         let n = self.cells();
         // Preserve the first old glyph on the stack, invalidate before I/O
         // (including panic), and compare all other old glyphs in place.
         let first = self.glyphs[n];
         self.glyphs[n] = 0;
-        let count = self.emit::<DIFF, MIXED, INLINE>(out, first)?;
+        let (count, mut rows) = self.emit::<DIFF, MIXED, INLINE, ROWS>(out, first)?;
         if count != 0 {
-            self.glyphs.copy_within(..n, n);
-            if let Some(plane) = self.unicode.as_mut() {
-                plane.copy_within(..n, n);
+            if ROWS && first != 0 {
+                // Commit only after the entire ANSI frame has flushed.
+                // Coalesce consecutive rows without a retained dirty map.
+                while rows != 0 {
+                    let start = rows.trailing_zeros() as usize;
+                    let len = (rows >> start).trailing_ones() as usize;
+                    self.copy_snapshot_rows(start, start + len);
+                    rows &= !(((1u128 << len) - 1) << start);
+                }
+                // Row zero may not have changed. Restore the validity sentinel.
+                self.glyphs[n] = self.glyphs[0];
+            } else {
+                self.copy_snapshot_rows(0, self.size().1);
             }
-            let half = self.styles.len() / 2;
-            self.styles.copy_within(..half, half);
         } else {
             self.glyphs[n] = first;
         }
         Ok(count)
     }
 
-    fn emit<const DIFF: bool, const MIXED: bool, const INLINE: bool>(
+    fn copy_snapshot_rows(&mut self, top: usize, bottom: usize) {
+        let n = self.cells();
+        let stride = self.style_stride();
+        let start = top * self.width;
+        let end = bottom * self.width;
+        self.glyphs.copy_within(start..end, n + start);
+        if let Some(plane) = self.unicode.as_mut() {
+            plane.copy_within(start..end, n + start);
+        }
+        let half = self.styles.len() / 2;
+        self.styles
+            .copy_within(top * stride..bottom * stride, half + top * stride);
+    }
+
+    fn emit<const DIFF: bool, const MIXED: bool, const INLINE: bool, const ROWS: bool>(
         &self,
         out: &mut impl Write,
         first: u8,
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, u128)> {
         let (width, rows) = self.size();
+        let mut changed_rows = 0u128;
         let n = self.cells();
         let (glyphs, previous_glyphs) = self.glyphs.split_at(n);
         let stride = self.style_stride();
@@ -529,6 +559,9 @@ impl Screen {
                     == previous_styles[style_start..style_start + stride]
             {
                 continue;
+            }
+            if ROWS && first != 0 {
+                changed_rows |= 1u128 << row;
             }
             // Trim only default edges on a full redraw. Preserve internal
             // spaces and style runs; ED2 already paints the omitted edges.
@@ -659,7 +692,7 @@ impl Screen {
             out.write_all(b"\x1b[0m")?;
             out.flush()?;
         }
-        Ok(if first == 0 { n } else { count })
+        Ok((if first == 0 { n } else { count }, changed_rows))
     }
 
     fn emit_glyph(&self, out: &mut impl Write, index: usize, code: u8) -> io::Result<()> {
@@ -714,6 +747,175 @@ mod tests {
                 if i.is_multiple_of(2) { 'Ж' } else { 'Я' },
                 Style::Normal,
             );
+        }
+    }
+
+    fn snapshot_draw<const ROWS: bool>(r: &mut Screen, out: &mut impl Write) -> io::Result<usize> {
+        if r.unicode.is_none() {
+            r.draw_snapshot::<true, false, true, ROWS>(out)
+        } else {
+            r.draw_snapshot::<true, true, true, ROWS>(out)
+        }
+    }
+
+    fn snapshot_fixture(w: usize, h: usize, unicode: bool) -> Screen {
+        let mut r = Screen::new(w, h).unwrap();
+        for row in 0..h {
+            r.put_span(row, 0, &[b'x'; MAX_WIDTH][..w], Style::Normal);
+            if unicode {
+                r.put_char(row, 3, 'Ж', Style::Normal);
+            }
+            r.put_char(row, 5, '↑', Style::Muted);
+        }
+        r
+    }
+
+    fn snapshot_edit(r: &mut Screen, case: usize, i: usize, unicode: bool) {
+        let (w, h) = r.size();
+        let b = if i.is_multiple_of(2) { b'a' } else { b'b' };
+        let c = if i.is_multiple_of(2) { 'Ж' } else { 'Я' };
+        match case {
+            0 => {}
+            1 => {
+                r.put_ascii(h - 2, w - 2, b, Style::Muted);
+                if unicode {
+                    r.put_char(h - 2, 3, c, Style::Normal);
+                }
+            }
+            2 => {
+                for row in [0, h / 2, h - 1] {
+                    r.put_ascii(row, w - 2, b, Style::Muted);
+                    if unicode {
+                        r.put_char(row, 3, c, Style::Normal);
+                    }
+                }
+            }
+            3 => {
+                for row in h / 3..2 * h / 3 {
+                    r.put_span(row, 0, &[b; MAX_WIDTH][..w], Style::Normal);
+                    if unicode {
+                        r.put_char(row, 3, c, Style::Normal);
+                    }
+                }
+            }
+            _ => {
+                for row in 0..h {
+                    r.put_span(row, 0, &[b; MAX_WIDTH][..w], Style::Normal);
+                    if unicode {
+                        r.put_char(row, 3, c, Style::Normal);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_snapshot_matches_full_copy_and_recovers_after_io_failure() {
+        struct Fail(bool);
+        impl Write for Fail {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.0 {
+                    Ok(b.len())
+                } else {
+                    Err(io::Error::other("write fault"))
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush fault"))
+            }
+        }
+        for (w, h) in [(12, 3), (39, 7), (119, 39), (120, 40), (240, 80)] {
+            for unicode in [false, true] {
+                let mut a = snapshot_fixture(w, h, unicode);
+                let mut b = snapshot_fixture(w, h, unicode);
+                let (mut x, mut y) = (Vec::new(), Vec::new());
+                for i in 0..64 {
+                    snapshot_edit(&mut a, i % 5, i, unicode);
+                    snapshot_edit(&mut b, i % 5, i, unicode);
+                    if i % 7 == 0 {
+                        a.scroll_rows(1, h);
+                        b.scroll_rows(1, h);
+                    }
+                    if i % 11 == 0 {
+                        a.rotate_region(0, h, 0, w, 1);
+                        b.rotate_region(0, h, 0, w, 1);
+                    }
+                    if i % 13 == 0 {
+                        a.invalidate();
+                        b.invalidate();
+                    }
+                    if i == 17 || i == 39 {
+                        a.put_ascii(0, 0, b'!', Style::Warning);
+                        b.put_ascii(0, 0, b'!', Style::Warning);
+                        assert!(snapshot_draw::<false>(&mut a, &mut Fail(i == 39)).is_err());
+                        assert!(snapshot_draw::<true>(&mut b, &mut Fail(i == 39)).is_err());
+                        assert_eq!(b.glyphs[b.cells()], 0);
+                    }
+                    x.clear();
+                    y.clear();
+                    assert_eq!(
+                        snapshot_draw::<false>(&mut a, &mut x).unwrap(),
+                        snapshot_draw::<true>(&mut b, &mut y).unwrap()
+                    );
+                    assert_eq!(x, y, "{w} {h} {unicode} {i}");
+                    assert_eq!(a.glyphs, b.glyphs);
+                    assert_eq!(a.styles, b.styles);
+                    assert_eq!(a.unicode, b.unicode);
+                    x.clear();
+                    y.clear();
+                    assert_eq!(snapshot_draw::<false>(&mut a, &mut x).unwrap(), 0);
+                    assert_eq!(snapshot_draw::<true>(&mut b, &mut y).unwrap(), 0);
+                    assert_eq!(x, y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "matched full versus row-level snapshot, exact ANSI"]
+    fn row_snapshot_ab() {
+        use std::time::Instant;
+        fn arm<const ROWS: bool>(w: usize, h: usize, unicode: bool, case: usize) -> (u128, usize) {
+            let mut r = snapshot_fixture(w, h, unicode);
+            let mut wire = Vec::with_capacity(w * h * 16 + 1024);
+            snapshot_draw::<ROWS>(&mut r, &mut wire).unwrap();
+            let cap = wire.capacity();
+            let mut ns = 0;
+            let mut bytes = 0;
+            for i in 0..2048 {
+                snapshot_edit(&mut r, case, i, unicode);
+                wire.clear();
+                let start = Instant::now();
+                std::hint::black_box(snapshot_draw::<ROWS>(&mut r, &mut wire).unwrap());
+                ns += start.elapsed().as_nanos();
+                bytes += std::hint::black_box(wire.len());
+            }
+            assert_eq!(wire.capacity(), cap);
+            (ns, bytes)
+        }
+        for (w, h) in [(120, 40), (240, 80)] {
+            for unicode in [false, true] {
+                for case in 0..5 {
+                    for round in 0..10 {
+                        let mut expected = None;
+                        for variant in [round % 2, 1 - round % 2] {
+                            let (ns, bytes) = if variant == 0 {
+                                arm::<false>(w, h, unicode, case)
+                            } else {
+                                arm::<true>(w, h, unicode, case)
+                            };
+                            if let Some(b) = expected {
+                                assert_eq!(bytes, b)
+                            } else {
+                                expected = Some(bytes)
+                            }
+                            println!(
+                                "snapshot-ab w={w} h={h} unicode={unicode} case={case} round={round} arm={variant} frames=2048 ns={ns} ansi={bytes}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
