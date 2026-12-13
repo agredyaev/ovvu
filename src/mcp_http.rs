@@ -233,53 +233,120 @@ fn decode_discovery_frame(
 }
 
 // One framing implementation for both raw and internally decoded responses.
+fn read_sse_line(
+    reader: &mut impl BufRead,
+    output: &mut Vec<u8>,
+    total: &mut usize,
+) -> io::Result<bool> {
+    let mut prefix = [0u8; 8];
+    let mut len = 0;
+    while len < prefix.len() {
+        let buf = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if buf.is_empty() {
+            return Err(invalid(if len == 0 {
+                "SSE ended without final response"
+            } else {
+                "unterminated SSE line"
+            }));
+        }
+        let buf = &buf[..buf
+            .len()
+            .min(prefix.len() - len)
+            .min(MAX_MESSAGE - *total + 1)];
+        let n = buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(buf.len(), |i| i + 1);
+        prefix[len..len + n].copy_from_slice(&buf[..n]);
+        reader.consume(n);
+        len += n;
+        *total += n;
+        if *total > MAX_MESSAGE {
+            return Err(invalid("SSE exceeds wire budget"));
+        }
+        if prefix[len - 1] == b'\n' {
+            let line = &prefix[..len - 1];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(data) = line.strip_prefix(b"data:") {
+                output.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+                output.push(b'\n');
+            } else if line == b"data" {
+                output.push(b'\n');
+            }
+            return Ok(line.is_empty());
+        }
+    }
+
+    if prefix.starts_with(b"data:") {
+        let start = output.len();
+        let data = &prefix[5..];
+        output.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+        let n = reader
+            .take((MAX_MESSAGE - *total + 1) as u64)
+            .read_until(b'\n', output)?;
+        *total += n;
+        if *total > MAX_MESSAGE {
+            return Err(invalid("SSE exceeds wire budget"));
+        }
+        if n == 0 || output.last() != Some(&b'\n') {
+            return Err(invalid("unterminated SSE line"));
+        }
+        let end = output.len();
+        if end - start >= 2 && output[end - 2] == b'\r' {
+            output[end - 2] = b'\n';
+            output.pop();
+        }
+    } else {
+        loop {
+            let buf = match reader.fill_buf() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if buf.is_empty() {
+                return Err(invalid("unterminated SSE line"));
+            }
+            let buf = &buf[..buf.len().min(MAX_MESSAGE - *total + 1)];
+            let end = buf.chunks(256).position(|s| s.contains(&b'\n')).map(|i| {
+                let at = i * 256;
+                at + buf[at..(at + 256).min(buf.len())]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .expect("matching chunk")
+                    + 1
+            });
+            let n = end.unwrap_or(buf.len());
+            reader.consume(n);
+            *total += n;
+            if *total > MAX_MESSAGE {
+                return Err(invalid("SSE exceeds wire budget"));
+            }
+            if end.is_some() {
+                break;
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn read_sse_frames<T>(
     mut reader: impl BufRead,
     output: &mut Vec<u8>,
     mut classify: impl FnMut(&[u8]) -> io::Result<Option<T>>,
 ) -> io::Result<T> {
-    let mut line = Vec::new();
-    let mut total = 0usize;
+    let mut total = 0;
     loop {
-        line.clear();
-        let n = (&mut reader)
-            .take((MAX_MESSAGE - total + 1) as u64)
-            .read_until(b'\n', &mut line)?;
-        total += n;
-        if total > MAX_MESSAGE {
-            return Err(invalid("SSE exceeds wire budget"));
-        }
-        if n == 0 {
-            return Err(invalid("SSE ended without final response"));
-        }
-        if line.last() != Some(&b'\n') {
-            return Err(invalid("unterminated SSE line"));
-        }
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        if line.is_empty() {
-            if output.is_empty() {
-                continue;
-            }
-            output.pop(); // SSE joins data lines with LF, removes final LF.
+        let start = output.len();
+        if read_sse_line(&mut reader, output, &mut total).inspect_err(|_| output.truncate(start))?
+            && !output.is_empty()
+        {
+            output.pop();
             if let Some(result) = classify(output)? {
                 return Ok(result);
             }
             output.clear();
-            continue;
-        }
-        if line.starts_with(b":") {
-            continue;
-        }
-        let (field, value) = match line.iter().position(|b| *b == b':') {
-            Some(i) => (&line[..i], &line[i + 1..]),
-            None => (line.as_slice(), &[][..]),
-        };
-        if field == b"data" {
-            output.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
-            output.push(b'\n');
         }
     }
 }
@@ -925,6 +992,282 @@ mod sse_probe {
                 after.1 - before.1,
                 101 * batch
             );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod sse_buffer_probe {
+    use super::*;
+    use crate::process::probe::snapshot;
+    use std::{
+        hint::black_box,
+        io::{Cursor, Seek},
+        time::Instant,
+    };
+
+    #[test]
+    #[ignore = "isolated release SSE line-buffer A/B"]
+    fn buffers_ab() {
+        for (size, capacity, lines, ignored) in [
+            (32, 8192, 1, 0),
+            (4096, 8192, 1, 0),
+            (65536, 8192, 1, 0),
+            (524288, 8192, 1, 0),
+            (65536, 8192, 128, 0),
+            (128, 3, 4, 0),
+            (32, 8192, 1, 524288),
+            (32, 8192, 128, 0),
+        ] {
+            let mut wire = Vec::new();
+            if ignored > 0 {
+                wire.push(b':');
+                wire.resize(ignored, b'x');
+                wire.extend_from_slice(b"\r\n");
+            }
+            for _ in 0..lines {
+                wire.extend_from_slice(b"data: ");
+                wire.resize(wire.len() + size / lines, b'x');
+                wire.extend_from_slice(b"\r\n");
+            }
+            wire.extend_from_slice(b"\r\ntrailing");
+            let mut reader = BufReader::with_capacity(capacity, Cursor::new(wire.as_slice()));
+            let mut output = Vec::new();
+            let mut op = |verify: bool| {
+                let position = reader.stream_position().unwrap();
+                reader.seek_relative(-(position as i64)).unwrap();
+                output.clear();
+                let result = read_sse_frames(&mut reader, &mut output, |frame| {
+                    black_box(frame);
+                    Ok(Some(if verify {
+                        frame.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                        })
+                    } else {
+                        0
+                    }))
+                })
+                .unwrap();
+                assert_eq!(output.len(), size / lines * lines + lines - 1);
+                result
+            };
+            let oracle = op(true);
+            let batch = if size.max(ignored) >= 524288 {
+                4
+            } else if size >= 65536 {
+                16
+            } else {
+                128
+            };
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    black_box(op(false));
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case={size}-{capacity}-{lines}-{ignored} p50={} p95={} p99={} alloc={} bytes={} wire={oracle:016x} ops={}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                101 * batch
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod sse_line_equivalence {
+    use super::*;
+    use std::io::{self, Read};
+
+    struct Chunks<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        chunk: usize,
+        fault: Option<usize>,
+        interrupt: bool,
+    }
+
+    impl Read for Chunks<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let buf = self.fill_buf()?;
+            let n = out.len().min(buf.len());
+            out[..n].copy_from_slice(&buf[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for Chunks<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if let Some(at) = self.fault
+                && self.pos >= at
+            {
+                if self.interrupt {
+                    self.interrupt = false;
+                    self.fault = None;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                return Err(io::Error::other("injected read fault"));
+            }
+            let end = (self.pos + self.chunk)
+                .min(self.bytes.len())
+                .min(self.fault.unwrap_or(usize::MAX));
+            Ok(&self.bytes[self.pos..end])
+        }
+
+        fn consume(&mut self, n: usize) {
+            self.pos += n;
+        }
+    }
+
+    #[test]
+    fn exact_sse_line_equivalence() {
+        fn check(bytes: &[u8], chunk: usize, fault: Option<usize>, interrupt: bool) {
+            let run = |candidate: bool| {
+                let mut reader = Chunks {
+                    bytes,
+                    pos: 0,
+                    chunk,
+                    fault,
+                    interrupt,
+                };
+                let mut output = Vec::new();
+                let mut frames = Vec::new();
+                let classify = |data: &[u8]| {
+                    frames.push(data.to_vec());
+                    match data {
+                        b"done" => Ok(Some(7)),
+                        b"bad" => Err(invalid("classifier rejected")),
+                        _ => Ok(None),
+                    }
+                };
+                let result = if candidate {
+                    read_sse_frames(&mut reader, &mut output, classify)
+                } else {
+                    reference(&mut reader, &mut output, classify)
+                }
+                .map_err(|e| (e.kind(), e.to_string()));
+                (result, output, frames, reader.pos)
+            };
+            assert_eq!(
+                run(false),
+                run(true),
+                "len={} chunk={chunk} fault={fault:?} interrupt={interrupt}",
+                bytes.len()
+            );
+        }
+        let lines: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\r\n",
+            b"data\n",
+            b"data\r\n",
+            b"data:\n",
+            b"data:\r\n",
+            b"data: \r\n",
+            b"data: x\n",
+            b"data:\r\r\n",
+            b"data:  x\r\n",
+            b"data:\xff\n",
+            b"data: a:b\n",
+            b"data : x\n",
+            b"datax\n",
+            b":ignored\n",
+            b"event: msg\n",
+            b"unknown\r\n",
+            b"data: bad\n\n",
+        ];
+        for a in lines {
+            for b in lines {
+                let mut wire = [*a, *b, b"\r\ndata: done\r\n\r\ntrailing"].concat();
+                for chunk in [1, 2, 3, 6, 7, 16, 8192] {
+                    check(&wire, chunk, None, false);
+                }
+                wire.truncate(wire.len() / 2);
+                check(&wire, 3, None, false);
+            }
+        }
+        let wire = b"data: first\r\n:ignored\r\ndata: second\n\n data: x\ndata: done\n\ntrailing";
+        for pos in 0..wire.len() {
+            for interrupt in [false, true] {
+                check(wire, 7, Some(pos), interrupt);
+            }
+            check(&wire[..pos], 3, None, false);
+        }
+        for size in [
+            MAX_MESSAGE - 1,
+            MAX_MESSAGE,
+            MAX_MESSAGE + 1,
+            MAX_MESSAGE + 2,
+        ] {
+            for prefix in [b"data: ".as_slice(), b":".as_slice()] {
+                let mut wire = prefix.to_vec();
+                wire.resize(size - 2, b'x');
+                wire.extend_from_slice(b"\n\n");
+                for chunk in [7, 8192] {
+                    check(&wire, chunk, None, false);
+                }
+            }
+        }
+    }
+
+    fn reference<T>(
+        mut reader: impl BufRead,
+        output: &mut Vec<u8>,
+        mut classify: impl FnMut(&[u8]) -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
+        let mut line = Vec::new();
+        let mut total = 0usize;
+        loop {
+            line.clear();
+            let n = (&mut reader)
+                .take((MAX_MESSAGE - total + 1) as u64)
+                .read_until(b'\n', &mut line)?;
+            total += n;
+            if total > MAX_MESSAGE {
+                return Err(invalid("SSE exceeds wire budget"));
+            }
+            if n == 0 {
+                return Err(invalid("SSE ended without final response"));
+            }
+            if line.last() != Some(&b'\n') {
+                return Err(invalid("unterminated SSE line"));
+            }
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.is_empty() {
+                if output.is_empty() {
+                    continue;
+                }
+                output.pop(); // SSE joins data lines with LF, removes final LF.
+                if let Some(result) = classify(output)? {
+                    return Ok(result);
+                }
+                output.clear();
+                continue;
+            }
+            if line.starts_with(b":") {
+                continue;
+            }
+            let (field, value) = match line.iter().position(|b| *b == b':') {
+                Some(i) => (&line[..i], &line[i + 1..]),
+                None => (line.as_slice(), &[][..]),
+            };
+            if field == b"data" {
+                output.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+                output.push(b'\n');
+            }
         }
     }
 }
