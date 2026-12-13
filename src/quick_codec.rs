@@ -226,6 +226,32 @@ struct Usage<'a> {
     resolved_model_id: Option<Cow<'a, str>>,
 }
 
+#[derive(Deserialize)]
+struct Completion<'a> {
+    #[serde(default)]
+    continuation_expected: bool,
+    #[serde(default, borrow)]
+    tool_calls: Option<&'a RawValue>,
+}
+
+fn text_completion(payload: Option<&RawValue>) -> io::Result<()> {
+    // Older synthetic fixtures have no payload. An explicit object may
+    // announce another model segment or tools; neither is a text terminal.
+    let Some(payload) = payload else {
+        return Ok(());
+    };
+    let status: Completion<'_> = serde_json::from_str(payload.get())
+        .map_err(|_| invalid("invalid Quick completion payload"))?;
+    if status.continuation_expected
+        || status.tool_calls.is_some_and(|calls| {
+            serde_json::from_str::<[serde::de::IgnoredAny; 0]>(calls.get()).is_err()
+        })
+    {
+        return Err(invalid("Quick completion is not a text-only terminal"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Turn {
@@ -313,7 +339,10 @@ impl Turn {
                     emit(Event::ResolvedModel(&model))?;
                 }
             }
-            "message_complete" if *self == Self::Text => *self = Self::Complete,
+            "message_complete" if *self == Self::Text => {
+                text_completion(event.payload)?;
+                *self = Self::Complete;
+            }
             "keepalive" => {}
             // Text-only candidate: no remote/local tools, attachments,
             // session setup, unknown events, errors or guardrail recovery.
@@ -544,6 +573,38 @@ mod tests {
         consume(&mut turn, &delta).unwrap();
         consume(&mut turn, &complete).unwrap();
         assert!(consume(&mut turn, &complete).is_err());
+    }
+
+    #[test]
+    fn completion_with_continuation_or_tools_cannot_succeed() {
+        for payload in [
+            json!({"continuation_expected":true}),
+            json!({"tool_calls":[{"id":"call"}]}),
+            json!({"continuation_expected":"false"}),
+            json!({"tool_calls":{}}),
+            json!({"tool_calls":[null]}),
+            json!("invalid"),
+        ] {
+            let mut turn = Turn::default();
+            consume(&mut turn, &event("message_start", Value::Null, false)).unwrap();
+            consume(&mut turn, &event("text_delta", json!({"delta":"x"}), false)).unwrap();
+            assert!(consume(&mut turn, &event("message_complete", payload, false)).is_err());
+            assert_eq!(turn, Turn::Failed);
+            assert!(turn.finish().is_err());
+        }
+        let mut turn = Turn::default();
+        consume(&mut turn, &event("message_start", Value::Null, false)).unwrap();
+        consume(&mut turn, &event("text_delta", json!({"delta":"x"}), false)).unwrap();
+        consume(
+            &mut turn,
+            &event(
+                "message_complete",
+                json!({"continuation_expected":false,"tool_calls":[]}),
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(turn.finish().is_ok());
     }
 
     #[test]
