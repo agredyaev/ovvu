@@ -451,6 +451,10 @@ impl Journal {
         })
     }
 
+    pub(crate) fn byte_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
     /// Sequence of the next append. Only a healthy, exclusively owned
     /// writer may use this cursor to derive identities from committed state.
     pub(crate) fn next_sequence(&self) -> u64 {

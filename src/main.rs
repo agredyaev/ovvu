@@ -607,6 +607,22 @@ fn editor_replay(
     active: SessionId,
     shell: &Shell,
 ) -> io::Result<()> {
+    editor_replay_with(screen, transcript, runtime, active, shell, |runtime, f| {
+        runtime.visit(active, f)
+    })
+}
+
+fn editor_replay_with(
+    screen: &mut Screen,
+    transcript: &mut Transcript,
+    runtime: &mut Runtime,
+    active: SessionId,
+    shell: &Shell,
+    visit: impl FnOnce(
+        &mut Runtime,
+        &mut dyn FnMut(journal::Event<'_>) -> io::Result<()>,
+    ) -> io::Result<u64>,
+) -> io::Result<()> {
     screen.clear();
     let region = conversation_region(screen, shell.detail);
     editor_header(screen, runtime, active, shell);
@@ -615,7 +631,7 @@ fn editor_replay(
     }
     editor_status(screen, runtime, active)?;
     *transcript = Transcript::default();
-    transcript.replay(screen, region, shell.detail, |f| runtime.visit(active, f))?;
+    transcript.replay(screen, region, shell.detail, |f| visit(runtime, f))?;
     // Preserve the pending token when resuming an adjacent live delta.
     // Terminal/incomplete recovered histories are final read-only views.
     if !matches!(runtime.phase(active)?, Phase::Running | Phase::Cancelling) {

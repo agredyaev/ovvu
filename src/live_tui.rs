@@ -63,7 +63,24 @@ struct Tail {
 }
 
 impl Tail {
-    fn observe(&mut self, event: journal::Event<'_>, height: usize) {
+    const MIN_BYTES: u64 = 64 * 1024;
+
+    fn visit(
+        &self,
+        runtime: &mut Runtime,
+        session: SessionId,
+        visitor: &mut dyn FnMut(journal::Event<'_>) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let first = self.proven.unwrap_or(0);
+        runtime.visit(session, |event| {
+            if event.sequence >= first {
+                visitor(event)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn observe(&mut self, event: &journal::Event<'_>, height: usize) {
         if event.kind == Kind::TurnStarted {
             if self.start.is_none() || self.advances >= height {
                 self.start = Some(event.sequence);
@@ -82,7 +99,8 @@ impl Tail {
         if matches!(
             event.kind,
             Kind::TurnStarted | Kind::TextDelta | Kind::User | Kind::Assistant
-        ) {
+        ) && event.text.as_bytes().contains(&b'\n')
+        {
             self.advances += event
                 .text
                 .as_bytes()
@@ -114,23 +132,17 @@ impl View {
         // check. Small or full-detail histories keep the original fused path.
         let session = if SUFFIX
             && self.shell.detail == Detail::Compact
-            && std::fs::metadata(path).is_ok_and(|m| m.len() >= 64 * 1024)
+            && std::fs::metadata(path).is_ok_and(|m| m.len() >= Tail::MIN_BYTES)
         {
             let mut tail = Tail::default();
             let height = region.1 - region.0;
             let session = runtime.open_projected(path, |event| {
-                tail.observe(event, height);
+                tail.observe(&event, height);
                 Ok(())
             })?;
-            let first = tail.proven.unwrap_or(0);
             self.transcript
                 .replay(&mut self.screen, region, self.shell.detail, |visitor| {
-                    runtime.visit(session, |event| {
-                        if event.sequence >= first {
-                            visitor(event)?;
-                        }
-                        Ok(())
-                    })
+                    tail.visit(runtime, session, visitor)
                 })?;
             session
         } else {
@@ -150,7 +162,63 @@ impl View {
     }
 
     fn replay(&mut self, runtime: &mut Runtime, session: SessionId) -> io::Result<()> {
-        if self.history == 0 {
+        self.replay_mode::<true>(runtime, session)
+    }
+
+    fn replay_mode<const SUFFIX: bool>(
+        &mut self,
+        runtime: &mut Runtime,
+        session: SessionId,
+    ) -> io::Result<()> {
+        if self.history == 0
+            && SUFFIX
+            && self.shell.detail == Detail::Compact
+            && runtime.journal_suffix_candidate(session, Tail::MIN_BYTES)
+        {
+            let region = conversation_region(&self.screen, self.shell.detail);
+            let mut tail = Tail::default();
+            let height = region.1 - region.0;
+            // Keep the first scan usable as a full replay until a nonzero
+            // suffix is proven. Bound speculative work; a late or absent
+            // proof must not force another full scan or scratch allocation.
+            let mut budget = Tail::MIN_BYTES as usize;
+            editor_replay_with(
+                &mut self.screen,
+                &mut self.transcript,
+                runtime,
+                session,
+                &self.shell,
+                |runtime, visitor| {
+                    runtime.visit(session, |event| {
+                        if tail.proven.unwrap_or(0) != 0 {
+                            tail.observe(&event, height);
+                        } else {
+                            let cost = event.text.len().saturating_add(1);
+                            if let Some(left) = budget.checked_sub(cost) {
+                                budget = left;
+                                tail.observe(&event, height);
+                            } else {
+                                budget = 0;
+                            }
+                            if tail.proven.unwrap_or(0) == 0 {
+                                visitor(event)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )?;
+            if tail.proven.unwrap_or(0) != 0 {
+                editor_replay_with(
+                    &mut self.screen,
+                    &mut self.transcript,
+                    runtime,
+                    session,
+                    &self.shell,
+                    |runtime, visitor| tail.visit(runtime, session, visitor),
+                )?;
+            }
+        } else if self.history == 0 {
             editor_replay(
                 &mut self.screen,
                 &mut self.transcript,
@@ -1310,6 +1378,139 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Exercise the real key/resize paths against the previous full replay,
+    // including an actual Running turn and delta continuation after replay.
+    fn live_tail_sequence<const SUFFIX: bool>(
+        path: &Path,
+        detail: Detail,
+        size: (usize, usize),
+    ) -> (Vec<u8>, Vec<u64>) {
+        let (mut r, id, mut v) = navigation_view(path, detail, size);
+        let mut frames = Vec::new();
+        let mut anchors = Vec::new();
+        let mut capture = |r: &Runtime, v: &mut View| {
+            anchors.push(v.history);
+            v.draw(r.phase(id).unwrap(), None, &mut frames).unwrap();
+        };
+        v.editor.insert("draft русский").unwrap();
+        capture(&r, &mut v);
+        let t = r.submit(id, 1000000, "live prompt", |_, _| Ok(())).unwrap();
+        v.event(Kind::TurnStarted, "live prompt");
+        for (i, text) in [
+            "```rust\n",
+            "let x = 1;\n",
+            "`",
+            "``",
+            "\n",
+            "visible line.\n",
+            "pend",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            r.receive(t, 1000001 + i as u64, ProviderEvent::Delta(text))
+                .unwrap();
+            v.event(Kind::TextDelta, text);
+        }
+        capture(&r, &mut v);
+        v.scroll(&mut r, id, Key::PageUp).unwrap();
+        capture(&r, &mut v);
+        // Append while pinned. Absolute anchors must not move.
+        let anchor = v.history;
+        r.receive(t, 1000010, ProviderEvent::Delta("ing русский"))
+            .unwrap();
+        v.event(Kind::TextDelta, "ing русский");
+        assert_eq!(v.history, anchor);
+        capture(&r, &mut v);
+        if SUFFIX {
+            v.scroll(&mut r, id, Key::Latest).unwrap();
+        } else if v.history != 0 {
+            v.history = 0;
+            v.replay_mode::<false>(&mut r, id).unwrap();
+        }
+        capture(&r, &mut v);
+        for (i, text) in [" word", "\n", "another pending"].into_iter().enumerate() {
+            r.receive(t, 1000011 + i as u64, ProviderEvent::Delta(text))
+                .unwrap();
+            v.event(Kind::TextDelta, text);
+        }
+        capture(&r, &mut v);
+        v.scroll(&mut r, id, Key::PageUp).unwrap();
+        capture(&r, &mut v);
+        let geometry = if size == (80, 24) {
+            (120, 40)
+        } else {
+            (80, 24)
+        };
+        if SUFFIX {
+            assert!(v.resize(&mut r, id, geometry).unwrap());
+        } else {
+            v.screen.resize(geometry.0, geometry.1).unwrap();
+            v.history = 0;
+            v.replay_mode::<false>(&mut r, id).unwrap();
+        }
+        capture(&r, &mut v);
+        r.receive(t, 1000020, ProviderEvent::Delta(" continuation\n"))
+            .unwrap();
+        v.event(Kind::TextDelta, " continuation\n");
+        capture(&r, &mut v);
+        r.receive(t, 1000021, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        v.event(Kind::TurnCompleted, "");
+        capture(&r, &mut v);
+        v.scroll(&mut r, id, Key::PageUp).unwrap();
+        capture(&r, &mut v);
+        v.scroll(&mut r, id, Key::PageDown).unwrap();
+        capture(&r, &mut v);
+        assert_eq!(v.editor.text(), "draft русский");
+        r.close(id).unwrap();
+        (frames, anchors)
+    }
+
+    #[test]
+    fn live_suffix_replay_matches_full_and_continuation() {
+        for case in 0..7 {
+            let seed = Temp::new();
+            let work = Temp::new();
+            let (kind, turns, repeats) = if case == 6 {
+                (4, 1, 100)
+            } else {
+                (case, 12, 80)
+            };
+            tail_fixture(&seed.0, kind, turns, repeats, false);
+            for detail in [Detail::Compact, Detail::Full] {
+                for size in [(40, 8), (120, 40), (240, 80)] {
+                    fs::copy(&seed.0, &work.0).unwrap();
+                    let a = live_tail_sequence::<false>(&work.0, detail, size);
+                    let journal = fs::read(&work.0).unwrap();
+                    fs::copy(&seed.0, &work.0).unwrap();
+                    let b = live_tail_sequence::<true>(&work.0, detail, size);
+                    assert_eq!(
+                        a,
+                        b,
+                        "case={case} compact={} size={size:?}",
+                        detail == Detail::Compact
+                    );
+                    assert_eq!(journal, fs::read(&work.0).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_suffix_replay_validates_invisible_prefix() {
+        let tmp = Temp::new();
+        tail_fixture(&tmp.0, 0, 12, 80, false);
+        let (mut r, id, mut v) = navigation_view(&tmp.0, Detail::Compact, (120, 40));
+        v.scroll(&mut r, id, Key::PageUp).unwrap();
+        assert_ne!(v.history, 0);
+        let mut bytes = fs::read(&tmp.0).unwrap();
+        bytes[64] ^= 1;
+        fs::write(&tmp.0, bytes).unwrap();
+        assert!(v.scroll(&mut r, id, Key::Latest).is_err());
+        assert!(r.visit(id, |_| Ok(())).is_err());
     }
 
     fn repaint_fixture(size: (usize, usize), detail: Detail, draft: &str) -> View {

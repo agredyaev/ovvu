@@ -347,6 +347,20 @@ impl Runtime {
             })
     }
 
+    /// A size/sequence hint for a turn-aligned suffix projection.
+    /// With no TurnStarted after sequence zero there is no prefix that
+    /// such a projection could omit. Neither condition validates the file.
+    pub fn journal_suffix_candidate(&self, session: SessionId, min_bytes: u64) -> bool {
+        self.slot(session).is_ok_and(|i| {
+            self.starts[i] != 0
+                && self.journals[i]
+                    .as_ref()
+                    .expect("validated slot")
+                    .byte_len()
+                    .is_ok_and(|n| n >= min_bytes)
+        })
+    }
+
     /// Borrow committed events from exactly one open local session. No retained
     /// history, new file handle, or cross-provider context transmission.
     /// Consumer chooses its own filtering and output budget.
