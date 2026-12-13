@@ -394,7 +394,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
     let model = selection.map_or("", |(_, model)| model);
     if selection.is_some() {
         eprintln!(
-            "Using ChatGPT plan. Completed turns from this new journal are sent with each prompt. Manage usage: https://chatgpt.com/settings/usage"
+            "Using ChatGPT plan. Completed turns from the selected journal are sent with each prompt. Manage usage: https://chatgpt.com/settings/usage"
         );
     }
     let _terminal = terminal::Terminal::enter()?;
@@ -404,6 +404,10 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
     } else {
         runtime.create_draft(path)?
     };
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    if reopen && runtime.phase(session)? != Phase::Idle {
+        connection.take();
+    }
     let mut view = View {
         screen: Screen::new(w, h)?,
         transcript: Transcript::default(),

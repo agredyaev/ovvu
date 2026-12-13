@@ -42,7 +42,7 @@ fn usage() -> io::Error {
         #[cfg(feature = "fixtures")]
         "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note (text via stdin) | search <journal> <query> | mock <new-journal> allow|deny|cancel | chat <new-journal> [--skill <root> <name>] (offline mock only) | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui-mock <new-journal> allow|deny|cancel | tui-edit|tui-keys <journal> [width rows [--open]] | tui|tui-fixture <journal> [--open] | tui-keys-fixture <journal> [width rows [--open]]",
         #[cfg(not(feature = "fixtures"))]
-        "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <new-journal> <profile> <model> (chatgpt-plan feature)",
+        "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] (chatgpt-plan feature)",
     )
 }
 // A deterministic offline driver of the actual public core API.
@@ -2558,10 +2558,12 @@ fn run() -> io::Result<()> {
         "tui-chatgpt" => {
             let profile = args.next().ok_or_else(usage)?;
             let model = args.next().ok_or_else(usage)?;
-            if args.next().is_some() {
-                return Err(usage());
-            }
-            live_tui::run(path, Some((Path::new(&profile), &model)), false)?;
+            let reopen = match args.next().as_deref() {
+                None => false,
+                Some("--open") if args.next().is_none() => true,
+                _ => return Err(usage()),
+            };
+            live_tui::run(path, Some((Path::new(&profile), &model)), reopen)?;
         }
         "init" if args.next().is_none() => {
             Journal::create(path)?;

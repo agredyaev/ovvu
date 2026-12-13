@@ -116,6 +116,57 @@ fn compare(r: &mut Runtime, s: SessionId, model: &str, prompt: &str) {
     assert_eq!(a, b);
 }
 #[test]
+fn explicitly_reopened_text_journal_preserves_only_completed_selected_turns() {
+    let selected = Temp::new();
+    let unrelated = Temp::new();
+    let mut r = Runtime::default();
+    let s = r.create(&selected.0).unwrap();
+    turn(
+        &mut r,
+        s,
+        "remember alpha",
+        &["alpha answer"],
+        Outcome::Completed,
+    );
+    turn(&mut r, s, "failed", &["failed answer"], Outcome::Failed);
+    let other = r.create(&unrelated.0).unwrap();
+    turn(
+        &mut r,
+        other,
+        "unrelated",
+        &["unrelated answer"],
+        Outcome::Completed,
+    );
+    let mut before = Vec::new();
+    new(&mut r, s, "m", "continue", &mut before).unwrap();
+    r.close(s).unwrap();
+    let reopened = r.open(&selected.0).unwrap();
+    assert_eq!(r.phase(reopened).unwrap(), Phase::Idle);
+    let mut after = Vec::new();
+    new(&mut r, reopened, "m", "continue", &mut after).unwrap();
+    assert_eq!(before, after);
+    let request: serde_json::Value = serde_json::from_slice(&after).unwrap();
+    assert_eq!(
+        request["input"],
+        serde_json::json!([
+            {"role":"user","content":"remember alpha"},
+            {"role":"assistant","content":"alpha answer"},
+            {"role":"user","content":"continue"}
+        ])
+    );
+    let pending = r.submit(reopened, 10, "unfinished", |_, _| Ok(())).unwrap();
+    r.receive(pending, 11, ProviderEvent::Delta("partial"))
+        .unwrap();
+    // Simulate process loss; ordinary close correctly refuses active turns.
+    drop(r);
+    let mut r = Runtime::default();
+    let reopened = r.open(&selected.0).unwrap();
+    assert_eq!(r.phase(reopened).unwrap(), Phase::Unresolved);
+    assert!(new(&mut r, reopened, "m", "continue", &mut after).is_err());
+    assert!(after.is_empty());
+}
+
+#[test]
 fn exact_history_with_unicode_empty_cancel_failed_abandoned() {
     let tmp = Temp::new();
     let mut r = Runtime::default();
