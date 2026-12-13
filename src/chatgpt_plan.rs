@@ -282,10 +282,54 @@ fn encode_selected_history(
     result
 }
 
+// Keep the full-row decoder only as the test oracle.
+#[cfg(test)]
 #[derive(Deserialize)]
 struct Catalog<'a> {
     #[serde(borrow)]
     models: Vec<Model<'a>>,
+}
+
+// Atomic listing needs only the two display fields of visible rows.
+// Validate each complete Model before discarding its visibility and
+// any hidden row; do not call the consumer until the envelope is valid.
+struct ListedRow<'a> {
+    slug: std::borrow::Cow<'a, str>,
+    display_name: std::borrow::Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct ListedCatalog<'a> {
+    #[serde(borrow, deserialize_with = "listed_rows")]
+    models: Vec<ListedRow<'a>>,
+}
+
+fn listed_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ListedRow<'de>>, D::Error> {
+    struct Rows;
+    impl<'de> serde::de::Visitor<'de> for Rows {
+        type Value = Vec<ListedRow<'de>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a models array")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut rows = Vec::new();
+            while let Some(m) = seq.next_element::<Model<'de>>()? {
+                if m.visibility == "list" && !m.slug.is_empty() {
+                    rows.push(ListedRow {
+                        slug: m.slug,
+                        display_name: m.display_name,
+                    });
+                }
+            }
+            Ok(rows)
+        }
+    }
+    d.deserialize_seq(Rows)
 }
 #[derive(Deserialize)]
 struct Model<'a> {
@@ -300,12 +344,10 @@ pub fn models(bytes: &[u8], mut visit: impl FnMut(&str, &str) -> io::Result<()>)
     if bytes.len() > MAX_EVENT {
         return Err(invalid("model catalog exceeds budget"));
     }
-    let c: Catalog<'_> =
+    let c: ListedCatalog<'_> =
         serde_json::from_slice(bytes).map_err(|_| invalid("invalid model catalog"))?;
     for m in c.models {
-        if m.visibility == "list" && !m.slug.is_empty() {
-            visit(&m.slug, &m.display_name)?;
-        }
+        visit(&m.slug, &m.display_name)?;
     }
     Ok(())
 }
@@ -545,5 +587,185 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(stream(Cursor::new(text), |_| panic!("oversized data delivered")).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod model_listing_probe {
+    use super::*;
+    use crate::process::probe::snapshot;
+    use std::{fmt::Write as _, hint::black_box, time::Instant};
+
+    fn fixture(rows: usize, visible_every: usize, escaped: bool, late_invalid: bool) -> Vec<u8> {
+        let mut wire = String::from("{\"models\":[");
+        for i in 0..rows {
+            if i != 0 {
+                wire.push(',');
+            }
+            let visibility = if visible_every != 0 && i % visible_every == 0 {
+                "list"
+            } else {
+                "hidden"
+            };
+            let name = if escaped {
+                r#"Model\u0020Name \u00e9"#
+            } else {
+                "Model Name"
+            };
+            write!(wire, r#"{{"slug":"m{i:05}","display_name":"{name}","visibility":"{visibility}","extra":{{"n":{i}}}}}"#).unwrap();
+        }
+        if late_invalid {
+            wire.push_str(r#",{"slug":"late","visibility":"list"}"#);
+        }
+        wire.push_str("],\"extra\":null}");
+        assert!(wire.len() <= MAX_EVENT);
+        wire.into_bytes()
+    }
+
+    fn reference_models(
+        bytes: &[u8],
+        mut visit: impl FnMut(&str, &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if bytes.len() > MAX_EVENT {
+            return Err(invalid("model catalog exceeds budget"));
+        }
+        let c: Catalog<'_> =
+            serde_json::from_slice(bytes).map_err(|_| invalid("invalid model catalog"))?;
+        for m in c.models {
+            if m.visibility == "list" && !m.slug.is_empty() {
+                visit(&m.slug, &m.display_name)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listing_matches_original_atomically() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<Model<'_>>(), 72);
+            assert_eq!(std::mem::size_of::<ListedRow<'_>>(), 48);
+        }
+        fn compare(bytes: &[u8]) {
+            for fail_after in [0, 1, 2, usize::MAX] {
+                let run = |candidate: bool| {
+                    let mut rows = Vec::new();
+                    let callback = |slug: &str, name: &str| {
+                        if rows.len() == fail_after {
+                            return Err(io::Error::other("callback fault"));
+                        }
+                        rows.push((slug.to_owned(), name.to_owned()));
+                        Ok(())
+                    };
+                    let r = if candidate {
+                        models(bytes, callback)
+                    } else {
+                        reference_models(bytes, callback)
+                    };
+                    (r.map_err(|e| (e.kind(), e.to_string())), rows)
+                };
+                assert_eq!(run(false), run(true), "input length {}", bytes.len());
+            }
+        }
+        for bytes in [
+            r#"{"models":[]}"#,
+            r#"{"models":[{"slug":"a","display_name":"A","visibility":"list"},{"slug":"x","display_name":"X","visibility":"hidden"},{"slug":"b","display_name":"B","visibility":"list"}]}"#,
+            r#"{"models":[{"slug":"a","display_name":"A","visibility":"list"},{"slug":"a","display_name":"A2","visibility":"list"},{"slug":"","display_name":"","visibility":"list"}]}"#,
+            r#"{"mo\u0064els":[{"slug":"\u006d","display_name":"\u004d","visibility":"l\u0069st"}],"extra":null}"#,
+            r#"{"models":[["m","M","list"]]}"#,
+            r#"[[["m","M","list"]]]"#,
+            r#"{"models":[["m","M","list"],["x","X","hidden","extra"]]}"#,
+            r#"{"models":[{"slug":"m","display_name":"M","visibility":"list"},{"slug":"x","visibility":"hidden"}]}"#,
+            r#"{"models":[{"slug":"m","display_name":"M","visibility":"list"}],"models":[]}"#,
+            r#"{"models":[{"slug":"m","slug":"n","display_name":"M","visibility":"list"}]}"#,
+            r#"{"models":null}"#,
+            r#"{"models":[["m","M","list"]]} trailing"#,
+            r#"{"models":[["m","M","list"]],"extra":[1,]}"#,
+            r#"{}"#,
+            r#"[[],[]]"#,
+            r#"{"models":[{"slug":"m","display_name":5,"visibility":"list"}]}"#,
+        ] {
+            compare(bytes.as_bytes());
+        }
+        for (rows, visible, escaped, bad) in [
+            (16, 1, false, false),
+            (16, 2, true, false),
+            (16, 0, true, false),
+            (128, 1, false, true),
+            (128, 2, true, true),
+        ] {
+            let bytes = fixture(rows, visible, escaped, bad);
+            compare(&bytes);
+            for end in (0..bytes.len()).step_by(31) {
+                compare(&bytes[..end]);
+            }
+        }
+        compare(&vec![b' '; MAX_EVENT + 1]);
+        compare(b"{\"models\":[[\"m\",\"M\",\"list\"]],\"extra\":\"\xff\"}");
+    }
+
+    #[test]
+    #[ignore = "isolated model listing A/B"]
+    fn listing_ab() {
+        println!("model_row_bytes={}", std::mem::size_of::<Model<'_>>());
+        for (rows, visible, escaped, bad) in [
+            (0, 1, false, false),
+            (1, 1, false, false),
+            (16, 1, false, false),
+            (128, 1, false, false),
+            (128, 2, false, false),
+            (128, 0, false, false),
+            (1024, 1, false, false),
+            (1024, 4, false, false),
+            (4096, 0, false, false),
+            (1024, 2, true, false),
+            (1024, 1, true, true),
+        ] {
+            let bytes = fixture(rows, visible, escaped, bad);
+            let op = || {
+                let mut digest = 0xcbf29ce484222325u64;
+                let mut n = 0usize;
+                let r = models(black_box(&bytes), |slug, name| {
+                    n += 1;
+                    for &b in slug.as_bytes().iter().chain(name.as_bytes()) {
+                        digest = (digest ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                    }
+                    Ok(())
+                });
+                assert_eq!(r.is_err(), bad);
+                if bad {
+                    assert_eq!(n, 0);
+                }
+                black_box((digest, n))
+            };
+            let (digest, n) = op();
+            let batch = if rows >= 1024 {
+                8
+            } else if rows >= 128 {
+                32
+            } else {
+                128
+            };
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for s in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    black_box(op());
+                }
+                *s = start.elapsed().as_nanos() / batch;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case={rows}-{visible}-{escaped}-{bad} p50={} p95={} p99={} alloc={} bytes={} wire={digest:016x}-{n} ops={}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                101 * batch
+            );
+        }
     }
 }
