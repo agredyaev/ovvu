@@ -6,9 +6,14 @@ use crate::journal::{MAX_PAYLOAD, crc32};
 use base64::{Engine as _, engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::{borrow::Cow, io};
+use std::{
+    borrow::Cow,
+    io::{self, Write},
+};
 
-const MAX_PROMPT: usize = 64_000;
+// Conservative candidate budget for the complete inner JSON, including
+// metadata and escaping; unofficial observations, not a certified limit.
+const MAX_PROMPT: usize = 60 * 1024;
 const MAX_HEADERS: usize = 128 * 1024;
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -52,6 +57,27 @@ fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
+// Enforce the serialized inner JSON limit before base64 allocation/growth.
+// No second JSON buffer or silent history truncation.
+struct Budget<W> {
+    inner: W,
+    left: usize,
+}
+impl<W: Write> Write for Budget<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.left {
+            return Err(invalid("Quick serialized prompt exceeds budget"));
+        }
+        let n = self.inner.write(data)?;
+        self.left -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Encodes the candidate text-only message for an already admitted session.
 /// IDs must be supplied by the session owner. This does not open a session
 /// or authorize a request. One reusable wire buffer; no intermediate JSON.
@@ -90,8 +116,14 @@ pub fn encode_text(
         out.extend_from_slice(br#"{"eventType":"rawInputEvent","payload":{"payload":""#);
         {
             let mut writer = EncoderWriter::new(&mut *out, &STANDARD);
-            serde_json::to_writer(&mut writer, &message)
-                .map_err(|_| invalid("Quick request encoding failed"))?;
+            serde_json::to_writer(
+                Budget {
+                    inner: &mut writer,
+                    left: MAX_PROMPT,
+                },
+                &message,
+            )
+            .map_err(|_| invalid("Quick request encoding failed or exceeded budget"))?;
             writer.finish()?;
         }
         out.extend_from_slice(br#""}}"#);
@@ -445,17 +477,61 @@ mod tests {
             .is_err()
         );
         assert!(out.is_empty());
+        assert!(
+            encode_text(
+                &mut out,
+                thread,
+                message,
+                &"\0".repeat(MAX_PROMPT / 2),
+                Mode::Fast,
+                "Europe/Madrid",
+                "es-ES",
+            )
+            .is_err()
+        );
+        assert!(out.is_empty());
+
+        // Compute exact metadata overhead; test one byte below/at/above
+        // the complete serialized request boundary, not a raw text limit.
         encode_text(
             &mut out,
             thread,
             message,
-            &"\0".repeat(MAX_PROMPT),
+            "x",
             Mode::Fast,
             "Europe/Madrid",
             "es-ES",
         )
         .unwrap();
-        assert!(out.len() < MAX_PAYLOAD);
+        decode_envelope(&out, &mut decoded).unwrap();
+        let overhead = decoded.len() - 1;
+        for n in [MAX_PROMPT - overhead - 1, MAX_PROMPT - overhead] {
+            encode_text(
+                &mut out,
+                thread,
+                message,
+                &"x".repeat(n),
+                Mode::Fast,
+                "Europe/Madrid",
+                "es-ES",
+            )
+            .unwrap();
+            decode_envelope(&out, &mut decoded).unwrap();
+            assert_eq!(decoded.len(), n + overhead);
+        }
+        assert!(
+            encode_text(
+                &mut out,
+                thread,
+                message,
+                &"x".repeat(MAX_PROMPT - overhead + 1),
+                Mode::Fast,
+                "Europe/Madrid",
+                "es-ES"
+            )
+            .is_err()
+        );
+        assert!(out.is_empty());
     }
 
     #[test]

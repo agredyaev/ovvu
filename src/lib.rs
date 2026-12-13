@@ -31,6 +31,8 @@ pub mod provider;
 mod provider_support;
 #[cfg(feature = "quick-codec")]
 pub mod quick_codec;
+#[cfg(feature = "quick-ws")]
+pub mod quick_ws;
 pub mod runtime;
 mod skills;
 mod sse;

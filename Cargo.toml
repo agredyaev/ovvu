@@ -7,6 +7,7 @@ edition = "2024"
 default = []
 fixtures = []
 quick-codec = ["dep:base64"]
+quick-ws = ["quick-codec", "dep:tungstenite"]
 claude-api = ["ureq/rustls", "dep:ring", "dep:base64"]
 copilot-direct = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded"]
 chatgpt-plan = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded", "dep:jsonwebtoken", "dep:signature"]
@@ -15,6 +16,7 @@ chatgpt-plan = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded", 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 ureq = { version = "3.5", default-features = false }
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
 
 unicode-segmentation = "1.13.3"
 unicode-width = { version = "=0.2.2", default-features = false }
