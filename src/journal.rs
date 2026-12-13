@@ -61,6 +61,85 @@ impl Kind {
     }
 }
 
+/// Optional normalized metadata on a completed turn. V1 frame layout stays
+/// unchanged; old empty completion payloads remain valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TurnStats {
+    pub elapsed_ms: u64,
+    pub tokens: Option<(u64, u64)>,
+}
+
+impl TurnStats {
+    pub fn decode(text: &str) -> io::Result<Option<Self>> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let mut fields = text.split(' ');
+        fn number(s: Option<&str>) -> io::Result<u64> {
+            s.filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| invalid("invalid turn statistics"))
+        }
+        if fields.next() != Some("stats/1") {
+            return Err(invalid("invalid turn statistics"));
+        }
+        let elapsed_ms = number(fields.next())?;
+        let input = fields.next();
+        let output = fields.next();
+        let tokens = if input == Some("-") && output == Some("-") {
+            None
+        } else {
+            Some((number(input)?, number(output)?))
+        };
+        if fields.next().is_some() {
+            return Err(invalid("invalid turn statistics"));
+        }
+        Ok(Some(Self { elapsed_ms, tokens }))
+    }
+
+    pub fn write(self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, "stats/1 {} ", self.elapsed_ms)?;
+        if let Some((input, output)) = self.tokens {
+            write!(out, "{input} {output}")
+        } else {
+            out.write_all(b"- -")
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn turn_stats_are_backward_readable_and_strict() {
+    assert_eq!(TurnStats::decode("").unwrap(), None);
+    for stats in [
+        TurnStats {
+            elapsed_ms: 0,
+            tokens: None,
+        },
+        TurnStats {
+            elapsed_ms: u64::MAX,
+            tokens: Some((u64::MAX, u64::MAX)),
+        },
+    ] {
+        let mut bytes = Vec::new();
+        stats.write(&mut bytes).unwrap();
+        assert_eq!(
+            TurnStats::decode(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+            Some(stats)
+        );
+    }
+    for bad in [
+        "oops",
+        "stats/2 0 1 2",
+        "stats/1 -1 1 2",
+        "stats/1 0 - 2",
+        "stats/1 0 1 2 extra",
+        "stats/1 0 +1 2",
+    ] {
+        assert!(TurnStats::decode(bad).is_err());
+    }
+}
+
 pub struct Event<'a> {
     pub sequence: u64,
     pub timestamp_ms: u64,

@@ -39,15 +39,33 @@ mod history_reference;
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use history_reference::history_input;
 
-struct View<'a> {
+struct View {
     screen: Screen,
     transcript: Transcript,
     editor: Editor,
     shell: Shell,
     history: u64,
-    model: &'a str,
+    model: Option<std::sync::Arc<str>>,
+    effort: ovvu::chatgpt_plan::Effort,
 }
-impl View<'_> {
+impl View {
+    fn open_history(&mut self, runtime: &mut Runtime, path: &Path) -> io::Result<SessionId> {
+        let region = conversation_region(&self.screen, self.shell.detail);
+        let session =
+            self.transcript
+                .replay(&mut self.screen, region, self.shell.detail, |visitor| {
+                    runtime.open_projected(path, visitor)
+                })?;
+        self.shell.path(session, path);
+        editor_header(&mut self.screen, runtime, session, &self.shell);
+        if self.shell.detail == Detail::Full {
+            composer::divider(&mut self.screen, "");
+        }
+        self.transcript
+            .finish(&mut self.screen, region, self.shell.detail);
+        Ok(session)
+    }
+
     fn replay(&mut self, runtime: &mut Runtime, session: SessionId) -> io::Result<()> {
         if self.history == 0 {
             editor_replay(
@@ -95,21 +113,42 @@ impl View<'_> {
         if up && anchor == 1 {
             return Ok(false);
         }
-        self.history = editor_history_at(
-            &mut self.screen,
-            &mut self.transcript,
-            runtime,
-            session,
-            &self.shell,
-            |latest| {
-                let first = if anchor == 0 { latest } else { anchor };
-                if up {
-                    first.saturating_sub(step)
-                } else {
-                    first.saturating_add(step)
-                }
-            },
-        )?;
+        if anchor != 0 {
+            // An absolute pinned anchor already identifies the page.
+            // Count while painting; only a return to the tail needs replay.
+            let first = if up {
+                anchor.saturating_sub(step).max(1)
+            } else {
+                anchor.saturating_add(step)
+            };
+            self.screen.clear();
+            editor_header(&mut self.screen, runtime, session, &self.shell);
+            if self.shell.detail == Detail::Full {
+                composer::divider(&mut self.screen, "");
+            }
+            let mut projection = HistoryPage::new_region(&mut self.screen, region, first);
+            runtime.visit(session, |event| {
+                projection.push_detail(event.kind, event.text, self.shell.detail);
+                Ok(())
+            })?;
+            projection.finish(self.shell.detail);
+            let latest = projection.rows().saturating_sub(page) + 1;
+            if first >= latest {
+                self.history = 0;
+                self.replay(runtime, session)?;
+            } else {
+                self.history = first;
+            }
+        } else {
+            self.history = editor_history_at(
+                &mut self.screen,
+                &mut self.transcript,
+                runtime,
+                session,
+                &self.shell,
+                |latest| latest.saturating_sub(step),
+            )?;
+        }
         Ok(true)
     }
     #[cfg(all(unix, feature = "chatgpt-plan"))]
@@ -143,9 +182,32 @@ impl View<'_> {
         let (w, h) = self.screen.size();
         let pad = composer::padding(w);
         self.screen.clear_row(h - 1);
+        let room = w - 2 * pad;
+        let label = self.model.as_deref().unwrap_or("Offline");
+        let effort = self.effort.label();
+        let wanted = label.len()
+            + if self.model.is_some() {
+                3 + effort.len()
+            } else {
+                0
+            }
+            + 2;
+        let controls = if self.model.is_some() {
+            [
+                "Ctrl+K Model  Ctrl+E Effort  Ctrl+P Help",
+                "^K Model  ^E Effort  Ctrl+P Help",
+                "Ctrl+P Help",
+                "^P Help",
+            ]
+            .into_iter()
+            .find(|s| s.len() + wanted <= room)
+            .unwrap_or("^P")
+        } else {
+            "Ctrl+P Help"
+        };
         let status = match phase {
-            Phase::Idle if self.history != 0 => "History",
-            Phase::Idle => "^P Help",
+            Phase::Idle if self.history != 0 => "History / Ctrl+End",
+            Phase::Idle => controls,
             Phase::Running if self.history != 0 => "History / Esc stop",
             Phase::Running => "Working / Esc stop",
             Phase::Cancelling => "Closing stream locally",
@@ -153,7 +215,6 @@ impl View<'_> {
             _ => "Unexpected state",
         };
         let status = notice.unwrap_or(status);
-        let room = w - 2 * pad;
         let style = if notice.is_some() || phase == Phase::Unresolved {
             Style::Warning
         } else {
@@ -162,17 +223,16 @@ impl View<'_> {
         let status = &status[..status.len().min(room)];
         let right = w - pad - status.len();
         self.screen.paint(h - 1, right, status, style);
-        let plan = if self.model.is_empty() {
-            "Offline / no provider"
-        } else {
-            " / ChatGPT"
-        };
         let left_room = right.saturating_sub(pad + 2);
-        if left_room > plan.len() {
-            let model = &self.model[..self.model.len().min(left_room - plan.len())];
-            self.screen.paint(h - 1, pad, model, Style::Heading);
+        let show_effort = self.model.is_some() && left_room > 3 + effort.len();
+        let model_room = left_room.saturating_sub(if show_effort { 3 + effort.len() } else { 0 });
+        let model = &label[..label.len().min(model_room)];
+        self.screen.paint(h - 1, pad, model, Style::Heading);
+        if show_effort {
             self.screen
-                .paint(h - 1, pad + model.len(), plan, Style::Muted);
+                .paint(h - 1, pad + model.len(), " / ", Style::Muted);
+            self.screen
+                .paint(h - 1, pad + model.len() + 3, effort, Style::Muted);
         }
         self.screen.draw(out)?;
         Ok(())
@@ -219,21 +279,29 @@ impl Delta {
     }
 }
 
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+enum Receipt {
+    #[cfg(test)]
+    Legacy,
+    Measured(Option<ovvu::chatgpt_plan::Usage>),
+}
+
 // One scoped worker and one bounded handoff. No detached work. The UI
 // alone commits deltas, and never claims cancellation from dropping a stream.
 #[cfg(all(unix, feature = "chatgpt-plan"))]
 fn drive<const BATCH: usize, const WAIT_MS: u64>(
     runtime: &mut Runtime,
     (session, turn): (SessionId, TurnId),
-    view: &mut View<'_>,
+    view: &mut View,
     out: &mut impl Write,
     (generate, mut interrupt): (
-        impl FnOnce(&mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<()> + Send,
+        impl FnOnce(&mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Receipt> + Send,
         impl FnMut(),
     ),
     mut input: impl FnMut(&mut String, bool) -> io::Result<Option<Key>>,
     mut geometry: impl FnMut() -> io::Result<(usize, usize)>,
 ) -> io::Result<bool> {
+    let started = std::time::Instant::now();
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel::<Delta>(1);
         let worker = std::thread::Builder::new()
@@ -365,10 +433,30 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
             }
         }
         let stopped = rx.is_none();
-        let completed = worker.join().is_ok_and(|r| r.is_ok());
-        if !stopped && completed {
-            runtime.receive(turn, stamp()?, ProviderEvent::Terminal(Outcome::Completed))?;
-            view.event(Kind::TurnCompleted, "");
+        let completed = worker.join().ok().and_then(Result::ok);
+        if let Some(receipt) = completed.filter(|_| !stopped) {
+            match receipt {
+                #[cfg(test)]
+                Receipt::Legacy => {
+                    runtime.receive(turn, stamp()?, ProviderEvent::Terminal(Outcome::Completed))?;
+                    view.event(Kind::TurnCompleted, "");
+                }
+                Receipt::Measured(usage) => {
+                    let stats = journal::TurnStats {
+                        elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        tokens: usage.map(|u| (u.input_tokens, u.output_tokens)),
+                    };
+                    runtime.complete_with_stats(turn, stamp()?, stats)?;
+                    let mut buf = [0u8; 80];
+                    let mut writer = io::Cursor::new(&mut buf[..]);
+                    stats.write(&mut writer)?;
+                    let len = writer.position() as usize;
+                    view.event(
+                        Kind::TurnCompleted,
+                        std::str::from_utf8(&buf[..len]).expect("ASCII statistics"),
+                    );
+                }
+            }
             view.draw(Phase::Idle, None, out)?;
         } else {
             runtime.receive(turn, stamp()?, ProviderEvent::Lost)?;
@@ -381,17 +469,74 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
     })
 }
 
+enum Pick {
+    Select(usize),
+    Back,
+    Quit,
+}
+
+fn pick(
+    screen: &mut Screen,
+    out: &mut impl Write,
+    scratch: &mut String,
+    title: &str,
+    choices: &[impl AsRef<str>],
+    current: usize,
+    toggle: Key,
+) -> io::Result<Pick> {
+    let mut selected = current;
+    loop {
+        let (w, h) = screen.size();
+        let top = composer::top(h);
+        let pad = composer::padding(w);
+        let count = (h - 1 - top).min(choices.len());
+        let first = selected
+            .saturating_sub(count / 2)
+            .min(choices.len() - count);
+        for row in top..h - 1 {
+            screen.clear_row(row);
+        }
+        composer::divider(screen, title);
+        for (i, label) in choices[first..first + count].iter().enumerate() {
+            let active = first + i == selected;
+            screen.paint(top + i, pad, if active { "> " } else { "  " }, Style::Muted);
+            screen.paint(
+                top + i,
+                pad + 2,
+                label.as_ref(),
+                if active { Style::Heading } else { Style::Muted },
+            );
+        }
+        editor_footer(screen, "Up/Down  Enter Select  Esc Back", Style::Muted);
+        screen.draw(out)?;
+        if !terminal::Terminal::wait_idle(screen.size(), None)? {
+            return Ok(Pick::Back);
+        }
+        match keys::read_with(&mut terminal::Terminal::read_byte, scratch)? {
+            None | Some(Key::Quit) => return Ok(Pick::Quit),
+            Some(Key::Cancel) => return Ok(Pick::Back),
+            Some(k) if k == toggle => return Ok(Pick::Back),
+            Some(Key::Up) => selected = (selected + choices.len() - 1) % choices.len(),
+            Some(Key::Down) => selected = (selected + 1) % choices.len(),
+            Some(Key::Enter) => return Ok(Pick::Select(selected)),
+            _ if terminal::Terminal::size()? != screen.size() => return Ok(Pick::Back),
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -> io::Result<()> {
     let (w, h) = terminal::Terminal::size()?;
     #[cfg(all(unix, feature = "chatgpt-plan"))]
-    let mut connection = selection
-        .map(|(profile, model)| Connection::open(profile, model))
-        .transpose()?;
+    let mut connection: Option<Connection> = None;
     #[cfg(not(all(unix, feature = "chatgpt-plan")))]
     if selection.is_some() {
         return Err(io::Error::other("ChatGPT provider is not compiled in"));
     }
-    let model = selection.map_or("", |(_, model)| model);
+    if selection.is_some_and(|(_, model)| !ovvu::chatgpt_plan::valid_model_id(model)) {
+        return Err(io::Error::other("invalid model identifier"));
+    }
+    let model = selection.map(|(_, model)| model.into());
     if selection.is_some() {
         eprintln!(
             "Using ChatGPT plan. Completed turns from the selected journal are sent with each prompt. Manage usage: https://chatgpt.com/settings/usage"
@@ -399,15 +544,6 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
     }
     let _terminal = terminal::Terminal::enter()?;
     let mut runtime = Runtime::default();
-    let session = if reopen {
-        runtime.open(path)?
-    } else {
-        runtime.create_draft(path)?
-    };
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
-    if reopen && runtime.phase(session)? != Phase::Idle {
-        connection.take();
-    }
     let mut view = View {
         screen: Screen::new(w, h)?,
         transcript: Transcript::default(),
@@ -418,11 +554,22 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
         },
         history: 0,
         model,
+        effort: Default::default(),
     };
-    view.shell.path(session, path);
+    let session = if reopen {
+        view.open_history(&mut runtime, path)?
+    } else {
+        let session = runtime.create_draft(path)?;
+        view.shell.path(session, path);
+        view.replay(&mut runtime, session)?;
+        session
+    };
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    if reopen && runtime.phase(session)? != Phase::Idle {
+        connection.take();
+    }
     let mut out = terminal::output();
     let mut scratch = String::new();
-    view.replay(&mut runtime, session)?;
     view.draw(runtime.phase(session)?, None, &mut out)?;
     loop {
         let key = if terminal::Terminal::wait_idle(view.screen.size(), None)? {
@@ -462,17 +609,19 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                 composer::divider(&mut view.screen, "Help");
                 for (i, line) in [
                     if selection.is_some() {
-                        "Enter send / Ctrl+J newline"
+                        "Ctrl+K model / Ctrl+E effort / Enter send"
                     } else {
                         "No provider / Ctrl+J newline"
                     },
                     "Wheel/PgUp/PgDn history / Ctrl+End latest",
-                    "Ctrl+T details / Esc stop / Ctrl+Q quit",
+                    "Ctrl+J newline / Ctrl+T details / Esc stop / Ctrl+Q quit",
                 ]
                 .iter()
                 .enumerate()
                 {
-                    view.screen.paint(top + i, pad, line, Style::Muted);
+                    if top + i < view.screen.size().1 - 1 {
+                        view.screen.paint(top + i, pad, line, Style::Muted);
+                    }
                 }
                 editor_footer(&mut view.screen, "Esc back", Style::Muted);
                 view.screen.draw(&mut out)?;
@@ -489,17 +638,102 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
+            #[cfg(all(unix, feature = "chatgpt-plan"))]
+            Key::ModelPicker if selection.is_some() && phase == Phase::Idle => {
+                let (profile, _) = selection.expect("selected provider");
+                view.draw(phase, Some("Loading models..."), &mut out)?;
+                if connection.is_none() {
+                    match Connection::open(profile, view.model.as_deref().expect("selected model"))
+                    {
+                        Ok(c) => {
+                            view.model = Some(c.model());
+                            connection = Some(c);
+                        }
+                        Err(_) => {
+                            view.draw(phase, Some("Cannot load models; check profile"), &mut out)?;
+                            continue;
+                        }
+                    }
+                }
+                let c = connection.as_mut().expect("opened connection");
+                let mut quit = false;
+                let result = c.choose_model(|choices, current| {
+                    match pick(
+                        &mut view.screen,
+                        &mut out,
+                        &mut scratch,
+                        "Model",
+                        choices,
+                        current,
+                        Key::ModelPicker,
+                    )? {
+                        Pick::Select(i) => Ok(Some(i)),
+                        Pick::Back => Ok(None),
+                        Pick::Quit => {
+                            quit = true;
+                            Ok(None)
+                        }
+                    }
+                });
+                if quit {
+                    break;
+                }
+                if result.is_err() {
+                    notice = Some("Cannot load model catalog");
+                }
+                let model = c.model();
+                if view.model.as_deref() != Some(model.as_ref()) {
+                    view.effort = Default::default();
+                }
+                view.model = Some(model);
+                view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
+            }
+            Key::EffortPicker if selection.is_some() && phase == Phase::Idle => {
+                use ovvu::chatgpt_plan::Effort;
+                let choices = Effort::ALL.map(Effort::label);
+                match pick(
+                    &mut view.screen,
+                    &mut out,
+                    &mut scratch,
+                    "Requested effort",
+                    &choices,
+                    view.effort as usize,
+                    Key::EffortPicker,
+                )? {
+                    Pick::Select(i) => view.effort = Effort::ALL[i],
+                    Pick::Back => {}
+                    Pick::Quit => break,
+                }
+                view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
+            }
             Key::Enter if selection.is_none() => {
                 notice = Some("No provider selected; use tui-chatgpt");
             }
             #[cfg(all(unix, feature = "chatgpt-plan"))]
             Key::Enter if phase == Phase::Idle && !view.editor.text().trim().is_empty() => {
-                let selected = connection
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("connection scope closed"))?;
-                let prepared = selected.prepare_history(view.editor.text(), |visitor| {
-                    runtime.visit(session, visitor)
-                });
+                let (profile, _) = selection.expect("selected provider");
+                if connection.is_none() {
+                    match Connection::open(profile, view.model.as_deref().expect("selected model"))
+                    {
+                        Ok(c) => {
+                            view.model = Some(c.model());
+                            connection = Some(c);
+                        }
+                        Err(_) => {
+                            view.draw(
+                                phase,
+                                Some("Cannot connect; check profile/model"),
+                                &mut out,
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+                let selected = connection.as_mut().expect("opened connection");
+                let prepared =
+                    selected.prepare_history_effort(view.editor.text(), view.effort, |visitor| {
+                        runtime.visit(session, visitor)
+                    });
                 match prepared {
                     Err(_) => notice = Some("Cannot prepare request; check profile/budget"),
                     Ok(request) => {
@@ -528,7 +762,10 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                             (session, turn),
                             &mut view,
                             &mut out,
-                            (move |emit| request.generate(emit), interrupt),
+                            (
+                                move |emit| request.generate_usage(emit).map(Receipt::Measured),
+                                interrupt,
+                            ),
                             |scratch, saturated| {
                                 if saturated {
                                     keys::read_with(
@@ -619,7 +856,7 @@ mod tests {
             let _ = fs::remove_file(&self.0);
         }
     }
-    fn setup(path: &Path) -> (Runtime, SessionId, View<'static>) {
+    fn setup(path: &Path) -> (Runtime, SessionId, View) {
         let mut runtime = Runtime::default();
         let session = runtime.create(path).unwrap();
         let mut view = View {
@@ -631,7 +868,8 @@ mod tests {
                 ..Default::default()
             },
             history: 0,
-            model: "gpt-6-luna",
+            model: Some("gpt-6-luna".into()),
+            effort: Default::default(),
         };
         view.shell.path(session, path);
         view.replay(&mut runtime, session).unwrap();
@@ -641,6 +879,161 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1));
         Ok(Some(Key::Idle))
     }
+    fn reopen_projection(
+        path: &Path,
+        fused: bool,
+        detail: Detail,
+        size: (usize, usize),
+    ) -> Vec<u8> {
+        let mut runtime = Runtime::default();
+        let mut view = View {
+            screen: Screen::new(size.0, size.1).unwrap(),
+            transcript: Transcript::default(),
+            editor: Editor::default(),
+            shell: Shell {
+                detail,
+                ..Default::default()
+            },
+            history: 0,
+            model: Some("gpt-6-luna".into()),
+            effort: ovvu::chatgpt_plan::Effort::High,
+        };
+        let session = if fused {
+            view.open_history(&mut runtime, path).unwrap()
+        } else {
+            let session = runtime.open(path).unwrap();
+            view.shell.path(session, path);
+            view.replay(&mut runtime, session).unwrap();
+            session
+        };
+        let mut output = Vec::new();
+        view.draw(runtime.phase(session).unwrap(), None, &mut output)
+            .unwrap();
+        runtime.close(session).unwrap();
+        output
+    }
+
+    #[test]
+    fn measured_completion_replays_and_keeps_context_clean() {
+        use ovvu::chatgpt_plan::{Effort, Usage};
+        let tmp = Temp::new();
+        let (mut runtime, session, mut view) = setup(&tmp.0);
+        let turn = runtime.submit(session, 1, "hello", |_, _| Ok(())).unwrap();
+        view.event(Kind::TurnStarted, "hello");
+        let mut ansi = Vec::new();
+        drive::<BATCH_SIZE, BATCH_WAIT_MS>(
+            &mut runtime,
+            (session, turn),
+            &mut view,
+            &mut ansi,
+            (
+                |emit| {
+                    emit("world")?;
+                    Ok(Receipt::Measured(Some(Usage {
+                        input_tokens: 1234,
+                        output_tokens: 567,
+                    })))
+                },
+                || panic!("unexpected cancellation"),
+            ),
+            idle,
+            || Ok((100, 24)),
+        )
+        .unwrap();
+        let mut found = None;
+        runtime
+            .visit(session, |event| {
+                if event.kind == Kind::TurnCompleted {
+                    found = journal::TurnStats::decode(event.text)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(found.unwrap().tokens, Some((1234, 567)));
+        assert!(ansi.windows(b"1234".len()).any(|x| x == b"1234"));
+        assert!(ansi.windows(b"567".len()).any(|x| x == b"567"));
+        assert_eq!(runtime.phase(session).unwrap(), Phase::Idle);
+        let mut request = Vec::new();
+        ovvu::chatgpt_plan::encode_history_effort(
+            "fixture",
+            "next",
+            Effort::High,
+            &mut request,
+            |visitor| runtime.visit(session, visitor),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(v["input"][1]["content"], "world");
+        assert_eq!(v["input"][2]["content"], "next");
+        assert!(!String::from_utf8_lossy(&request).contains("stats/1"));
+        runtime.close(session).unwrap();
+        let before = reopen_projection(&tmp.0, false, Detail::Compact, (100, 24));
+        let after = reopen_projection(&tmp.0, true, Detail::Compact, (100, 24));
+        assert_eq!(before, after);
+        assert!(after.windows(b"1234".len()).any(|x| x == b"1234"));
+    }
+
+    #[test]
+    fn fused_reopen_matches_two_pass_and_reports_matched_wall_time() {
+        use std::time::Instant;
+        let tmp = Temp::new();
+        let mut runtime = Runtime::default();
+        let session = runtime.create(&tmp.0).unwrap();
+        let text = "History **fixture** ñ русский text with markdown.\n".repeat(12);
+        for i in 0..64 {
+            let turn = runtime
+                .submit(session, i * 3, "synthetic history", |_, _| Ok(()))
+                .unwrap();
+            let deltas = [(i * 3 + 1, text.as_str()); 16];
+            runtime.receive_deltas(turn, &deltas).unwrap();
+            runtime
+                .complete_with_stats(
+                    turn,
+                    i * 3 + 2,
+                    journal::TurnStats {
+                        elapsed_ms: 1320,
+                        tokens: Some((1200, 134)),
+                    },
+                )
+                .unwrap();
+        }
+        runtime.close(session).unwrap();
+        let original = fs::read(&tmp.0).unwrap();
+        for detail in [Detail::Compact, Detail::Full] {
+            for size in [(100, 24), (40, 8)] {
+                assert_eq!(
+                    reopen_projection(&tmp.0, false, detail, size),
+                    reopen_projection(&tmp.0, true, detail, size)
+                );
+            }
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        for i in 0..15 {
+            for arm in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                std::hint::black_box(reopen_projection(
+                    &tmp.0,
+                    arm == 1,
+                    Detail::Compact,
+                    (100, 24),
+                ));
+                times[arm].push(start.elapsed().as_micros());
+            }
+        }
+        for t in &mut times {
+            t.sort_unstable();
+        }
+        eprintln!(
+            "reopen bytes={} pairs=15 baseline_p50_us={} fused_p50_us={} baseline_p95_us={} fused_p95_us={}",
+            original.len(),
+            times[0][7],
+            times[1][7],
+            times[0][14],
+            times[1][14]
+        );
+        assert_eq!(fs::read(&tmp.0).unwrap(), original);
+    }
+
     #[test]
     fn history_anchor_survives_new_deltas_and_returns_to_tail() {
         let tmp = Temp::new();
@@ -891,6 +1284,7 @@ mod tests {
                                     }
                                     emit(delta)
                                 })
+                                .map(|_| Receipt::Legacy)
                             },
                             || panic!("unexpected cancellation")
                         ),
@@ -965,7 +1359,7 @@ mod tests {
                 (
                     |emit| {
                         emit("Hello")?;
-                        emit(", world!")
+                        emit(", world!").map(|_| Receipt::Legacy)
                     },
                     || panic!("unexpected cancellation")
                 ),
@@ -1062,7 +1456,7 @@ mod tests {
                     blocked
                         .recv_timeout(Duration::from_secs(2))
                         .map_err(io::Error::other)?;
-                    emit("not a confirmed remote cancellation")
+                    emit("not a confirmed remote cancellation").map(|_| Receipt::Legacy)
                 },
                 || {
                     // Check the persisted file before releasing the blocked worker.
@@ -1132,13 +1526,17 @@ fn offline_startup_frame_matches_native_key_oracle() {
             ..Default::default()
         },
         history: 0,
-        model: "",
+        model: None,
+        effort: Default::default(),
     };
     view.shell.path(session, &path);
     view.replay(&mut runtime, session).unwrap();
     let mut wire = Vec::new();
     view.draw(Phase::Idle, None, &mut wire).unwrap();
-    assert!(wire.windows(b"^P Help".len()).any(|x| x == b"^P Help"));
+    assert!(
+        wire.windows(b"Ctrl+P Help".len())
+            .any(|x| x == b"Ctrl+P Help")
+    );
     view.editor.insert("z").unwrap();
     view.draw(Phase::Idle, None, &mut wire).unwrap();
     let marker = b"\x1b[37;7H\x1b[0;90mz";

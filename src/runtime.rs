@@ -126,10 +126,12 @@ fn invalid(message: &'static str) -> io::Error {
 // One transition table for admission and replay. No external effects.
 fn transition(phase: Phase, kind: Kind, text: &str) -> io::Result<Phase> {
     use Phase::*;
+    if kind == Kind::TurnCompleted {
+        crate::journal::TurnStats::decode(text)?;
+    }
     if matches!(
         kind,
         Kind::CancelRequested
-            | Kind::TurnCompleted
             | Kind::TurnCancelled
             | Kind::TurnFailed
             | Kind::TurnAbandoned
@@ -222,6 +224,15 @@ impl Runtime {
     }
 
     pub fn open(&mut self, path: &Path) -> io::Result<SessionId> {
+        self.open_projected(path, |_| Ok(()))
+    }
+
+    /// Project validated events during reopen; publish only after success.
+    pub fn open_projected(
+        &mut self,
+        path: &Path,
+        mut project: impl FnMut(Event<'_>) -> io::Result<()>,
+    ) -> io::Result<SessionId> {
         let slot = self.available_slot()?;
         let mut phase = Phase::Idle;
         let mut start = 0;
@@ -231,7 +242,7 @@ impl Runtime {
             if event.kind == Kind::TurnStarted {
                 start = event.sequence;
             }
-            Ok(())
+            project(event)
         })?;
         // Never assume an unfinished remote request did not execute.
         if phase != Phase::Idle {
@@ -792,6 +803,24 @@ impl Runtime {
     }
 
     /// Only call when a terminal provider result is actually known.
+    /// Commit provider-reported usage and local elapsed time in the same
+    /// terminal frame. No second sync, lifecycle field or statistics store.
+    pub fn complete_with_stats(
+        &mut self,
+        turn: TurnId,
+        timestamp_ms: u64,
+        stats: crate::journal::TurnStats,
+    ) -> io::Result<()> {
+        let i = self.turn_slot(turn)?;
+        let mut buf = [0u8; 80];
+        let mut writer = io::Cursor::new(&mut buf[..]);
+        stats.write(&mut writer)?;
+        let len = writer.position() as usize;
+        let text = std::str::from_utf8(&buf[..len]).expect("ASCII statistics");
+        self.commit(i, Kind::TurnCompleted, timestamp_ms, text)?;
+        Ok(())
+    }
+
     fn finish(&mut self, turn: TurnId, timestamp_ms: u64, outcome: Outcome) -> io::Result<()> {
         let i = self.turn_slot(turn)?;
         let kind = match outcome {

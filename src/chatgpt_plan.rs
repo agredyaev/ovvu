@@ -11,6 +11,13 @@ use std::io::{self, BufRead};
 pub const MODELS_URL: &str = "https://api.openai.com/v1/models";
 pub const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 pub const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
+pub fn valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 256
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 const MAX_EVENT: usize = crate::journal::MAX_PAYLOAD;
 
 fn invalid(s: &'static str) -> io::Error {
@@ -87,12 +94,55 @@ impl serde_json::ser::Formatter for Fragment {
     }
 }
 
+/// Explicit request effort. Auto means omit the parameter, not a model claim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Effort {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+impl Effort {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// Encode one explicitly selected live text journal before dispatch.
 /// The same locked, fully validating visitor may be replayed once if a
 /// completed turn exceeded its speculative escaping budget. No cache.
 pub fn encode_history(
     model: &str,
     prompt: &str,
+    out: &mut Vec<u8>,
+    visit: impl FnMut(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
+) -> io::Result<()> {
+    encode_history_effort(model, prompt, Effort::Auto, out, visit)
+}
+
+pub fn encode_history_effort(
+    model: &str,
+    prompt: &str,
+    effort: Effort,
     out: &mut Vec<u8>,
     mut visit: impl FnMut(
         &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
@@ -101,9 +151,17 @@ pub fn encode_history(
     // At most 255 completed pairs plus the new user message. This is
     // operation-local replay metadata, not a retained history index.
     let mut starts = [u64::MAX; 255];
-    match encode_selected_history(model, prompt, out, &mut visit, |_| true, Some(&mut starts))? {
+    match encode_selected_history(
+        model,
+        prompt,
+        effort,
+        out,
+        &mut visit,
+        |_| true,
+        Some(&mut starts),
+    )? {
         Attempt::Complete => Ok(()),
-        Attempt::Replay => replay_selected(model, prompt, out, visit, &starts),
+        Attempt::Replay => replay_selected(model, prompt, effort, out, visit, &starts),
     }
 }
 
@@ -123,6 +181,7 @@ impl Attempt {
 fn replay_selected(
     model: &str,
     prompt: &str,
+    effort: Effort,
     out: &mut Vec<u8>,
     visit: impl FnOnce(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
     starts: &[u64; 255],
@@ -131,6 +190,7 @@ fn replay_selected(
     encode_selected_history(
         model,
         prompt,
+        effort,
         out,
         visit,
         |seq| {
@@ -161,6 +221,7 @@ fn pair_limit(speculative: bool, at: usize, raw: usize) -> usize {
 fn encode_selected_history(
     model: &str,
     prompt: &str,
+    effort: Effort,
     out: &mut Vec<u8>,
     visit: impl FnOnce(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
     mut selected: impl FnMut(u64) -> bool,
@@ -273,7 +334,13 @@ fn encode_selected_history(
             },
         )
         .map_err(io::Error::other)?;
-        w.write_all(b"],\"store\":false,\"stream\":true}")?;
+        w.write_all(b"],\"store\":false,\"stream\":true")?;
+        if effort != Effort::Auto {
+            w.write_all(b",\"reasoning\":{\"effort\":")?;
+            serde_json::to_writer(&mut w, effort.label()).map_err(io::Error::other)?;
+            w.write_all(b"}")?;
+        }
+        w.write_all(b"}")?;
         Ok(Attempt::Complete)
     })();
     if !matches!(result, Ok(Attempt::Complete)) {
@@ -436,11 +503,31 @@ struct Event<'a> {
 /// Decode one response stream, delivering text only. No success without
 /// the explicit completed event. Unknown nonterminal events are ignored;
 /// the text-only adapter refuses tool calls rather than executing them.
-pub fn stream(
+pub fn stream(reader: impl BufRead, delta: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+    stream_usage(reader, delta).map(|_| ())
+}
+
+/// Actual provider-reported counts (output includes reasoning tokens).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+pub fn stream_usage(
     reader: impl BufRead,
     mut delta: impl FnMut(&str) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<Usage>> {
     use std::ops::ControlFlow;
+    #[derive(Deserialize)]
+    struct Completed {
+        response: Option<CompletedResponse>,
+    }
+    #[derive(Deserialize)]
+    struct CompletedResponse {
+        usage: Option<Usage>,
+    }
+    let mut usage = None;
     crate::sse::read(reader, |frame| {
         let e: Event<'_> =
             serde_json::from_slice(frame).map_err(|_| invalid("invalid Responses event"))?;
@@ -451,7 +538,15 @@ pub fn stream(
                     .map(|text| text.0.as_ref())
                     .ok_or_else(|| invalid("missing text delta"))?,
             )?,
-            "response.completed" => return Ok(ControlFlow::Break(())),
+            "response.completed" => {
+                // Optional metadata cannot fabricate usage or invalidate
+                // the existing text completion contract.
+                usage = serde_json::from_slice::<Completed>(frame)
+                    .ok()
+                    .and_then(|e| e.response)
+                    .and_then(|r| r.usage);
+                return Ok(ControlFlow::Break(()));
+            }
             "response.failed" | "response.incomplete" | "error" => {
                 return Err(invalid("Responses stream failed"));
             }
@@ -462,7 +557,8 @@ pub fn stream(
             _ => {}
         }
         Ok(ControlFlow::Continue(()))
-    })
+    })?;
+    Ok(usage)
 }
 
 #[cfg(test)]
@@ -492,6 +588,55 @@ mod tests {
         ));
         assert!(matches!(&catalog.models[0].display_name, Cow::Owned(s) if s == "Escaped Name"));
     }
+    #[test]
+    fn effort_and_reported_usage_are_explicit() {
+        let mut wire = Vec::new();
+        for effort in Effort::ALL {
+            encode_history_effort("fixture", "hello", effort, &mut wire, |_| Ok(0)).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+            if effort == Effort::Auto {
+                assert!(request.get("reasoning").is_none());
+            } else {
+                assert_eq!(request["reasoning"]["effort"], effort.label());
+            }
+        }
+        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n";
+        for (usage, expected) in [
+            (
+                r#"{"input_tokens":1200,"output_tokens":134}"#,
+                Some(Usage {
+                    input_tokens: 1200,
+                    output_tokens: 134,
+                }),
+            ),
+            (
+                r#"{"input_tokens":0,"output_tokens":0}"#,
+                Some(Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                }),
+            ),
+            ("null", None),
+            (r#"{"input_tokens":-1,"output_tokens":134}"#, None),
+            (r#"{"input_tokens":4}"#, None),
+        ] {
+            let frame = format!(
+                "{delta}data: {{\"type\":\"response.completed\",\"response\":{{\"usage\":{usage}}}}}\n\n"
+            );
+            let mut answer = String::new();
+            assert_eq!(
+                stream_usage(Cursor::new(frame), |s| {
+                    answer.push_str(s);
+                    Ok(())
+                })
+                .unwrap(),
+                expected
+            );
+            assert_eq!(answer, "hello");
+        }
+        assert!(stream_usage(Cursor::new(delta), |_| Ok(())).is_err());
+    }
+
     #[test]
     fn exact_preview_request() {
         let mut bytes = Vec::new();

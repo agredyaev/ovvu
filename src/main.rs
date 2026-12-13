@@ -26,8 +26,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(any(feature = "fixtures", all(test, unix, feature = "chatgpt-plan")))]
+use ovvu::runtime::Outcome;
 #[cfg(any(feature = "fixtures", all(unix, feature = "chatgpt-plan")))]
-use ovvu::runtime::{Outcome, ProviderEvent};
+use ovvu::runtime::ProviderEvent;
 #[cfg(feature = "fixtures")]
 use ovvu::{
     provider::{Model, Step},

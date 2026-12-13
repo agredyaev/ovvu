@@ -701,17 +701,24 @@ fn body_shape(bytes: &[u8]) -> &'static str {
 }
 fn consume_smoke(
     reader: impl BufRead,
-    mut delta: impl FnMut(&str) -> io::Result<()>,
+    delta: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
+    consume_smoke_usage(reader, delta).map(|_| ())
+}
+
+fn consume_smoke_usage(
+    reader: impl BufRead,
+    mut delta: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<Option<super::Usage>> {
     let mut has_text = false;
-    super::stream(reader, |text| {
+    let usage = super::stream_usage(reader, |text| {
         has_text |= !text.is_empty();
         delta(text)
     })?;
     if !has_text {
         return Err(error("Responses completed without text"));
     }
-    Ok(())
+    Ok(usage)
 }
 
 // Never emit arbitrary response text or credentials. Only bounded protocol
@@ -823,22 +830,17 @@ fn ms(d: Duration) -> f64 {
 
 /// Validated, exclusively locked account and selected model. No credentials
 /// leave this module; the caller explicitly supplies the text conversation.
-pub struct Connection<'a> {
+pub struct Connection {
     local: Local,
     access_token: Box<str>,
     expires_at: u64,
     agent: ureq::Agent,
-    model: &'a str,
+    model: std::sync::Arc<str>,
 }
 
-impl<'a> Connection<'a> {
-    pub fn open(dir: &Path, model: &'a str) -> io::Result<Self> {
-        if model.is_empty()
-            || model.len() > 256
-            || !model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+impl Connection {
+    pub fn open(dir: &Path, model: &str) -> io::Result<Self> {
+        if !super::valid_model_id(model) {
             return Err(error("invalid model identifier"));
         }
         let local = Local::open(dir, false)?;
@@ -850,8 +852,44 @@ impl<'a> Connection<'a> {
             access_token,
             expires_at,
             agent,
-            model,
+            model: model.into(),
         })
+    }
+
+    pub fn model(&self) -> std::sync::Arc<str> {
+        self.model.clone()
+    }
+
+    /// The catalog exists only while the picker is open.
+    pub fn choose_model(
+        &mut self,
+        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<()> {
+        self.renew()?;
+        let wire = get(&self.agent, MODELS_URL, Some(&self.access_token))?;
+        let mut choices = Vec::new();
+        super::models(&wire, |id, _| {
+            if choices.len() >= 1024 || !super::valid_model_id(id) {
+                return Err(error("invalid model choice catalog"));
+            }
+            choices.push(std::sync::Arc::<str>::from(id));
+            Ok(())
+        })?;
+        if choices.is_empty() {
+            return Err(error("empty model catalog"));
+        }
+        drop(wire);
+        let current = choices
+            .iter()
+            .position(|m| m.as_ref() == self.model.as_ref())
+            .unwrap_or(0);
+        if let Some(i) = choose(&choices, current)? {
+            self.model = choices
+                .get(i)
+                .ok_or_else(|| error("invalid model selection"))?
+                .clone();
+        }
+        Ok(())
     }
 
     /// Close this selected account's transport scope, including blocked reads.
@@ -879,9 +917,9 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
-    pub fn prepare(&mut self, input: &[Message<'_>]) -> io::Result<Prepared<'_, 'a>> {
+    pub fn prepare(&mut self, input: &[Message<'_>]) -> io::Result<Prepared<'_>> {
         let mut wire = Vec::new();
-        super::encode(self.model, input, &mut wire)?;
+        super::encode(&self.model, input, &mut wire)?;
         Ok(Prepared {
             connection: self,
             wire,
@@ -894,9 +932,25 @@ impl<'a> Connection<'a> {
         visit: impl FnMut(
             &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
         ) -> io::Result<u64>,
-    ) -> io::Result<Prepared<'_, 'a>> {
+    ) -> io::Result<Prepared<'_>> {
         let mut wire = Vec::new();
-        super::encode_history(self.model, prompt, &mut wire, visit)?;
+        super::encode_history(&self.model, prompt, &mut wire, visit)?;
+        Ok(Prepared {
+            connection: self,
+            wire,
+        })
+    }
+
+    pub fn prepare_history_effort(
+        &mut self,
+        prompt: &str,
+        effort: super::Effort,
+        visit: impl FnMut(
+            &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
+        ) -> io::Result<u64>,
+    ) -> io::Result<Prepared<'_>> {
+        let mut wire = Vec::new();
+        super::encode_history_effort(&self.model, prompt, effort, &mut wire, visit)?;
         Ok(Prepared {
             connection: self,
             wire,
@@ -979,7 +1033,7 @@ impl<'a> Connection<'a> {
         self.renew_if_needed(|c| {
             let (token, expiry) =
                 connected(&c.local, &c.agent, Some((&c.access_token, c.expires_at)))?;
-            validate_model(&c.agent, &token, c.model)?;
+            validate_model(&c.agent, &token, &c.model)?;
             Ok((token, expiry))
         })
     }
@@ -1054,8 +1108,8 @@ impl<'a> Connection<'a> {
 
 /// Encoded request bound to the exact validated connection. Owned wire only;
 /// no history copy or credentials leave the adapter.
-pub struct Prepared<'c, 'a> {
-    connection: &'c mut Connection<'a>,
+pub struct Prepared<'c> {
+    connection: &'c mut Connection,
     wire: Vec<u8>,
 }
 fn validate_model(a: &ureq::Agent, token: &str, model: &str) -> io::Result<()> {
@@ -1064,7 +1118,7 @@ fn validate_model(a: &ureq::Agent, token: &str, model: &str) -> io::Result<()> {
     }
     Ok(())
 }
-impl Prepared<'_, '_> {
+impl Prepared<'_> {
     // The existing worker owns the mutable connection. A cancellation closure
     // retains only an Arc-backed Agent handle, not credentials or a new worker.
     pub fn interrupt(&self) -> impl FnMut() + use<> {
@@ -1074,6 +1128,15 @@ impl Prepared<'_, '_> {
     pub fn generate(self, emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
         self.connection.renew()?;
         self.connection.send(&self.wire, emit)
+    }
+
+    pub fn generate_usage(
+        self,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Option<super::Usage>> {
+        self.connection.renew()?;
+        self.connection
+            .send_with(&self.wire, None, |reader| consume_smoke_usage(reader, emit))
     }
 }
 
@@ -1241,7 +1304,7 @@ pub fn transport_bench(dir: &Path, model: &str, pairs: usize) -> io::Result<()> 
         &mut wire,
     )?;
     fn probe(
-        c: &Connection<'_>,
+        c: &Connection,
         wire: &[u8],
         drain: bool,
         connects: &ConnectStats,
@@ -2213,7 +2276,7 @@ mod tests {
             access_token: token,
             expires_at: expiry,
             agent: agent(),
-            model: "fixture",
+            model: "fixture".into(),
         };
         let request = connection
             .prepare(&[Message {
@@ -2471,7 +2534,7 @@ mod tests {
                     access_token,
                     expires_at,
                     agent: a,
-                    model: "fixture",
+                    model: "fixture".into(),
                 };
                 assert_eq!(c.access_token.len(), 2048);
                 report_profile(
@@ -2502,7 +2565,7 @@ mod tests {
             access_token,
             expires_at,
             agent: agent(),
-            model: "fixture",
+            model: "fixture".into(),
         };
         const N: usize = 10000;
         for round in 0..11 {
@@ -2557,7 +2620,7 @@ mod tests {
             access_token,
             expires_at,
             agent: agent(),
-            model: "fixture",
+            model: "fixture".into(),
         };
         #[cfg(target_pointer_width = "64")]
         assert_eq!(std::mem::size_of::<Connection>(), 96);

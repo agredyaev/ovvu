@@ -691,13 +691,13 @@ impl Transcript {
 
     /// One scan, one existing desired plane. Circular addressing is local
     /// to replay; normalize before exposing the screen to the caller.
-    pub fn replay(
+    pub fn replay<T>(
         &mut self,
         screen: &mut Screen,
         region: (usize, usize, usize, usize),
         detail: Detail,
-        visit: impl FnOnce(&mut dyn FnMut(Event<'_>) -> std::io::Result<()>) -> std::io::Result<u64>,
-    ) -> std::io::Result<u64> {
+        visit: impl FnOnce(&mut dyn FnMut(Event<'_>) -> std::io::Result<()>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let (top, bottom, left, edge) = region;
         check_region(screen, top, bottom, left, edge);
         let mut target = Live {
@@ -858,6 +858,35 @@ impl Transcript {
         true
     }
 
+    fn compact_stats(&mut self, target: &mut impl Target, stats: crate::journal::TurnStats) {
+        use std::io::Write;
+        if self.row == 0 || self.col != 0 {
+            self.next_row(target);
+        }
+        self.next_row(target);
+        let mut buf = [0u8; 32];
+        let mut out = std::io::Cursor::new(&mut buf[..]);
+        write!(
+            &mut out,
+            "{}.{}s",
+            stats.elapsed_ms / 1000,
+            stats.elapsed_ms / 100 % 10
+        )
+        .expect("bounded duration");
+        let len = out.position() as usize;
+        self.span(target, &buf[..len], Style::Muted);
+        if let Some((input, output)) = stats.tokens {
+            for (arrow, count) in [('↑', input), ('↓', output)] {
+                self.literal(target, "  ", Style::Muted);
+                self.scalar(target, arrow, Style::Muted);
+                let mut out = std::io::Cursor::new(&mut buf[..]);
+                write!(&mut out, "{count}").expect("bounded token count");
+                let len = out.position() as usize;
+                self.span(target, &buf[..len], Style::Muted);
+            }
+        }
+    }
+
     fn push_to(&mut self, target: &mut impl Target, kind: Kind, text: &str, detail: Detail) {
         // Adjacent deltas keep the bounded incomplete word. Every other
         // committed event closes that word before new layout/labels.
@@ -867,7 +896,12 @@ impl Transcript {
         if detail == Detail::Compact {
             // Successful terminal state is represented by the idle composer.
             // Keep nonempty terminal payloads and every abnormal outcome visible.
-            if kind == Kind::TurnCompleted && text.is_empty() {
+            if kind == Kind::TurnCompleted
+                && let Ok(stats) = crate::journal::TurnStats::decode(text)
+            {
+                if let Some(stats) = stats {
+                    self.compact_stats(target, stats);
+                }
                 self.state = Line::Outside;
                 return;
             }
