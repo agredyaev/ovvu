@@ -769,6 +769,9 @@ struct RoundIo {
     reads: std::cell::Cell<Duration>,
     calls: std::cell::Cell<u64>,
     bytes: std::cell::Cell<u64>,
+    drain: bool,
+    tail_bytes: std::cell::Cell<u64>,
+    tail_time: std::cell::Cell<Duration>,
 }
 struct ObservedRead<'a, R> {
     inner: R,
@@ -788,6 +791,31 @@ impl<R: Read> Read for ObservedRead<'_, R> {
         }
         result
     }
+}
+// Diagnostic only. Do not retain trailing body data or execute additional
+// SSE events after the confirmed terminal response. EOF must be reached
+// within the byte cap and the existing request timeout.
+fn consume_response<T>(
+    reader: &mut dyn BufRead,
+    timing: Option<&RoundIo>,
+    consume: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+) -> io::Result<T> {
+    let result = consume(reader)?;
+    if let Some(timing) = timing.filter(|t| t.drain) {
+        let start = Instant::now();
+        let drained = drain_tail(reader);
+        timing.tail_time.set(start.elapsed());
+        timing.tail_bytes.set(drained?);
+    }
+    Ok(result)
+}
+fn drain_tail(reader: &mut dyn BufRead) -> io::Result<u64> {
+    const LIMIT: u64 = 64 * 1024;
+    let n = io::copy(&mut reader.take(LIMIT + 1), &mut io::sink())?;
+    if n > LIMIT {
+        return Err(error("diagnostic HTTP tail exceeds budget"));
+    }
+    Ok(n)
 }
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -919,7 +947,7 @@ impl<'a> Connection<'a> {
             timing,
         });
         if status == 200 && media == "text/event-stream" {
-            consume(&mut reader)
+            consume_response(&mut reader, timing, consume)
         } else if status == 200 && media == "missing" {
             // Some direct-route responses may omit the media header. Only accept
             // a recognized SSE prefix; use the same bounded parser and completion
@@ -930,7 +958,11 @@ impl<'a> Connection<'a> {
                 return Err(response_diagnostic(status, media, id.as_deref(), &prefix));
             }
             let prefix = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
-            consume(&mut std::io::Cursor::new(prefix).chain(reader))
+            consume_response(
+                &mut std::io::Cursor::new(prefix).chain(reader),
+                timing,
+                consume,
+            )
         } else {
             let mut diagnostic = Vec::new();
             let _ = reader.take(16384).read_to_end(&mut diagnostic);
@@ -1060,6 +1092,194 @@ pub fn test(dir: &Path, model: &str) -> io::Result<()> {
         },
     )?;
     writeln!(out, "\nCompleted")?;
+    Ok(())
+}
+
+/// Explicit transport A/B; only the fixed public smoke prompt is sent.
+pub fn transport_bench(dir: &Path, model: &str, pairs: usize) -> io::Result<()> {
+    if !(1..=20).contains(&pairs) {
+        return Err(error("transport benchmark needs 1..20 pairs per arm"));
+    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use ureq::unversioned::{
+        resolver::DefaultResolver,
+        transport::{ConnectionDetails, Connector, DefaultConnector, Transport},
+    };
+
+    #[derive(Debug, Default)]
+    struct ConnectStats {
+        calls: AtomicU64,
+        ns: AtomicU64,
+    }
+    impl ConnectStats {
+        fn snapshot(&self) -> (u64, u64) {
+            (
+                self.calls.load(Ordering::Relaxed),
+                self.ns.load(Ordering::Relaxed),
+            )
+        }
+    }
+    #[derive(Debug)]
+    struct MeasuredConnector {
+        inner: DefaultConnector,
+        stats: Arc<ConnectStats>,
+    }
+    impl Connector for MeasuredConnector {
+        type Out = Box<dyn Transport>;
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            chained: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            self.stats.calls.fetch_add(1, Ordering::Relaxed);
+            let start = Instant::now();
+            let result = self.inner.connect(details, chained);
+            self.stats.ns.fetch_add(
+                start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                Ordering::Relaxed,
+            );
+            result
+        }
+    }
+
+    let start = Instant::now();
+    let mut connection = Connection::open(dir, model)?;
+    let config = connection.agent.config().clone();
+    println!(
+        "[ab] admission_ms={:.3} pairs_per_arm={pairs} requests={}",
+        ms(start.elapsed()),
+        pairs * 4
+    );
+    let mut wire = Vec::new();
+    super::encode(
+        model,
+        &[Message {
+            role: Role::User,
+            content: "Say exactly: Hello, world!",
+        }],
+        &mut wire,
+    )?;
+    fn probe(
+        c: &Connection<'_>,
+        wire: &[u8],
+        drain: bool,
+        connects: &ConnectStats,
+    ) -> io::Result<([f64; 4], u64)> {
+        let before = connects.snapshot();
+        let io = RoundIo {
+            drain,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut first = None;
+        let mut terminal = None;
+        let mut output = String::new();
+        c.send_with(wire, Some(&io), |reader| {
+            consume_smoke(reader, |text| {
+                if !text.is_empty() && first.is_none() {
+                    first = Some(start.elapsed());
+                }
+                if output.len() + text.len() > 1024 {
+                    return Err(error("benchmark text exceeds budget"));
+                }
+                output.push_str(text);
+                Ok(())
+            })?;
+            terminal = Some(start.elapsed());
+            Ok(())
+        })?;
+        if output.trim() != "Hello, world!" {
+            return Err(error("benchmark response did not match fixed answer"));
+        }
+        let ttft = ms(first.ok_or_else(|| error("no benchmark text"))?);
+        let completed = ms(terminal.ok_or_else(|| error("no benchmark terminal"))?);
+        let total = ms(start.elapsed());
+        let headers = ms(io.headers.get());
+        let after = connects.snapshot();
+        let new_connects = after.0 - before.0;
+        let connector_ms = (after.1 - before.1) as f64 / 1_000_000.0;
+        println!(
+            "[ab] headers_ms={headers:.3} ttft_ms={ttft:.3} completed_ms={completed:.3} total_ms={total:.3} drain_ms={:.3} tail_bytes={} new_connector_calls={new_connects} connector_ms={connector_ms:.3}",
+            ms(io.tail_time.get()),
+            io.tail_bytes.get()
+        );
+        Ok(([headers, ttft, completed, total], new_connects))
+    }
+    let mut samples = [Vec::new(), Vec::new()];
+    let mut probe_reused = [0usize; 2];
+    let mut probe_connects = [0u64; 2];
+    // AB/BA order reduces drift; each pair starts with a fresh transport.
+    // Probe always stops at terminal, so only the preceding prime differs.
+    for i in 0..pairs {
+        for arm in [i % 2, 1 - i % 2] {
+            connection.renew()?;
+            let connects = Arc::new(ConnectStats::default());
+            connection.agent = ureq::Agent::with_parts(
+                config.clone(),
+                MeasuredConnector {
+                    inner: DefaultConnector::default(),
+                    stats: connects.clone(),
+                },
+                DefaultResolver::default(),
+            );
+            let label = if arm == 0 { "stop" } else { "drain" };
+            println!("[ab] pair={} arm={label} phase=prime", i + 1);
+            let (prime, prime_connects) = probe(&connection, &wire, arm == 1, &connects)?;
+            if prime_connects == 0 {
+                return Err(error("benchmark cold connection counter did not trigger"));
+            }
+            connection.local.check()?;
+            if expires_soon(connection.expires_at)? {
+                return Err(error(
+                    "credentials near expiry; restart benchmark after renewal",
+                ));
+            }
+            println!("[ab] pair={} arm={label} phase=probe", i + 1);
+            let (next, new_connects) = probe(&connection, &wire, false, &connects)?;
+            probe_reused[arm] += usize::from(new_connects == 0);
+            probe_connects[arm] += new_connects;
+            samples[arm].push((prime, next));
+        }
+    }
+    for (arm, rows) in samples.iter().enumerate() {
+        let label = if arm == 0 { "stop" } else { "drain" };
+        println!(
+            "[ab-summary] arm={label} probes={} probes_without_new_connector={} probe_new_connector_calls={}",
+            rows.len(),
+            probe_reused[arm],
+            probe_connects[arm]
+        );
+        for (index, metric) in ["headers", "ttft", "completed", "total"]
+            .into_iter()
+            .enumerate()
+        {
+            for (phase, which) in [("prime", 0), ("probe", 1), ("pair_sum", 2)] {
+                if which == 2 && index != 3 {
+                    continue;
+                }
+                let mut values: Vec<f64> = rows
+                    .iter()
+                    .map(|(a, b)| match which {
+                        0 => a[index],
+                        1 => b[index],
+                        _ => a[index] + b[index],
+                    })
+                    .collect();
+                values.sort_by(f64::total_cmp);
+                let quantile =
+                    |q: f64| values[((values.len() as f64 * q).ceil() as usize).max(1) - 1];
+                println!(
+                    "[ab-summary] arm={label} phase={phase} metric={metric} n={} p50_ms={:.3} p95_ms={:.3}",
+                    values.len(),
+                    quantile(0.5),
+                    quantile(0.95)
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1219,6 +1439,31 @@ mod tests {
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
+    #[test]
+    fn diagnostic_drain_is_bounded_and_only_after_success() {
+        let timing = RoundIo {
+            drain: true,
+            ..Default::default()
+        };
+        let mut reader = std::io::Cursor::new(b"tail");
+        assert_eq!(
+            consume_response(&mut reader, Some(&timing), |_| Ok(42)).unwrap(),
+            42
+        );
+        assert_eq!(timing.tail_bytes.get(), 4);
+        assert_eq!(reader.position(), 4);
+        let mut reader = std::io::Cursor::new(b"tail");
+        assert!(
+            consume_response::<()>(&mut reader, Some(&timing), |_| Err(error("bad terminal")))
+                .is_err()
+        );
+        assert_eq!(reader.position(), 0);
+        let mut reader = std::io::Cursor::new(vec![b'x'; 65537]);
+        assert!(drain_tail(&mut reader).is_err());
+        let mut reader = std::io::Cursor::new(b"tail");
+        assert!(consume_response(&mut reader, None, |_| Ok(())).is_ok());
+        assert_eq!(reader.position(), 0);
+    }
     #[test]
     fn response_errors_are_bounded_and_do_not_echo_messages() {
         let diagnostic = response_diagnostic(403, "application/json", Some("req_fixture"), br#"{"error":{"code":"subscription_sharing_user_not_eligible","param":"model","message":"secret text"}}"#).to_string();
