@@ -724,50 +724,48 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
             Key::ModelPicker if selection.is_some() && phase == Phase::Idle => {
                 let (profile, _) = selection.expect("selected provider");
                 view.draw(phase, Some("Loading models..."), &mut out)?;
-                if connection.is_none() {
-                    match Connection::open(profile, view.model.as_deref().expect("selected model"))
-                    {
-                        Ok(c) => {
-                            view.model = Some(c.model());
-                            connection = Some(c);
-                        }
-                        Err(_) => {
-                            view.draw(phase, Some("Cannot load models; check profile"), &mut out)?;
-                            continue;
-                        }
-                    }
-                }
-                let c = connection.as_mut().expect("opened connection");
                 let mut quit = false;
-                let result = c.choose_model(|choices, current| {
-                    match pick(
-                        &mut view.screen,
-                        &mut out,
-                        &mut scratch,
-                        "Model",
-                        choices,
-                        current,
-                        Key::ModelPicker,
-                    )? {
-                        Pick::Select(i) => Ok(Some(i)),
-                        Pick::Back => Ok(None),
-                        Pick::Quit => {
-                            quit = true;
-                            Ok(None)
-                        }
+                let choose = |choices: &[std::sync::Arc<str>], current| match pick(
+                    &mut view.screen,
+                    &mut out,
+                    &mut scratch,
+                    "Model",
+                    choices,
+                    current,
+                    Key::ModelPicker,
+                )? {
+                    Pick::Select(i) => Ok(Some(i)),
+                    Pick::Back => Ok(None),
+                    Pick::Quit => {
+                        quit = true;
+                        Ok(None)
                     }
-                });
+                };
+                let result = if let Some(c) = connection.as_mut() {
+                    c.choose_model(choose)
+                } else {
+                    Connection::open_picker(
+                        profile,
+                        view.model.as_deref().expect("selected model"),
+                        choose,
+                    )
+                    .map(|c| {
+                        connection = Some(c);
+                    })
+                };
                 if quit {
                     break;
                 }
                 if result.is_err() {
                     notice = Some("Cannot load model catalog");
                 }
-                let model = c.model();
-                if view.model.as_deref() != Some(model.as_ref()) {
-                    view.effort = Default::default();
+                if let Some(c) = connection.as_ref() {
+                    let model = c.model();
+                    if view.model.as_deref() != Some(model.as_ref()) {
+                        view.effort = Default::default();
+                    }
+                    view.model = Some(model);
                 }
-                view.model = Some(model);
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
             Key::EffortPicker if selection.is_some() && phase == Phase::Idle => {

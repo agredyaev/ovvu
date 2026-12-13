@@ -840,19 +840,53 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(dir: &Path, model: &str) -> io::Result<Self> {
+        Self::open_admitted(dir, model, |agent, token, model| {
+            validate_model(agent, token, model)?;
+            Ok(model.into())
+        })
+    }
+
+    fn open_admitted(
+        dir: &Path,
+        model: &str,
+        admit: impl FnOnce(&ureq::Agent, &str, &str) -> io::Result<std::sync::Arc<str>>,
+    ) -> io::Result<Self> {
         if !super::valid_model_id(model) {
             return Err(error("invalid model identifier"));
         }
         let local = Local::open(dir, false)?;
         let agent = agent();
         let (access_token, expires_at) = connected(&local, &agent, None)?;
-        validate_model(&agent, &access_token, model)?;
+        let model = admit(&agent, &access_token, model)?;
         Ok(Self {
             local,
             access_token,
             expires_at,
             agent,
-            model: model.into(),
+            model,
+        })
+    }
+
+    /// Cold picker validates the initial model and selects from one catalog.
+    pub fn open_picker(
+        dir: &Path,
+        model: &str,
+        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<Self> {
+        Self::open_picker_with(dir, model, model_catalog, choose)
+    }
+
+    fn open_picker_with(
+        dir: &Path,
+        model: &str,
+        fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
+        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<Self> {
+        Self::open_admitted(dir, model, |agent, token, model| {
+            let choices = catalog_choices(fetch(agent, token)?)?;
+            let current = catalog_member(&choices, model)?;
+            Ok(select_choice(&choices, current, choose)?
+                .unwrap_or_else(|| choices[current].clone()))
         })
     }
 
@@ -865,29 +899,37 @@ impl Connection {
         &mut self,
         choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
-        self.renew()?;
-        let wire = get(&self.agent, MODELS_URL, Some(&self.access_token))?;
-        let mut choices = Vec::new();
-        super::models(&wire, |id, _| {
-            if choices.len() >= 1024 || !super::valid_model_id(id) {
-                return Err(error("invalid model choice catalog"));
-            }
-            choices.push(std::sync::Arc::<str>::from(id));
-            Ok(())
+        self.choose_model_with(
+            |c| connected(&c.local, &c.agent, Some((&c.access_token, c.expires_at))),
+            model_catalog,
+            choose,
+        )
+    }
+
+    fn choose_model_with(
+        &mut self,
+        renew: impl FnOnce(&Self) -> io::Result<(Box<str>, u64)>,
+        mut fetch: impl FnMut(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
+        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<()> {
+        let mut refreshed = None;
+        self.renew_if_needed(|c| {
+            let (token, expiry) = renew(c)?;
+            let choices = catalog_choices(fetch(&c.agent, &token)?)?;
+            catalog_member(&choices, &c.model)?;
+            refreshed = Some(choices);
+            Ok((token, expiry))
         })?;
-        if choices.is_empty() {
-            return Err(error("empty model catalog"));
-        }
-        drop(wire);
+        let choices = match refreshed {
+            Some(choices) => choices,
+            None => catalog_choices(fetch(&self.agent, &self.access_token)?)?,
+        };
         let current = choices
             .iter()
             .position(|m| m.as_ref() == self.model.as_ref())
             .unwrap_or(0);
-        if let Some(i) = choose(&choices, current)? {
-            self.model = choices
-                .get(i)
-                .ok_or_else(|| error("invalid model selection"))?
-                .clone();
+        if let Some(model) = select_choice(&choices, current, choose)? {
+            self.model = model;
         }
         Ok(())
     }
@@ -1112,8 +1154,49 @@ pub struct Prepared<'c> {
     connection: &'c mut Connection,
     wire: Vec<u8>,
 }
+fn model_catalog(a: &ureq::Agent, token: &str) -> io::Result<Vec<u8>> {
+    get(a, MODELS_URL, Some(token))
+}
+
+fn catalog_choices(wire: Vec<u8>) -> io::Result<Vec<std::sync::Arc<str>>> {
+    let mut choices = Vec::new();
+    super::models(&wire, |id, _| {
+        if choices.len() >= 1024 || !super::valid_model_id(id) {
+            return Err(error("invalid model choice catalog"));
+        }
+        choices.push(std::sync::Arc::<str>::from(id));
+        Ok(())
+    })?;
+    if choices.is_empty() {
+        return Err(error("empty model catalog"));
+    }
+    Ok(choices)
+}
+
+fn catalog_member(choices: &[std::sync::Arc<str>], model: &str) -> io::Result<usize> {
+    choices
+        .iter()
+        .position(|m| m.as_ref() == model)
+        .ok_or_else(|| error("model not in account catalog"))
+}
+
+fn select_choice(
+    choices: &[std::sync::Arc<str>],
+    current: usize,
+    choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+) -> io::Result<Option<std::sync::Arc<str>>> {
+    choose(choices, current)?
+        .map(|i| {
+            choices
+                .get(i)
+                .cloned()
+                .ok_or_else(|| error("invalid model selection"))
+        })
+        .transpose()
+}
+
 fn validate_model(a: &ureq::Agent, token: &str, model: &str) -> io::Result<()> {
-    if !super::contains_model(&get(a, MODELS_URL, Some(token))?, model)? {
+    if !super::contains_model(&model_catalog(a, token)?, model)? {
         return Err(error("model not in account catalog"));
     }
     Ok(())
@@ -2243,6 +2326,210 @@ mod tests {
         .iter()
         .map(|s| s.capacity())
         .sum()
+    }
+
+    struct PickerFixture(std::path::PathBuf);
+    impl PickerFixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("ovvu-picker-{}", opaque().unwrap()));
+            let local = Local::open(&path, true).unwrap();
+            local
+                .save(&fixture_profile(local.host().unwrap(), 2048))
+                .unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for PickerFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn picker_wire(n: usize) -> Vec<u8> {
+        let models = (0..n).map(|i| serde_json::json!({
+            "slug":format!("fixture-{i}"),"display_name":format!("Fixture {i}"),"visibility":"list"
+        })).collect::<Vec<_>>();
+        serde_json::to_vec(&serde_json::json!({"models":models})).unwrap()
+    }
+
+    fn picker_ab<const SINGLE: bool>(
+        path: &Path,
+        wire: &[u8],
+        selected: Option<usize>,
+    ) -> (std::sync::Arc<str>, usize, usize) {
+        use std::cell::Cell;
+        let requests = Cell::new(0);
+        let bytes = Cell::new(0);
+        let fetch = |_: &ureq::Agent, token: &str| {
+            assert_eq!(token.len(), 2048);
+            requests.set(requests.get() + 1);
+            bytes.set(bytes.get() + wire.len());
+            Ok(wire.to_vec())
+        };
+        let choose = |choices: &[std::sync::Arc<str>], current: usize| {
+            assert_eq!(current, 0);
+            assert_eq!(choices[current].as_ref(), "fixture-0");
+            Ok(selected)
+        };
+        let c = if SINGLE {
+            Connection::open_picker_with(path, "fixture-0", fetch, choose).unwrap()
+        } else {
+            // Frozen old cold picker: membership GET and then picker GET.
+            let mut c = Connection::open_admitted(path, "fixture-0", |a, t, m| {
+                assert!(super::super::contains_model(&fetch(a, t)?, m)?);
+                Ok(m.into())
+            })
+            .unwrap();
+            c.choose_model_with(|_| panic!("fresh"), fetch, choose)
+                .unwrap();
+            c
+        };
+        (c.model(), requests.get(), bytes.get())
+    }
+
+    #[test]
+    fn picker_single_catalog_preserves_admission_selection_and_cancellation() {
+        let fixture = PickerFixture::new();
+        let wire = picker_wire(16);
+        for selected in [None, Some(0), Some(15)] {
+            let a = picker_ab::<false>(&fixture.0, &wire, selected);
+            let b = picker_ab::<true>(&fixture.0, &wire, selected);
+            assert_eq!(a.0, b.0);
+            assert_eq!((a.1, b.1), (2, 1));
+            assert_eq!((a.2, b.2), (wire.len() * 2, wire.len()));
+        }
+        for bad in [
+            b"{}".as_slice(),
+            b"{\"models\":[]}",
+            b"{\"models\":[{\"slug\":\"fixture-0\",\"display_name\":\"Hidden\",\"visibility\":\"hidden\"}]}",
+            b"{\"models\":[{\"slug\":\"fixture-0\",\"display_name\":\"Fixture\",\"visibility\":\"list\"},{}]}",
+        ] {
+            assert!(Connection::open_picker_with(&fixture.0,"fixture-0",|_,_|Ok(bad.to_vec()),|_,_|panic!("invalid catalog must not reach picker")).is_err());
+        }
+        assert!(
+            Connection::open_picker_with(
+                &fixture.0,
+                "missing",
+                |_, _| Ok(wire.clone()),
+                |_, _| panic!("missing model")
+            )
+            .is_err()
+        );
+        assert!(
+            Connection::open_picker_with(
+                &fixture.0,
+                "fixture-0",
+                |_, _| Ok(wire.clone()),
+                |_, _| Ok(Some(16))
+            )
+            .is_err()
+        );
+        assert!(
+            Connection::open_picker_with(
+                &fixture.0,
+                "fixture-0",
+                |_, _| Ok(wire.clone()),
+                |_, _| Err(error("cancelled UI"))
+            )
+            .is_err()
+        );
+        let mut c = Connection::open_picker_with(
+            &fixture.0,
+            "fixture-0",
+            |_, _| Ok(wire.clone()),
+            |_, _| Ok(None),
+        )
+        .unwrap();
+        let mut calls = 0;
+        c.choose_model_with(
+            |_| panic!("fresh token"),
+            |_, _| {
+                calls += 1;
+                Ok(wire.clone())
+            },
+            |_, _| Ok(Some(1)),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(c.model().as_ref(), "fixture-1");
+        assert!(
+            c.choose_model_with(
+                |_| panic!("fresh token"),
+                |_, _| Ok(wire.clone()),
+                |_, _| Ok(Some(99))
+            )
+            .is_err()
+        );
+        assert_eq!(c.model().as_ref(), "fixture-1");
+
+        // Simulate an actual bound profile rotation, with no live credentials.
+        let mut p = c.local.profile().unwrap().unwrap();
+        p.expires_at = now().unwrap();
+        c.expires_at = p.expires_at;
+        c.local.save(&p).unwrap();
+        calls = 0;
+        c.choose_model_with(
+            |c| {
+                connected_with(
+                    &c.local,
+                    Some((&c.access_token, c.expires_at)),
+                    |mut old| {
+                        old.tokens.access_token = Borrowed("rotated-picker".into());
+                        old.expires_at = now()? + 3600;
+                        c.local.save(&old)?;
+                        Ok(live_token(old))
+                    },
+                )
+            },
+            |_, token| {
+                assert_eq!(token, "rotated-picker");
+                calls += 1;
+                Ok(wire.clone())
+            },
+            |_, current| {
+                assert_eq!(current, 1);
+                Ok(Some(2))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(c.model().as_ref(), "fixture-2");
+        assert_eq!(c.access_token.as_ref(), "rotated-picker");
+        assert_eq!(
+            c.local.profile().unwrap().unwrap().tokens.access_token,
+            "rotated-picker"
+        );
+    }
+
+    #[test]
+    #[ignore = "matched cold picker with synthetic account and counted catalog fetch"]
+    fn picker_catalog_ab() {
+        let fixture = PickerFixture::new();
+        for n in [1, 16, 128, 1024] {
+            let wire = picker_wire(n);
+            for round in 0..12 {
+                for arm in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    let mut requests = 0;
+                    let mut bytes = 0;
+                    let iters = 32;
+                    for _ in 0..iters {
+                        let (model, gets, body) = if arm == 0 {
+                            picker_ab::<false>(&fixture.0, &wire, Some(n - 1))
+                        } else {
+                            picker_ab::<true>(&fixture.0, &wire, Some(n - 1))
+                        };
+                        assert_eq!(model.as_ref(), format!("fixture-{}", n - 1));
+                        requests += gets;
+                        bytes += body;
+                    }
+                    println!(
+                        "picker-ab n={n} round={round} arm={arm} iters={iters} requests={requests} bytes={bytes} ns={}",
+                        start.elapsed().as_nanos()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
