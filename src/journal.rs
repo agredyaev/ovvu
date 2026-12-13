@@ -561,19 +561,46 @@ impl Journal {
         timestamp_ms: u64,
         payload: &[u8],
     ) -> io::Result<()> {
-        let mut h = [0; HEADER];
-        h[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        h[4..6].copy_from_slice(&(kind as u16).to_le_bytes());
-        h[8..16].copy_from_slice(&seq.to_le_bytes());
-        h[16..24].copy_from_slice(&timestamp_ms.to_le_bytes());
-        let header_crc = crc32(&h[..HEADER_FIELDS], &[]).to_le_bytes();
-        h[HEADER_FIELDS..].copy_from_slice(&header_crc);
-        let checksum = crc32(&h, payload).to_le_bytes();
-        self.file.write_all(&h)?;
-        self.file.write_all(payload)?;
-        self.file.write_all(&checksum)?;
-        Ok(())
+        write_frame_to::<true>(&mut *self.file, kind, seq, timestamp_ms, payload)
     }
+}
+
+fn write_frame_to<const VECTORED: bool>(
+    out: &mut impl Write,
+    kind: Kind,
+    seq: u64,
+    timestamp_ms: u64,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut h = [0; HEADER];
+    h[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    h[4..6].copy_from_slice(&(kind as u16).to_le_bytes());
+    h[8..16].copy_from_slice(&seq.to_le_bytes());
+    h[16..24].copy_from_slice(&timestamp_ms.to_le_bytes());
+    let header_crc = crc32(&h[..HEADER_FIELDS], &[]).to_le_bytes();
+    h[HEADER_FIELDS..].copy_from_slice(&header_crc);
+    let checksum = crc32(&h, payload).to_le_bytes();
+    if VECTORED {
+        let mut slices = [
+            io::IoSlice::new(&h),
+            io::IoSlice::new(payload),
+            io::IoSlice::new(&checksum),
+        ];
+        let mut remaining = &mut slices[..];
+        while !remaining.is_empty() {
+            match out.write_vectored(remaining) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => io::IoSlice::advance_slices(&mut remaining, n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        out.write_all(&h)?;
+        out.write_all(payload)?;
+        out.write_all(&checksum)?;
+    }
+    Ok(())
 }
 
 /// Read-only scan with shared OS lock; visitor borrows one reusable payload buffer.
@@ -676,6 +703,177 @@ mod tests {
         j.seal_empty().unwrap();
         assert!(!j.is_healthy());
         assert_eq!(std::fs::read(&q.0).unwrap(), MAGIC);
+    }
+
+    // Simulate short writes, EINTR and a failed suffix without touching a real session.
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+        stop: usize,
+        interrupt: bool,
+        zero: bool,
+        calls: usize,
+    }
+    impl Write for ShortWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[io::IoSlice::new(data)])
+        }
+        fn write_vectored(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.interrupt {
+                self.interrupt = false;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.bytes.len() == self.stop {
+                return if self.zero {
+                    Ok(0)
+                } else {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                };
+            }
+            let mut room = self.limit.min(self.stop - self.bytes.len());
+            let mut n = 0;
+            for slice in slices {
+                let take = slice.len().min(room);
+                self.bytes.extend_from_slice(&slice[..take]);
+                n += take;
+                room -= take;
+                if room == 0 {
+                    break;
+                }
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vectored_frame_matches_scalar_at_every_partial_boundary() {
+        for payload in [b"".as_slice(), b"hello world", "Привет".as_bytes()] {
+            let mut expected = Vec::new();
+            write_frame_to::<false>(&mut expected, Kind::Note, 1, 42, payload).unwrap();
+            for limit in 1..=expected.len() {
+                let mut out = ShortWriter {
+                    bytes: Vec::new(),
+                    limit,
+                    stop: usize::MAX,
+                    interrupt: true,
+                    zero: false,
+                    calls: 0,
+                };
+                write_frame_to::<true>(&mut out, Kind::Note, 1, 42, payload).unwrap();
+                assert_eq!(out.bytes, expected);
+                assert_eq!(out.calls, expected.len().div_ceil(limit) + 1);
+            }
+            for stop in 0..expected.len() {
+                for zero in [false, true] {
+                    let mut out = ShortWriter {
+                        bytes: Vec::new(),
+                        limit: 7,
+                        stop,
+                        interrupt: true,
+                        zero,
+                        calls: 0,
+                    };
+                    let e =
+                        write_frame_to::<true>(&mut out, Kind::Note, 1, 42, payload).unwrap_err();
+                    assert_eq!(
+                        e.kind(),
+                        if zero {
+                            io::ErrorKind::WriteZero
+                        } else {
+                            io::ErrorKind::BrokenPipe
+                        }
+                    );
+                    assert_eq!(out.bytes, expected[..stop]);
+                }
+            }
+            let mut out = ShortWriter {
+                bytes: Vec::new(),
+                limit: usize::MAX,
+                stop: usize::MAX,
+                interrupt: false,
+                zero: false,
+                calls: 0,
+            };
+            write_frame_to::<true>(&mut out, Kind::Note, 1, 42, payload).unwrap();
+            assert_eq!(out.calls, 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "matched physical frame writes, identical CRC and sync policy"]
+    fn vectored_frame_ab() {
+        use std::time::Instant;
+        fn arm<const V: bool>(
+            payload: &[u8],
+            batch: usize,
+            count: usize,
+            durable: bool,
+        ) -> (u128, u128, Vec<u8>) {
+            let p = Temp::new();
+            let mut j = Journal::create(&p.0).unwrap();
+            let mut write_ns = 0;
+            let mut sync_ns = 0;
+            for group in 0..count / batch {
+                let before = j.state;
+                j.state = WriterState::Poisoned;
+                let start = Instant::now();
+                for i in 0..batch {
+                    write_frame_to::<V>(
+                        &mut *j.file,
+                        Kind::TextDelta,
+                        (group * batch + i) as u64,
+                        42,
+                        payload,
+                    )
+                    .unwrap();
+                }
+                write_ns += start.elapsed().as_nanos();
+                if durable {
+                    let start = Instant::now();
+                    j.sync_written(before, ((group + 1) * batch) as u64)
+                        .unwrap();
+                    sync_ns += start.elapsed().as_nanos();
+                }
+            }
+            drop(j);
+            let wire = std::fs::read(&p.0).unwrap();
+            assert_eq!(
+                visit(&p.0, |e| {
+                    assert_eq!(e.text.as_bytes(), payload);
+                    Ok(())
+                })
+                .unwrap(),
+                count as u64
+            );
+            (write_ns, sync_ns, wire)
+        }
+        for len in [0, 5, 64, 1024, 8192] {
+            let payload = vec![b'x'; len];
+            for (batch, durable, count) in [(16, false, 1024), (1, true, 64), (16, true, 256)] {
+                for round in 0..10 {
+                    let mut first = None;
+                    for v in [round % 2, 1 - round % 2] {
+                        let (write, sync, wire) = if v == 0 {
+                            arm::<false>(&payload, batch, count, durable)
+                        } else {
+                            arm::<true>(&payload, batch, count, durable)
+                        };
+                        println!(
+                            "writev len={len} batch={batch} durable={durable} count={count} round={round} arm={v} write_ns={write} sync_ns={sync}"
+                        );
+                        if let Some(expected) = first.take() {
+                            assert_eq!(wire, expected)
+                        } else {
+                            first = Some(wire);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
