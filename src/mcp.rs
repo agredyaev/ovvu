@@ -331,12 +331,15 @@ enum SseField {
     Ignore,
 }
 
+#[cfg(test)]
 enum SseFrame<'a> {
     Notification,
     Response(Response<'a>),
 }
+#[cfg(test)]
 struct SseFields;
 
+#[cfg(test)]
 impl<'de> serde::de::Visitor<'de> for SseFields {
     type Value = SseFrame<'de>;
 
@@ -395,6 +398,7 @@ impl<'de> serde::de::Visitor<'de> for SseFields {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn sse_response_span(id: u64, bytes: &[u8]) -> io::Result<Option<ResultSpan>> {
     if bytes.len() > MAX_MESSAGE {
         return Err(invalid("response exceeds wire budget"));
@@ -509,6 +513,203 @@ impl<'de> serde::de::Visitor<'de> for PageRows<'_> {
     }
 }
 
+impl<'de> serde::de::DeserializeSeed<'de> for PageRows<'_> {
+    type Value = Option<Cow<'de, str>>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_struct("ListPage", &["tools", "nextCursor"], self)
+    }
+}
+
+// One exclusive page transaction. It borrows the existing catalog and
+// pagination scratch, and never survives an exchange.
+pub(crate) struct DiscoveryPage<'a> {
+    rows: ToolRows<'a>,
+    cursor: &'a mut String,
+}
+enum PageResult<'de> {
+    Parsed(Option<Cow<'de, str>>),
+    Raw(&'de RawValue),
+}
+enum DirectPage<'de> {
+    Notification,
+    Response(PageResult<'de>),
+}
+struct PageEnvelope<'a> {
+    id: u64,
+    rows: ToolRows<'a>,
+}
+impl<'de> serde::de::Visitor<'de> for PageEnvelope<'_> {
+    type Value = DirectPage<'de>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a discovery envelope")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::{Error, IgnoredAny};
+        let (mut version, mut id, mut method) = (None, None, None);
+        let mut result = None;
+        let mut rows = Some(self.rows);
+        let mut extra = false;
+        while let Some(field) = map.next_key()? {
+            match field {
+                SseField::Jsonrpc if version.is_none() => version = Some(map.next_value::<&str>()?),
+                SseField::Id if id.is_none() => id = Some(map.next_value::<Option<u64>>()?),
+                SseField::Method if method.is_none() => {
+                    method = Some(map.next_value::<Option<&str>>()?)
+                }
+                SseField::Result if result.is_none() => {
+                    // Only write rows once the matching version and id are
+                    // known. Reordered envelopes keep the borrowed raw value
+                    // until all header fields have been validated.
+                    result = Some(
+                        if version == Some("2.0")
+                            && id == Some(Some(self.id))
+                            && method.is_none()
+                            && !extra
+                        {
+                            PageResult::Parsed(
+                                map.next_value_seed(PageRows(rows.take().expect("single result")))?,
+                            )
+                        } else {
+                            PageResult::Raw(map.next_value()?)
+                        },
+                    );
+                }
+                SseField::Error | SseField::Ignore => {
+                    extra = true;
+                    map.next_value::<IgnoredAny>()?;
+                }
+                _ => return Err(A::Error::custom("duplicate discovery envelope field")),
+            }
+        }
+        match (version, method.flatten(), id.flatten(), result) {
+            (Some("2.0"), Some(name), None, _) if name.starts_with("notifications/") => {
+                Ok(DirectPage::Notification)
+            }
+            (Some("2.0"), None, Some(id), Some(result))
+                if id == self.id && method.is_none() && !extra =>
+            {
+                Ok(DirectPage::Response(result))
+            }
+            _ => Err(A::Error::custom("invalid discovery envelope")),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PageProgress {
+    Notification,
+    Complete,
+    More,
+}
+
+impl DiscoveryPage<'_> {
+    fn reborrow_rows(&mut self) -> ToolRows<'_> {
+        ToolRows {
+            catalog: self.rows.catalog,
+            namespace: self.rows.namespace,
+            qualified: self.rows.qualified,
+        }
+    }
+
+    fn decode_rows<'de>(&mut self, bytes: &'de [u8]) -> io::Result<Option<Cow<'de, str>>> {
+        let mut decoder = serde_json::Deserializer::from_slice(bytes);
+        let next = decoder
+            .deserialize_struct(
+                "ListPage",
+                &["tools", "nextCursor"],
+                PageRows(self.reborrow_rows()),
+            )
+            .map_err(|_| invalid("invalid tool discovery page"))?;
+        decoder
+            .end()
+            .map_err(|_| invalid("invalid tool discovery page"))?;
+        Ok(next)
+    }
+
+    fn advance(&mut self, next: Option<Cow<'_, str>>) -> io::Result<bool> {
+        let Some(next) = next else {
+            return Ok(false);
+        };
+        if next.is_empty() || next.len() > MAX_CURSOR || self.cursor == next.as_ref() {
+            return Err(invalid("invalid or repeated cursor"));
+        }
+        match next {
+            Cow::Borrowed(value) => {
+                self.cursor.clear();
+                self.cursor.push_str(value);
+            }
+            Cow::Owned(value) => *self.cursor = value,
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn decode_span(&mut self, bytes: &[u8], span: ResultSpan) -> io::Result<bool> {
+        let result = bytes
+            .get(span.0)
+            .ok_or_else(|| invalid("invalid response result span"))?;
+        let next = self.decode_rows(result)?;
+        self.advance(next)
+    }
+
+    // The old RawValue parser validates UTF-8 of the entire result, even
+    // values the typed page ignores. Do not lose that check. Exceptional
+    // shapes/errors use the original decoder to preserve exact semantics.
+    pub(crate) fn try_direct(
+        &mut self,
+        id: u64,
+        bytes: &[u8],
+        sse: bool,
+    ) -> io::Result<Option<PageProgress>> {
+        if bytes.len() > MAX_MESSAGE {
+            return Ok(None);
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Ok(None);
+        };
+        let start = self.rows.catalog.len();
+        let mut decoder = serde_json::Deserializer::from_str(text);
+        let frame = decoder
+            .deserialize_map(PageEnvelope {
+                id,
+                rows: self.reborrow_rows(),
+            })
+            .and_then(|frame| {
+                decoder.end()?;
+                Ok(frame)
+            });
+        match frame {
+            Ok(DirectPage::Notification) if sse => {
+                self.rows.catalog.truncate(start);
+                Ok(Some(PageProgress::Notification))
+            }
+            Ok(DirectPage::Response(result)) => {
+                let next = match result {
+                    PageResult::Parsed(next) => next,
+                    PageResult::Raw(raw) => self.decode_rows(raw.get().as_bytes())?,
+                };
+                Ok(Some(if self.advance(next)? {
+                    PageProgress::More
+                } else {
+                    PageProgress::Complete
+                }))
+            }
+            _ => {
+                self.rows.catalog.truncate(start);
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) fn decode_json(&mut self, id: u64, bytes: &[u8]) -> io::Result<bool> {
+        match self.try_direct(id, bytes, false)? {
+            Some(PageProgress::More) => Ok(true),
+            Some(PageProgress::Complete) => Ok(false),
+            Some(PageProgress::Notification) => unreachable!("JSON is not SSE"),
+            None => self.decode_span(bytes, response_span(id, bytes)?),
+        }
+    }
+}
+
 impl Rpc {
     /// Build catalog rows directly from bounded pages. Namespace is an
     /// immutable caller-assigned endpoint alias, not authority. Names are
@@ -520,19 +721,31 @@ impl Rpc {
         namespace: &str,
         mut exchange: impl FnMut(&[u8], &mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<usize> {
-        self.discover_decoded(catalog, namespace, |id, request, response| {
+        self.discover_pages(catalog, namespace, |id, request, response, page| {
             exchange(request, response)?;
-            response_span(id, response)
+            page.decode_json(id, response)
         })
     }
 
-    /// Internal transport may validate the envelope while classifying its
-    /// terminal frame. The span must refer to the current response buffer.
+    // Keep the previous two-stage decoder as a differential test oracle.
+    #[cfg(test)]
     pub(crate) fn discover_decoded(
         &mut self,
         catalog: &mut Catalog,
         namespace: &str,
         mut exchange: impl FnMut(u64, &[u8], &mut Vec<u8>) -> io::Result<ResultSpan>,
+    ) -> io::Result<usize> {
+        self.discover_pages(catalog, namespace, |id, request, response, page| {
+            let span = exchange(id, request, response)?;
+            page.decode_span(response, span)
+        })
+    }
+
+    pub(crate) fn discover_pages(
+        &mut self,
+        catalog: &mut Catalog,
+        namespace: &str,
+        mut exchange: impl FnMut(u64, &[u8], &mut Vec<u8>, &mut DiscoveryPage<'_>) -> io::Result<bool>,
     ) -> io::Result<usize> {
         if !valid_namespace(namespace) {
             return Err(invalid("invalid endpoint namespace"));
@@ -548,43 +761,17 @@ impl Rpc {
                         cursor: (!cursor.is_empty()).then_some(cursor.as_str()),
                     },
                 )?;
-                let span = exchange(id, &self.request, &mut self.response)?;
-                let result = self
-                    .response
-                    .get(span.0)
-                    .ok_or_else(|| invalid("invalid response result span"))?;
-                let mut decoder = serde_json::Deserializer::from_slice(result);
-                let next_cursor = decoder
-                    .deserialize_struct(
-                        "ListPage",
-                        &["tools", "nextCursor"],
-                        PageRows(ToolRows {
-                            catalog,
-                            namespace,
-                            qualified: &mut qualified,
-                        }),
-                    )
-                    .map_err(|_| invalid("invalid tool discovery page"))?;
-                decoder
-                    .end()
-                    .map_err(|_| invalid("invalid tool discovery page"))?;
-                match next_cursor {
-                    None => {
-                        catalog.validate_discovered().map_err(io::Error::other)?;
-                        return Ok(catalog.len() - start);
-                    }
-                    Some(next) => {
-                        if next.is_empty() || next.len() > MAX_CURSOR || cursor == next.as_ref() {
-                            return Err(invalid("invalid or repeated cursor"));
-                        }
-                        match next {
-                            Cow::Borrowed(value) => {
-                                cursor.clear();
-                                cursor.push_str(value);
-                            }
-                            Cow::Owned(value) => cursor = value,
-                        }
-                    }
+                let mut page = DiscoveryPage {
+                    rows: ToolRows {
+                        catalog,
+                        namespace,
+                        qualified: &mut qualified,
+                    },
+                    cursor: &mut cursor,
+                };
+                if !exchange(id, &self.request, &mut self.response, &mut page)? {
+                    catalog.validate_discovered().map_err(io::Error::other)?;
+                    return Ok(catalog.len() - start);
                 }
             }
             Err(invalid("discovery page budget exhausted"))
@@ -657,6 +844,123 @@ mod tests {
         )
         .unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn direct_page_matches_raw_oracle() {
+        fn compare(bytes: &[u8]) {
+            use std::hint::black_box;
+            let run = |direct| {
+                let mut rpc = Rpc::default();
+                let mut c = Catalog::default();
+                c.add(EntryKind::Tool, "local.keep", "existing", "{}")
+                    .unwrap();
+                let mut calls = 0;
+                let mut exchange = |_: &[u8], r: &mut Vec<u8>| {
+                    calls += 1;
+                    if calls == 1 {
+                        r.extend_from_slice(black_box(bytes));
+                    } else {
+                        r.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#);
+                    }
+                    Ok(())
+                };
+                let result = if direct {
+                    rpc.discover(&mut c, "local", &mut exchange)
+                } else {
+                    rpc.discover_decoded(&mut c, "local", |id, q, r| {
+                        exchange(q, r)?;
+                        response_span(id, r)
+                    })
+                };
+                let result = result.map_err(|e| (e.kind(), e.to_string()));
+                let rows = (0..c.len())
+                    .map(|i| {
+                        (
+                            c.name(i).unwrap().to_owned(),
+                            c.description(i).unwrap().to_owned(),
+                            c.detail(i).unwrap().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (result, rows, calls, rpc.next_id)
+            };
+            assert_eq!(
+                run(true),
+                run(false),
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+        fn permute(fields: &mut [&str], i: usize, n: &mut usize) {
+            if i == fields.len() {
+                compare(format!("{{{}}}", fields.join(",")).as_bytes());
+                *n += 1;
+            } else {
+                for j in i..fields.len() {
+                    fields.swap(i, j);
+                    permute(fields, i + 1, n);
+                    fields.swap(i, j);
+                }
+            }
+        }
+        let mut n = 0;
+        for result in [
+            r#"{"tools":[]}"#,
+            r#"{"tools":[{"name":"new","description":"A\u0020B\nC","inputSchema":{ "x": [ 1, 2 ] }}]}"#,
+            r#"{"tools":[{"name":"new","inputSchema":{}},{"name":"bad","inputSchema":[]}]}"#,
+            r#"{"tools":[{"name":"keep","inputSchema":{}}]}"#,
+            r#"{"tools":[],"nextCursor":"\u006eext"}"#,
+            r#"{"tools":[],"nextCursor":""}"#,
+            r#"{"tools":[],"nextCursor":null}"#,
+            r#"{"tools":[],"nextCursor":null,"nextCursor":null}"#,
+            r#"{"tools":[],"tools":[]}"#,
+            r#"{"tools":[],"ignored":"\uD800"}"#,
+            r#"{"tools":[],"ignored":1e9999}"#,
+            r#"[[],null]"#,
+            r#"null"#,
+        ] {
+            let r = format!("\"result\":{result}");
+            for extra in [
+                None,
+                Some(r#""other":null"#),
+                Some(r#""method":null"#),
+                Some(r#""error":{"code":-1,"message":"remote"}"#),
+                Some(r#""result":null"#),
+                Some(r#""id":2"#),
+            ] {
+                let mut fields = vec![r#""jsonrpc":"2.0""#, r#""id":1"#, &r];
+                if let Some(extra) = extra {
+                    fields.push(extra);
+                }
+                permute(&mut fields, 0, &mut n);
+            }
+        }
+        assert_eq!(n, 1638);
+        for bytes in [
+            br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}} trailing"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"new","inputSchema":{}}]},"error":null}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"remote"}}"#,
+            br#"{"jsonrpc":"1.0","id":1,"result":{"tools":[]}}"#,
+            br#"{"jsonrpc":"2.0","id":"1","result":{"tools":[]}}"#,
+            br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+            br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#,
+            br#"["2.0",1,{"tools":[]},null]"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[],"ignored":"\q"}}"#,
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"ignored\":\"\xff\"}}",
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"new\",\"inputSchema\":{\"ignored\":\"\xff\"}}]}}",
+            br#"{"\u006asonrpc":"2.0","\u0069d":1,"\u0072esult":{"tools":[]}}"#,
+        ] {
+            compare(bytes);
+        }
+        for depth in [1, 64, 124, 125, 126, 127, 128, 129, 256] {
+            let wire = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"new","inputSchema":{{"nested":{}0{}}}}}]}}}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            compare(wire.as_bytes());
+        }
     }
 
     #[test]
@@ -1055,6 +1359,103 @@ mod tests {
             println!(
                 "MEDIAN size={size} n={n} direct_ns={} bounded_ns={}",
                 rows[0][3], rows[1][3]
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod discovery_probe {
+    use super::*;
+    use crate::process::probe::snapshot;
+    use std::{hint::black_box, io::Write as _, time::Instant};
+
+    fn digest(catalog: &Catalog) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for i in 0..catalog.len() {
+            for s in [catalog.name(i), catalog.description(i), catalog.detail(i)] {
+                for b in s.unwrap().bytes().chain([0xff]) {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        h
+    }
+
+    #[test]
+    #[ignore = "isolated release JSON discovery A/B"]
+    fn discovery_ab() {
+        for (rows, schema, escaped) in [
+            (0, 0, false),
+            (1, 16, false),
+            (16, 64, false),
+            (64, 4096, false),
+            (256, 64, false),
+            (1024, 16, false),
+            (64, 64, true),
+        ] {
+            let mut wire = b"{\"jsonrpc\":\"2.0\",\"id\":".to_vec();
+            let id_at = wire.len();
+            wire.extend_from_slice(b"1000000001");
+            wire.extend_from_slice(b",\"result\":{\"tools\":[");
+            for i in 0..rows {
+                if i != 0 {
+                    wire.push(b',');
+                }
+                let description = if escaped {
+                    r#"A \u0020 B\n C"#
+                } else {
+                    "Example"
+                };
+                write!(wire, r#"{{"name":"tool{i:04}","description":"{description}","inputSchema":{{"description":"{}"}}}}"#, "x".repeat(schema)).unwrap();
+            }
+            wire.extend_from_slice(b"]}}");
+            let mut rpc = Rpc::default();
+            rpc.advance_floor(1_000_000_000);
+            let mut catalog = Catalog::default();
+            let mut id = 1_000_000_001u64;
+            let mut op = |verify| {
+                write!(&mut wire[id_at..id_at + 10], "{id}").unwrap();
+                id += 1;
+                let n = rpc
+                    .discover(&mut catalog, "local", |_, response| {
+                        response.extend_from_slice(black_box(&wire));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(n, rows);
+                let hash = if verify { digest(&catalog) } else { 0 };
+                black_box(&catalog);
+                catalog.truncate(0);
+                hash
+            };
+            let oracle = op(true);
+            let batch = if rows * schema > 65536 || rows >= 1024 {
+                4
+            } else if rows >= 64 {
+                16
+            } else {
+                64
+            };
+            let mut samples = [0u128; 101];
+            let before = snapshot();
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..batch {
+                    op(false);
+                }
+                *sample = start.elapsed().as_nanos() / batch;
+            }
+            let after = snapshot();
+            samples.sort_unstable();
+            println!(
+                "case={rows}-{schema}-{escaped} p50={} p95={} p99={} alloc={} bytes={} wire={oracle:016x} ops={}",
+                samples[50],
+                samples[95],
+                samples[99],
+                after.0 - before.0,
+                after.1 - before.1,
+                101 * batch
             );
         }
     }

@@ -1,8 +1,10 @@
 //! Controlled loopback HTTP transport for the modern MCP codec.
 //! No external URLs, redirects, proxy, credentials, or automatic call retries.
+#[cfg(test)]
+use crate::mcp::{ResultSpan, sse_response_span};
 use crate::{
     catalog::Catalog,
-    mcp::{MAX_MESSAGE, PROTOCOL_VERSION, ResultSpan, Rpc, response_span, sse_response_span},
+    mcp::{DiscoveryPage, MAX_MESSAGE, PROTOCOL_VERSION, PageProgress, Rpc, response_span},
 };
 use serde::Deserialize;
 use std::{
@@ -72,12 +74,12 @@ impl LoopbackHttp {
         catalog: &mut Catalog,
         namespace: &str,
     ) -> io::Result<usize> {
-        rpc.discover_decoded(catalog, namespace, |id, request, response| {
+        rpc.discover_pages(catalog, namespace, |id, request, response, page| {
             self.exchange_routed(request, response, Routing::list(), |frame, sse| {
                 if sse {
-                    decoded_sse_frame(id, frame)
+                    decode_discovery_frame(page, id, frame)
                 } else {
-                    response_span(id, frame).map(Some)
+                    page.decode_json(id, frame).map(Some)
                 }
             })
         })
@@ -200,6 +202,7 @@ fn raw_sse_frame(frame: &[u8]) -> io::Result<Option<()>> {
     }
 }
 
+#[cfg(test)]
 fn decoded_sse_frame(id: u64, frame: &[u8]) -> io::Result<Option<ResultSpan>> {
     // Common object frames (including notifications) are classified and
     // validated once. Preserve the raw boundary's legacy rejection and
@@ -210,6 +213,22 @@ fn decoded_sse_frame(id: u64, frame: &[u8]) -> io::Result<Option<ResultSpan>> {
     match raw_sse_frame(frame)? {
         None => Ok(None),
         Some(()) => response_span(id, frame).map(Some),
+    }
+}
+
+fn decode_discovery_frame(
+    page: &mut DiscoveryPage<'_>,
+    id: u64,
+    frame: &[u8],
+) -> io::Result<Option<bool>> {
+    match page.try_direct(id, frame, true)? {
+        Some(PageProgress::Notification) => Ok(None),
+        Some(PageProgress::Complete) => Ok(Some(false)),
+        Some(PageProgress::More) => Ok(Some(true)),
+        None => match raw_sse_frame(frame)? {
+            None => Ok(None),
+            Some(()) => page.decode_span(frame, response_span(id, frame)?).map(Some),
+        },
     }
 }
 
@@ -445,7 +464,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]},"method":null}"#,
             r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]},"result":null}"#,
         ] {
-            for decoded in [false, true] {
+            for mode in 0..3 {
                 let mut rpc = Rpc::default();
                 let mut catalog = Catalog::default();
                 catalog
@@ -460,16 +479,21 @@ mod tests {
                         format!("data: {last}\n\n").into_bytes()
                     }
                 };
-                let result = if decoded {
-                    rpc.discover_decoded(&mut catalog, "local", |id, _, response| {
+                let result = match mode {
+                    0 => rpc.discover_decoded(&mut catalog, "local", |id, _, response| {
+                        read_sse(Cursor::new(body()), response)?;
+                        response_span(id, response)
+                    }),
+                    1 => rpc.discover_decoded(&mut catalog, "local", |id, _, response| {
                         read_sse_frames(Cursor::new(body()), response, |frame| {
                             decoded_sse_frame(id, frame)
                         })
-                    })
-                } else {
-                    rpc.discover(&mut catalog, "local", |_, response| {
-                        read_sse(Cursor::new(body()), response)
-                    })
+                    }),
+                    _ => rpc.discover_pages(&mut catalog, "local", |id, _, response, page| {
+                        read_sse_frames(Cursor::new(body()), response, |frame| {
+                            decode_discovery_frame(page, id, frame)
+                        })
+                    }),
                 };
                 assert_eq!(page, 2);
                 if last.contains(r#""name":"new2","inputSchema":{}}]}}"#) {
@@ -480,6 +504,54 @@ mod tests {
                     assert_eq!(catalog.len(), 1);
                 }
                 assert_eq!(catalog.name(0), Some("local.keep"));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_sse_discovery_matches_span_oracle() {
+        for prefix in [
+            br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#.as_slice(),
+            br#"{"method":"notifications/progress","id":null,"jsonrpc":"2.0","result":{"tools":[{"name":"never","inputSchema":{}}]}}"#,
+            br#"{"jsonrpc":"2.0","method":"notifications/progress","result":null,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","method":"notifications/progress","id":1}"#,
+            br#"{"jsonrpc":"1.0","method":"notifications/progress"}"#,
+            br#"{"jsonrpc":"2.0","method":"sampling/createMessage"}"#,
+            br#"["2.0","notifications/progress",null]"#,
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":\"\xff\"}",
+        ] {
+            for terminal in [
+                br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"new","inputSchema":{ "x": 1 }}]}}"#.as_slice(),
+                br#"{"result":{"tools":[{"name":"new","inputSchema":{ "x": 1 }}]},"id":1,"jsonrpc":"2.0"}"#,
+                br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+                br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]},"method":null}"#,
+                br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]},"error":null}"#,
+                br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"new","inputSchema":[]}]}}"#,
+                br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}} trailing"#,
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"ignored\":\"\xff\"}}",
+            ] {
+                let mut wire = b"data: ".to_vec();
+                wire.extend_from_slice(prefix);
+                wire.extend_from_slice(b"\r\n\r\ndata: ");
+                wire.extend_from_slice(terminal);
+                wire.extend_from_slice(b"\r\n\r\n");
+                let run = |direct| {
+                    let mut rpc = Rpc::default();
+                    let mut c = Catalog::default();
+                    c.add(crate::catalog::EntryKind::Tool,"local.keep","","{}").unwrap();
+                    let result = if direct {
+                        rpc.discover_pages(&mut c,"local",|id,_,response,page| {
+                            read_sse_frames(Cursor::new(&wire),response,|frame|decode_discovery_frame(page,id,frame))
+                        })
+                    } else {
+                        rpc.discover_decoded(&mut c,"local",|id,_,response| {
+                            read_sse(Cursor::new(&wire),response)?;
+                            response_span(id,response)
+                        })
+                    };
+                    (result.map_err(|e|(e.kind(),e.to_string())), (0..c.len()).map(|i|(c.name(i).unwrap().to_owned(),c.detail(i).unwrap().to_owned())).collect::<Vec<_>>())
+                };
+                assert_eq!(run(true),run(false),"{:?}",String::from_utf8_lossy(&wire));
             }
         }
     }
@@ -765,9 +837,9 @@ mod sse_probe {
     };
 
     fn discover_frame(rpc: &mut Rpc, catalog: &mut Catalog, wire: &[u8]) -> io::Result<usize> {
-        rpc.discover_decoded(catalog, "local", |id, _, response| {
+        rpc.discover_pages(catalog, "local", |id, _, response, page| {
             read_sse_frames(Cursor::new(wire), response, |frame| {
-                decoded_sse_frame(id, frame)
+                decode_discovery_frame(page, id, frame)
             })
         })
     }
