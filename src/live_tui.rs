@@ -899,49 +899,31 @@ pub(super) fn run<C: TextConnection>(
     selection: Option<(&Path, &str)>,
     reopen: bool,
 ) -> io::Result<()> {
-    run_inner::<C>(
-        path,
-        selection,
-        reopen,
-        #[cfg(unix)]
-        None,
-    )
+    run_inner::<C>(path, selection, reopen, false)
 }
 
-// A launcher-selected connection is the same exclusively held owner used
-// by the TUI; do not reopen the profile or fetch the catalog a second time.
-#[cfg(all(
-    unix,
-    any(feature = "chatgpt-plan", feature = "claude-api"),
-    not(feature = "fixtures")
-))]
-pub(super) fn run_connected<C: TextConnection>(
-    path: &Path,
-    profile: &Path,
-    reopen: bool,
-    connection: C,
-) -> io::Result<()> {
-    let model = connection.model();
-    run_inner::<C>(path, Some((profile, &model)), reopen, Some(connection))
+#[cfg(all(unix, not(feature = "fixtures")))]
+pub(super) fn run_managed(path: &Path) -> io::Result<()> {
+    #[cfg(any(feature = "chatgpt-plan", feature = "claude-api"))]
+    type Connection = super::live_provider::ManagedConnection;
+    #[cfg(not(any(feature = "chatgpt-plan", feature = "claude-api")))]
+    type Connection = super::live_provider::SelectedConnection;
+    run_inner::<Connection>(path, None, false, true)
 }
 
 fn run_inner<C: TextConnection>(
     path: &Path,
     selection: Option<(&Path, &str)>,
     reopen: bool,
-    #[cfg(unix)] mut connection: Option<C>,
+    managed: bool,
 ) -> io::Result<()> {
+    #[cfg(unix)]
+    let mut connection: Option<C> = None;
     let (w, h) = terminal::Terminal::size()?;
     if selection.is_some_and(|(_, model)| !C::valid_model(model)) {
         return Err(io::Error::other("invalid model identifier"));
     }
-    let model = selection.map(|(_, model)| {
-        #[cfg(unix)]
-        if let Some(connection) = &connection {
-            return connection.model();
-        }
-        model.into()
-    });
+    let model = selection.map(|(_, model)| model.into());
     if selection.is_some() {
         eprintln!("{}", C::NOTICE);
     }
@@ -974,7 +956,11 @@ fn run_inner<C: TextConnection>(
     }
     let mut out = terminal::output();
     let mut scratch = String::new();
-    view.draw(runtime.phase(session)?, None, &mut out)?;
+    view.draw(
+        runtime.phase(session)?,
+        managed.then_some("Ctrl+O Provider / Ctrl+P Help"),
+        &mut out,
+    )?;
     loop {
         let key = if terminal::Terminal::wait_idle(view.screen.size(), None)? {
             keys::read_with(&mut terminal::Terminal::read_byte, &mut scratch)?
@@ -1013,16 +999,22 @@ fn run_inner<C: TextConnection>(
                 let pad = composer::padding(view.screen.size().0);
                 composer::divider(&mut view.screen, "Help");
                 for (i, line) in [
-                    if selection.is_some() {
-                        if C::SUPPORTS_EFFORT {
+                    if view.model.is_some() {
+                        if view.effort.is_some() {
                             "Ctrl+K model / Ctrl+E effort / Enter send"
                         } else {
                             "Ctrl+K model / Enter send"
                         }
+                    } else if managed {
+                        "Ctrl+O provider / Ctrl+K model"
                     } else {
                         "No provider / Ctrl+J newline"
                     },
-                    "Wheel/PgUp/PgDn history / Ctrl+End latest",
+                    if managed {
+                        "Ctrl+O provider / ovvu auth list"
+                    } else {
+                        "Wheel/PgUp/PgDn history / Ctrl+End latest"
+                    },
                     "Ctrl+J newline / Ctrl+T details / Esc stop / Ctrl+Q quit",
                 ]
                 .iter()
@@ -1047,9 +1039,140 @@ fn run_inner<C: TextConnection>(
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
+            #[cfg(all(unix, not(feature = "fixtures")))]
+            Key::Open | Key::ModelPicker
+                if managed
+                    && phase == Phase::Idle
+                    && (key == Some(Key::Open) || connection.is_none()) =>
+            {
+                use super::launcher::{Provider, selected_profile};
+                let labels = [
+                    "Offline",
+                    if Provider::ChatGpt.blocked().is_none() {
+                        "ChatGPT plan"
+                    } else {
+                        "ChatGPT (not compiled in)"
+                    },
+                    if Provider::Claude.blocked().is_none() {
+                        "Claude (metered API)"
+                    } else {
+                        "Claude (not compiled in)"
+                    },
+                    "GitHub Copilot (blocked)",
+                    "Amazon Quick (blocked)",
+                ];
+                let current = connection
+                    .as_ref()
+                    .and_then(TextConnection::provider)
+                    .and_then(|p| Provider::ALL.iter().position(|&x| x == p))
+                    .map_or(0, |i| i + 1);
+                match pick(
+                    &mut view.screen,
+                    &mut out,
+                    &mut scratch,
+                    "Provider",
+                    (labels.len(), |i| labels[i]),
+                    current,
+                    Key::Open,
+                )? {
+                    Pick::Quit => break,
+                    Pick::Back => {}
+                    Pick::Select(0) => {
+                        connection.take();
+                        view.model = None;
+                        view.effort = None;
+                    }
+                    Pick::Select(i) => {
+                        let provider = Provider::ALL[i - 1];
+                        if provider.blocked().is_some() {
+                            notice = Some("Provider unavailable");
+                        } else if current == i {
+                            notice = Some("Already selected / Ctrl+K Model");
+                        } else if let Ok(profile) = selected_profile(provider) {
+                            // Even within a fresh shell, any existing record has
+                            // unknown durable provenance. Require explicit consent
+                            // before changing the destination of completed context.
+                            let existing = runtime.visit(session, |_| Ok(()))? != 0;
+                            let confirmed = if existing || provider == Provider::Claude {
+                                let prompt = if existing {
+                                    format!("Send history to {} / {:?}?", provider.label(), profile)
+                                } else {
+                                    "Claude uses metered API credits".to_owned()
+                                };
+                                let options = [
+                                    "Cancel",
+                                    if existing && provider == Provider::Claude {
+                                        "Authorize history transfer and metered API"
+                                    } else if existing {
+                                        "Authorize history transfer"
+                                    } else {
+                                        "Authorize metered API"
+                                    },
+                                ];
+                                match pick(
+                                    &mut view.screen,
+                                    &mut out,
+                                    &mut scratch,
+                                    &prompt,
+                                    (options.len(), |i| options[i]),
+                                    0,
+                                    Key::Open,
+                                )? {
+                                    Pick::Select(1) => true,
+                                    Pick::Quit => break,
+                                    _ => false,
+                                }
+                            } else {
+                                true
+                            };
+                            if confirmed {
+                                view.draw(phase, Some("Loading models..."), &mut out)?;
+                                let mut quit = false;
+                                let result = C::open_managed(provider, &profile, |choices| {
+                                    match pick(
+                                        &mut view.screen,
+                                        &mut out,
+                                        &mut scratch,
+                                        "Model",
+                                        (choices.len(), |i| choices.get(i).expect("catalog index")),
+                                        0,
+                                        Key::ModelPicker,
+                                    )? {
+                                        Pick::Select(i) => Ok(Some(i)),
+                                        Pick::Back => Ok(None),
+                                        Pick::Quit => {
+                                            quit = true;
+                                            Ok(None)
+                                        }
+                                    }
+                                });
+                                if quit {
+                                    break;
+                                }
+                                match result {
+                                    Ok(Some(c)) => {
+                                        view.model = Some(c.model());
+                                        view.effort =
+                                            c.supports_effort().then_some(Default::default());
+                                        connection = Some(c);
+                                    }
+                                    Ok(None) => {}
+                                    Err(_) => notice = Some("Cannot connect; check ovvu auth list"),
+                                }
+                            }
+                        } else {
+                            notice = Some(match provider {
+                                Provider::ChatGpt => "Run ovvu auth login chatgpt / auth use",
+                                Provider::Claude => "Run ovvu auth login claude / auth use",
+                                _ => "Provider unavailable",
+                            });
+                        }
+                    }
+                }
+                view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
+            }
             #[cfg(unix)]
-            Key::ModelPicker if selection.is_some() && phase == Phase::Idle => {
-                let (profile, _) = selection.expect("selected provider");
+            Key::ModelPicker if view.model.is_some() && phase == Phase::Idle => {
                 view.draw(phase, Some("Loading models..."), &mut out)?;
                 let mut quit = false;
                 let choose = |choices: &ovvu::provider_wire::ModelChoices, current| match pick(
@@ -1068,12 +1191,17 @@ fn run_inner<C: TextConnection>(
                         Ok(None)
                     }
                 };
-                let result = choose_connection(
-                    &mut connection,
-                    profile,
-                    view.model.as_deref().expect("selected model"),
-                    choose,
-                );
+                let result = if let Some(c) = connection.as_mut() {
+                    c.choose_model(choose)
+                } else {
+                    let (profile, _) = selection.expect("explicit selected provider");
+                    choose_connection(
+                        &mut connection,
+                        profile,
+                        view.model.as_deref().expect("selected model"),
+                        choose,
+                    )
+                };
                 if quit {
                     break;
                 }
@@ -1082,16 +1210,14 @@ fn run_inner<C: TextConnection>(
                 }
                 if let Some(c) = connection.as_ref() {
                     let model = c.model();
-                    if view.model.as_deref() != Some(model.as_ref()) && C::SUPPORTS_EFFORT {
+                    if view.model.as_deref() != Some(model.as_ref()) && c.supports_effort() {
                         view.effort = Some(Default::default());
                     }
                     view.model = Some(model);
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
-            Key::EffortPicker
-                if selection.is_some() && C::SUPPORTS_EFFORT && phase == Phase::Idle =>
-            {
+            Key::EffortPicker if view.effort.is_some() && phase == Phase::Idle => {
                 use ovvu::runtime::Effort;
                 let choices = Effort::ALL.map(Effort::label);
                 match pick(
@@ -1109,13 +1235,21 @@ fn run_inner<C: TextConnection>(
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
-            Key::Enter if selection.is_none() => {
-                notice = Some(super::live_provider::OFFLINE_HINT);
+            Key::Enter if view.model.is_none() => {
+                notice = Some(if managed {
+                    "Ctrl+O select provider / ovvu auth list"
+                } else {
+                    super::live_provider::OFFLINE_HINT
+                });
             }
             #[cfg(unix)]
             Key::Enter if phase == Phase::Idle && !view.editor.text().trim().is_empty() => {
-                let (profile, _) = selection.expect("selected provider");
-                let selected = match ensure_connection(&mut connection, profile, &mut view) {
+                let selected = match if let Some(c) = connection.as_mut() {
+                    Ok(c)
+                } else {
+                    let (profile, _) = selection.expect("explicit selected provider");
+                    ensure_connection(&mut connection, profile, &mut view)
+                } {
                     Ok(c) => c,
                     Err(_) => {
                         view.draw(phase, Some("Cannot connect; check profile/model"), &mut out)?;
@@ -1196,7 +1330,13 @@ fn run_inner<C: TextConnection>(
             // scoped Agent, token and profile lock; keep the local journal/UI.
             connection.take();
         }
-        view.draw(phase, notice, &mut out)?;
+        view.draw(
+            phase,
+            notice.or_else(|| {
+                (managed && view.model.is_none()).then_some("Ctrl+O Provider / Ctrl+P Help")
+            }),
+            &mut out,
+        )?;
     }
     runtime.close(session)
 }

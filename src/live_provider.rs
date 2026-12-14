@@ -29,6 +29,25 @@ pub(super) trait TextConnection: Sized {
     fn valid_model(model: &str) -> bool;
 
     #[cfg(unix)]
+    fn supports_effort(&self) -> bool {
+        Self::SUPPORTS_EFFORT
+    }
+
+    #[cfg(all(unix, not(feature = "fixtures")))]
+    fn provider(&self) -> Option<super::launcher::Provider> {
+        None
+    }
+
+    #[cfg(all(unix, not(feature = "fixtures")))]
+    fn open_managed(
+        _: super::launcher::Provider,
+        _: &Path,
+        _: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
+    ) -> io::Result<Option<Self>> {
+        Err(io::Error::other("provider unavailable"))
+    }
+
+    #[cfg(unix)]
     type Prepared<'a>: TextRequest + 'a
     where
         Self: 'a;
@@ -209,5 +228,166 @@ impl TextRequest for std::convert::Infallible {
     }
     fn generate(self, _: &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Option<Usage>> {
         match self {}
+    }
+}
+
+// The normal shell selects one adapter in process. No second Runtime,
+// transport registry or independent credential copy.
+#[cfg(all(
+    unix,
+    not(feature = "fixtures"),
+    any(feature = "chatgpt-plan", feature = "claude-api")
+))]
+pub(super) enum ManagedConnection {
+    #[cfg(feature = "chatgpt-plan")]
+    ChatGpt(ovvu::chatgpt_plan::live::Connection),
+    #[cfg(feature = "claude-api")]
+    Claude(ovvu::claude_api::Connection),
+}
+
+#[cfg(all(
+    unix,
+    not(feature = "fixtures"),
+    any(feature = "chatgpt-plan", feature = "claude-api")
+))]
+pub(super) enum ManagedRequest<'a> {
+    #[cfg(feature = "chatgpt-plan")]
+    ChatGpt(ovvu::chatgpt_plan::live::Prepared<'a>),
+    #[cfg(feature = "claude-api")]
+    Claude(ovvu::claude_api::Prepared<'a>),
+}
+
+#[cfg(all(
+    unix,
+    not(feature = "fixtures"),
+    any(feature = "chatgpt-plan", feature = "claude-api")
+))]
+impl<'a> TextRequest for ManagedRequest<'a> {
+    fn interrupt(&self) -> impl FnMut() + use<'a> {
+        #[cfg(feature = "chatgpt-plan")]
+        let mut chatgpt = match self {
+            Self::ChatGpt(p) => Some(p.interrupt()),
+            #[cfg(feature = "claude-api")]
+            _ => None,
+        };
+        #[cfg(feature = "claude-api")]
+        let mut claude = match self {
+            Self::Claude(p) => Some(p.interrupt()),
+            #[cfg(feature = "chatgpt-plan")]
+            _ => None,
+        };
+        move || {
+            #[cfg(feature = "chatgpt-plan")]
+            if let Some(interrupt) = &mut chatgpt {
+                interrupt();
+            }
+            #[cfg(feature = "claude-api")]
+            if let Some(interrupt) = &mut claude {
+                interrupt();
+            }
+        }
+    }
+    fn generate(self, emit: &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Option<Usage>> {
+        match self {
+            #[cfg(feature = "chatgpt-plan")]
+            Self::ChatGpt(p) => p.generate_usage(emit),
+            #[cfg(feature = "claude-api")]
+            Self::Claude(p) => p.generate_usage(emit),
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(feature = "fixtures"),
+    any(feature = "chatgpt-plan", feature = "claude-api")
+))]
+impl TextConnection for ManagedConnection {
+    const NOTICE: &'static str = "";
+    const SUPPORTS_EFFORT: bool = false;
+    type Prepared<'a> = ManagedRequest<'a>;
+    fn valid_model(_: &str) -> bool {
+        false
+    }
+    fn supports_effort(&self) -> bool {
+        match self {
+            #[cfg(feature = "chatgpt-plan")]
+            Self::ChatGpt(_) => true,
+            #[cfg(feature = "claude-api")]
+            Self::Claude(_) => false,
+        }
+    }
+    fn provider(&self) -> Option<super::launcher::Provider> {
+        use super::launcher::Provider;
+        Some(match self {
+            #[cfg(feature = "chatgpt-plan")]
+            Self::ChatGpt(_) => Provider::ChatGpt,
+            #[cfg(feature = "claude-api")]
+            Self::Claude(_) => Provider::Claude,
+        })
+    }
+    fn open_managed(
+        provider: super::launcher::Provider,
+        path: &Path,
+        choose: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
+    ) -> io::Result<Option<Self>> {
+        use super::launcher::Provider;
+        match provider {
+            #[cfg(feature = "chatgpt-plan")]
+            Provider::ChatGpt => {
+                ovvu::chatgpt_plan::live::Connection::open_initial_picker(path, choose)
+                    .map(|c| c.map(Self::ChatGpt))
+            }
+            #[cfg(feature = "claude-api")]
+            Provider::Claude => ovvu::claude_api::Connection::open_initial_picker(path, choose)
+                .map(|c| c.map(Self::Claude)),
+            _ => Err(io::Error::other("provider unavailable")),
+        }
+    }
+    fn open(_: &Path, _: &str) -> io::Result<Self> {
+        Err(io::Error::other("select a managed provider first"))
+    }
+    fn open_picker(
+        _: &Path,
+        _: &str,
+        _: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<Self> {
+        Err(io::Error::other("select a managed provider first"))
+    }
+    fn choose_model(
+        &mut self,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<()> {
+        match self {
+            #[cfg(feature = "chatgpt-plan")]
+            Self::ChatGpt(c) => c.choose_model(choose),
+            #[cfg(feature = "claude-api")]
+            Self::Claude(c) => c.choose_model(choose),
+        }
+    }
+    fn model(&self) -> Arc<str> {
+        match self {
+            #[cfg(feature = "chatgpt-plan")]
+            Self::ChatGpt(c) => c.model(),
+            #[cfg(feature = "claude-api")]
+            Self::Claude(c) => c.model(),
+        }
+    }
+    fn prepare<'a>(
+        &'a mut self,
+        prompt: &str,
+        effort: Effort,
+        visit: impl FnMut(&mut dyn FnMut(Event<'_>) -> io::Result<()>) -> io::Result<u64>,
+    ) -> io::Result<Self::Prepared<'a>> {
+        match self {
+            #[cfg(feature = "chatgpt-plan")]
+            Self::ChatGpt(c) => c
+                .prepare_history_effort(prompt, effort, visit)
+                .map(ManagedRequest::ChatGpt),
+            #[cfg(feature = "claude-api")]
+            Self::Claude(c) => c
+                .prepare_history(prompt, effort, visit)
+                .map(ManagedRequest::Claude),
+        }
     }
 }

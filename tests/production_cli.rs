@@ -59,3 +59,71 @@ fn launcher_without_terminal_fails_closed() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("launcher requires a terminal"));
     assert!(out.stdout.is_empty());
 }
+
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[test]
+fn auth_list_and_use_existing_profile_without_reading_credentials() {
+    use std::{
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    };
+    let dir = Temp(std::env::temp_dir().join(format!(
+        "ovvu-auth-cli-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let root = dir.0.join("ovvu-home");
+    let profile = dir.0.join("existing-profile");
+    fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+    let mut credential = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(profile.join("connection.json"))
+        .unwrap();
+    credential.write_all(b"synthetic-not-a-token").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ovvu"))
+            .env("OVVU_HOME", &root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["auth", "list"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("chatgpt\tnot configured"));
+    assert!(!root.exists());
+    assert!(
+        run(&["auth", "use", "chatgpt", profile.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let out = run(&["auth", "list"]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("chatgpt\tconfigured (not verified)"));
+    assert!(text.contains("copilot\tblocked"));
+    assert!(text.contains("quick\tblocked"));
+    assert!(!text.contains("synthetic-not-a-token"));
+    assert_eq!(
+        fs::read(profile.join("connection.json")).unwrap(),
+        b"synthetic-not-a-token"
+    );
+    assert_eq!(
+        fs::metadata(root.join("chatgpt.profile"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o077,
+        0
+    );
+    let link = dir.0.join("symlink");
+    std::os::unix::fs::symlink(&profile, &link).unwrap();
+    assert!(
+        !run(&["auth", "use", "chatgpt", link.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(run(&["auth", "list"]).status.success());
+}
