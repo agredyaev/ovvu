@@ -13,7 +13,8 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 - [x] A/S5: bound terminal output index and fold answer parts; exact decoder/continuation A/B (B2 selected).
 - [x] A/S6: neutral byte growth/IEEE CRC ownership; retain protocol-specific writer wrappers after rejected shared-writer A/B.
 - [x] A/S7: compact transient picker IDs, common selection and CLI parsing; matched catalog A/B.
-- [ ] B: native launch, authorized provider/model/effort picker, safe session navigation and transfer consent (S14).
+- [x] B1: native launch menu, explicit provider/profile/journal, first catalog selection and admitted connection handoff; reopen consent; matched cold admission A/B. Physical PTY gate blocked.
+- [ ] B2: in-shell session switching, draft retention and durable provider/account provenance (S14).
 - [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
 - [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
 - [ ] E: no-fixtures release, offline regressions, authorized E2E and native performance; report blocked provider/platform gates.
@@ -123,6 +124,39 @@ Reuse the existing BytesColumn (one byte pool + u32 end offsets) for transient v
 | Claude 1000 | 96526 / 95600 | 101635 / 97431 | 1010 / 22 | 129680 / 40968 |
 
 Selected for reduced transient memory traffic and common picker path; no universal speedup. Small Claude catalogs have +13–14% p50 (absolute +26/+245 ns); 128 rows +607 ns. This is a rare interactive catalog operation, not inference hot path. Larger catalogs eliminate hundreds of allocations; one selected Arc remains. No claims of peak RSS, CPU, actual network GET latency or native UI performance. Raw evidence target/s7-compact-picker-ab.log.
+
+### B1 — native launch and first model admission
+
+On Unix production builds, `ovvu` with no arguments opens a bounded cooked terminal menu. Offline, ChatGPT plan and explicitly confirmed Claude metered API are offered when compiled; Copilot and Quick are listed as blocked (no qualified inference authority/transport). Enter an existing authorized profile directory (login commands remain explicit), choose new or existing journal path, select a model from paged account catalog. Only the chosen profile is opened; cancel releases the owner. The first model picker uses one catalog without a guessed initial model ID, hands that exact Connection into the existing live TUI and reuses its selected Arc, not a second connection/catalog. Ctrl+K/Ctrl+E retain existing model/effort controls (effort only where supported). Ctrl+Q returns to the launch menu; submitted turns are saved, unsent drafts are explicitly not retained on this exit. This is sequential session selection, not concurrent switching. Non-TTY launch fails closed. Existing named CLI commands remain compatible.
+
+V1 journal provenance is unknown: the new menu requires exact SEND HISTORY consent on every remote reopen, showing journal, provider and profile. Claude additionally requires exact METERED. No implicit cross-provider transfer, automatic account discovery or metered fallback. This is an interim explicit-consent gate, not durable provider/account binding; existing explicit --open CLI behavior is unchanged. No live credentials/endpoints accessed during development. Same-UID path mutation is outside this boundary.
+
+Matched A/B in one release test binary: seeded cold picker versus initial unseeded picker, real private synthetic profile and catalog callbacks, one GET-equivalent callback each, same selected ID, 51 alternating batches of 8 operations/arm per size. Identical allocation counts and requested bytes in every case. Median microseconds:
+
+| Provider / models | A | B |
+| --- | ---: | ---: |
+| ChatGPT 1 | 93.765 | 93.510 |
+| ChatGPT 16 | 95.619 | 95.208 |
+| ChatGPT 128 | 110.536 | 110.958 |
+| ChatGPT 1024 | 221.849 | 221.833 |
+| Claude 1 | 65.229 | 65.333 |
+| Claude 16 | 66.062 | 66.145 |
+| Claude 128 | 78.192 | 78.203 |
+| Claude 1000 | 159.244 | 159.921 |
+
+No material median difference (all within 0.5%); p95 ranges from noisy synthetic filesystem timing; no statistical equivalence or actual network speed claim. See target/b1-initial-picker-ab.log. Exact catalog, cancellation, lock ownership, invalid selection and empty-catalog tests cover both adapters; launcher tests cover bounded input, exact consent and model selection. Physical launcher A/B script tests/launcher_pty.py compares explicit offline TUI with scripted no-argument menu using actual PTY, frame and journal equality, terminal restoration, CPU/RSS and key echo. PTY preflight blocked in Rivet (`OSError: out of pty devices`); no physical smoke, CPU/RSS or launch-latency result claimed. The script has not run its workload.
+
+Run a no-fixtures build:
+```sh
+cargo build --release --locked --offline --features chatgpt-plan,claude-api,copilot-direct,quick-ws
+./target/release/ovvu
+```
+For physical launch A/B in a PTY-enabled environment:
+```sh
+uv run --offline --no-project python tests/launcher_pty.py target/release/ovvu --output target/b1-launcher-pty.json
+```
+
+B2: preserve drafts during in-shell session selection, maintain one Runtime and explicit provider/account provenance or transfer consent. Then ordinary tools/memory and independently concurrent children. Do not equate this initial launcher with completed product.
 
 ## Build and test
 

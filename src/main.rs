@@ -1,6 +1,8 @@
 #[cfg(feature = "fixtures")]
 mod delegation;
 mod keys;
+#[cfg(all(unix, not(feature = "fixtures")))]
+mod launcher;
 #[cfg(any(
     not(feature = "fixtures"),
     all(unix, any(feature = "chatgpt-plan", feature = "claude-api"))
@@ -2533,7 +2535,12 @@ fn fixture_stdio() -> io::Result<()> {
 
 fn run() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or_else(usage)?;
+    let Some(command) = args.next() else {
+        #[cfg(all(unix, not(feature = "fixtures")))]
+        return launcher::run();
+        #[cfg(not(all(unix, not(feature = "fixtures"))))]
+        return Err(usage());
+    };
     #[cfg(all(unix, feature = "fixtures"))]
     if command == "fixture-stdio" && args.next().is_none() {
         return fixture_stdio();

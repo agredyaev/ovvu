@@ -50,3 +50,12 @@ fn production_excludes_fixtures_and_preserves_journal_cli() {
     }
     assert_eq!(fs::read(journal).unwrap(), b"LOGVYR\x01\0");
 }
+
+#[cfg(unix)]
+#[test]
+fn launcher_without_terminal_fails_closed() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ovvu")).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("launcher requires a terminal"));
+    assert!(out.stdout.is_empty());
+}

@@ -426,16 +426,52 @@ impl Connection {
         if !valid_model(model) {
             return Err(invalid("invalid Claude model ID"));
         }
+        Self::open_selected(dir, fetch, |wire| select(wire, model).map(Some))?
+            .ok_or_else(|| invalid("Claude model selection cancelled"))
+    }
+
+    fn open_selected(
+        dir: &Path,
+        fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
+        select: impl FnOnce(&[u8]) -> io::Result<Option<Arc<str>>>,
+    ) -> io::Result<Option<Self>> {
         let (local, bytes) = open(dir)?;
         let agent = agent();
         let wire = fetch(&agent, key(&bytes)?)?;
-        let model = select(&wire, model)?;
+        let Some(model) = select(&wire)? else {
+            return Ok(None);
+        };
         local.check()?;
-        Ok(Self {
+        Ok(Some(Self {
             local,
             bytes,
             agent,
             model,
+        }))
+    }
+
+    pub fn open_initial_picker(
+        dir: &Path,
+        choose: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
+    ) -> io::Result<Option<Self>> {
+        Self::open_initial_with(dir, fetch_models, choose)
+    }
+
+    fn open_initial_with(
+        dir: &Path,
+        fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
+        choose: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
+    ) -> io::Result<Option<Self>> {
+        Self::open_selected(dir, fetch, |wire| {
+            let choices = picker_choices(wire)?;
+            if choices.is_empty() {
+                return Err(invalid("no Claude models available"));
+            }
+            choices.select(
+                0,
+                |choices, _| choose(choices),
+                "invalid Claude model selection",
+            )
         })
     }
 
@@ -1019,6 +1055,115 @@ mod tests {
                         )
                         .unwrap()
                         .unwrap()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn initial_claude_picker_requires_valid_catalog_and_releases_cancelled_owner() {
+        let tmp = Scratch::new();
+        let profile = tmp.0.join("profile");
+        let local = Local::open(&profile, true).unwrap();
+        local
+            .write(c"claude.key", b"sk-ant-api03-SYNTHETIC")
+            .unwrap();
+        drop(local);
+        let wire = picker_fixture(16);
+        let mut gets = 0;
+        let c = Connection::open_initial_with(
+            &profile,
+            |_, _| {
+                gets += 1;
+                Ok(wire.clone())
+            },
+            |choices| {
+                assert_eq!(choices.get(15), Some("claude-15"));
+                Ok(Some(15))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(gets, 1);
+        assert_eq!(c.model().as_ref(), "claude-15");
+        assert!(
+            Connection::open_initial_with(
+                &profile,
+                |_, _| panic!("profile lock must precede catalog"),
+                |_| Ok(None)
+            )
+            .is_err()
+        );
+        drop(c);
+        assert!(
+            Connection::open_initial_with(&profile, |_, _| Ok(wire.clone()), |_| Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Connection::open_initial_with(&profile, |_, _| Ok(wire.clone()), |_| Ok(Some(16)))
+                .is_err()
+        );
+        assert!(
+            Connection::open_initial_with(
+                &profile,
+                |_, _| Ok(picker_fixture(0)),
+                |_| panic!("empty catalog")
+            )
+            .is_err()
+        );
+        assert!(
+            Connection::open_initial_with(&profile, |_, _| Ok(wire.clone()), |_| Ok(Some(0)))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[ignore = "matched initial profile/catalog admission vs seeded cold picker"]
+    fn initial_claude_picker_ab() {
+        let tmp = Scratch::new();
+        let profile = tmp.0.join("profile");
+        let local = Local::open(&profile, true).unwrap();
+        local
+            .write(c"claude.key", b"sk-ant-api03-SYNTHETIC")
+            .unwrap();
+        drop(local);
+        for n in [1, 16, 128, 1000] {
+            let wire = picker_fixture(n);
+            let gets = std::cell::Cell::new(0);
+            let fetch = |_: &ureq::Agent, _: &str| {
+                gets.set(gets.get() + 1);
+                Ok(wire.clone())
+            };
+            crate::provider_wire::picker_probe::compare(
+                "shell-claude",
+                n,
+                8,
+                || {
+                    let before = gets.get();
+                    let c = Connection::open_with(&profile, "claude-0", fetch, |wire, model| {
+                        let choices = picker_choices(wire)?;
+                        let current = picker_member(&choices, model)?;
+                        Ok(choices
+                            .select(
+                                current,
+                                |_, _| Ok(Some(n - 1)),
+                                "invalid Claude model selection",
+                            )?
+                            .unwrap())
+                    })
+                    .unwrap();
+                    assert_eq!(gets.get() - before, 1);
+                    c.model()
+                },
+                || {
+                    let before = gets.get();
+                    let c = Connection::open_initial_with(&profile, fetch, |_| Ok(Some(n - 1)))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(gets.get() - before, 1);
+                    c.model()
                 },
             );
         }

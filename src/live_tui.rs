@@ -899,13 +899,49 @@ pub(super) fn run<C: TextConnection>(
     selection: Option<(&Path, &str)>,
     reopen: bool,
 ) -> io::Result<()> {
+    run_inner::<C>(
+        path,
+        selection,
+        reopen,
+        #[cfg(unix)]
+        None,
+    )
+}
+
+// A launcher-selected connection is the same exclusively held owner used
+// by the TUI; do not reopen the profile or fetch the catalog a second time.
+#[cfg(all(
+    unix,
+    any(feature = "chatgpt-plan", feature = "claude-api"),
+    not(feature = "fixtures")
+))]
+pub(super) fn run_connected<C: TextConnection>(
+    path: &Path,
+    profile: &Path,
+    reopen: bool,
+    connection: C,
+) -> io::Result<()> {
+    let model = connection.model();
+    run_inner::<C>(path, Some((profile, &model)), reopen, Some(connection))
+}
+
+fn run_inner<C: TextConnection>(
+    path: &Path,
+    selection: Option<(&Path, &str)>,
+    reopen: bool,
+    #[cfg(unix)] mut connection: Option<C>,
+) -> io::Result<()> {
     let (w, h) = terminal::Terminal::size()?;
-    #[cfg(unix)]
-    let mut connection: Option<C> = None;
     if selection.is_some_and(|(_, model)| !C::valid_model(model)) {
         return Err(io::Error::other("invalid model identifier"));
     }
-    let model = selection.map(|(_, model)| model.into());
+    let model = selection.map(|(_, model)| {
+        #[cfg(unix)]
+        if let Some(connection) = &connection {
+            return connection.model();
+        }
+        model.into()
+    });
     if selection.is_some() {
         eprintln!("{}", C::NOTICE);
     }

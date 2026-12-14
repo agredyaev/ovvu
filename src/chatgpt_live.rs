@@ -901,16 +901,47 @@ impl Connection {
         if !super::valid_model_id(model) {
             return Err(error("invalid model identifier"));
         }
+        Self::open_selected(dir, |agent, token| admit(agent, token, model).map(Some))?
+            .ok_or_else(|| error("model selection cancelled"))
+    }
+
+    fn open_selected(
+        dir: &Path,
+        admit: impl FnOnce(&ureq::Agent, &str) -> io::Result<Option<std::sync::Arc<str>>>,
+    ) -> io::Result<Option<Self>> {
         let local = Local::open(dir, false)?;
         let agent = agent();
         let (access_token, expires_at) = connected(&local, &agent, None)?;
-        let model = admit(&agent, &access_token, model)?;
-        Ok(Self {
+        let Some(model) = admit(&agent, &access_token)? else {
+            return Ok(None);
+        };
+        local.check()?;
+        Ok(Some(Self {
             local,
             access_token,
             expires_at,
             agent,
             model,
+        }))
+    }
+
+    /// Select the initial model from one authorized catalog without a
+    /// guessed model ID. Cancellation releases the exclusive profile lock.
+    pub fn open_initial_picker(
+        dir: &Path,
+        choose: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
+    ) -> io::Result<Option<Self>> {
+        Self::open_initial_with(dir, model_catalog, choose)
+    }
+
+    fn open_initial_with(
+        dir: &Path,
+        fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
+        choose: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
+    ) -> io::Result<Option<Self>> {
+        Self::open_selected(dir, |agent, token| {
+            let choices = super::picker_choices(&fetch(agent, token)?)?;
+            choices.select(0, |choices, _| choose(choices), "invalid model selection")
         })
     }
 
@@ -2585,6 +2616,96 @@ mod tests {
                         .select(current, |_, _| Ok(Some(n - 1)), "invalid model selection")
                         .unwrap()
                         .unwrap()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn initial_picker_without_seed_validates_and_releases_cancelled_owner() {
+        let fixture = PickerFixture::new();
+        let wire = picker_wire(16);
+        let mut gets = 0;
+        let c = Connection::open_initial_with(
+            &fixture.0,
+            |_, _| {
+                gets += 1;
+                Ok(wire.clone())
+            },
+            |choices| {
+                assert_eq!(choices.len(), 16);
+                assert_eq!(choices.get(15), Some("fixture-15"));
+                Ok(Some(15))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(gets, 1);
+        assert_eq!(c.model().as_ref(), "fixture-15");
+        assert!(
+            Connection::open_initial_with(
+                &fixture.0,
+                |_, _| panic!("locked profile must not fetch"),
+                |_| Ok(None)
+            )
+            .is_err()
+        );
+        drop(c);
+        assert!(
+            Connection::open_initial_with(&fixture.0, |_, _| Ok(wire.clone()), |_| Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Connection::open_initial_with(&fixture.0, |_, _| Ok(wire.clone()), |_| Ok(Some(16)))
+                .is_err()
+        );
+        assert!(
+            Connection::open_initial_with(
+                &fixture.0,
+                |_, _| Ok(b"{\"models\":[]}".to_vec()),
+                |_| panic!("empty catalog")
+            )
+            .is_err()
+        );
+        assert!(
+            Connection::open_initial_with(&fixture.0, |_, _| Ok(wire.clone()), |_| Ok(Some(0)))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[ignore = "matched initial profile/catalog admission vs seeded cold picker"]
+    fn initial_chatgpt_picker_ab() {
+        let fixture = PickerFixture::new();
+        for n in [1, 16, 128, 1024] {
+            let wire = picker_wire(n);
+            let gets = std::cell::Cell::new(0);
+            let fetch = |_: &ureq::Agent, _: &str| {
+                gets.set(gets.get() + 1);
+                Ok(wire.clone())
+            };
+            crate::provider_wire::picker_probe::compare(
+                "shell-chatgpt",
+                n,
+                8,
+                || {
+                    let before = gets.get();
+                    let c = Connection::open_picker_with(&fixture.0, "fixture-0", fetch, |_, _| {
+                        Ok(Some(n - 1))
+                    })
+                    .unwrap();
+                    assert_eq!(gets.get() - before, 1);
+                    c.model()
+                },
+                || {
+                    let before = gets.get();
+                    let c = Connection::open_initial_with(&fixture.0, fetch, |_| Ok(Some(n - 1)))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(gets.get() - before, 1);
+                    c.model()
                 },
             );
         }
