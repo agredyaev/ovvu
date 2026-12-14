@@ -564,173 +564,211 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
     mut geometry: impl FnMut() -> io::Result<(usize, usize)>,
 ) -> io::Result<bool> {
     // Establish the running chrome before any delta-only presentation.
-    view.draw(runtime.phase(session)?, None, out)?;
-    let started = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel::<Delta>(1);
-        let worker = std::thread::Builder::new()
-            .name("ovvu-text".into())
-            .spawn_scoped(scope, move || {
-                generate(&mut |text| {
-                    if text.is_empty() {
-                        return Ok(());
-                    }
-                    tx.send(Delta::new(text))
-                        .map_err(|_| io::Error::other("local stream closed"))
-                })
-            })?;
-        let mut rx = Some(rx);
-        let mut quit = false;
-        let mut scratch = String::new();
-        loop {
-            let mut dirty = false;
-            let mut disconnected = false;
-            let mut saturated = false;
-            if let Some(receiver) = rx.as_ref() {
-                // The first event must already be available. A short group
-                // deadline can collect adjacent arrivals without increasing
-                // the one-slot channel. Keep the 16-event pulse budget and
-                // stop after 64 KiB (one final whole event may cross it).
-                let mut remaining = 16;
-                while remaining != 0 {
-                    let mut owned: [Delta; BATCH] = std::array::from_fn(|_| Delta::EMPTY);
-                    let mut times = [0; BATCH];
-                    let (mut n, mut bytes) = (0, 0usize);
-                    let mut deadline: Option<std::time::Instant> = None;
-                    while n < BATCH.min(remaining) && bytes < 64 * 1024 {
-                        let ready = receiver.try_recv().or_else(|e| {
-                            if e != TryRecvError::Empty || WAIT_MS == 0 {
-                                return Err(e);
-                            }
-                            let Some(deadline) = deadline else {
-                                return Err(e);
-                            };
-                            receiver
-                                .recv_timeout(
-                                    deadline.saturating_duration_since(std::time::Instant::now()),
-                                )
-                                .map_err(|e| match e {
-                                    mpsc::RecvTimeoutError::Timeout => TryRecvError::Empty,
-                                    mpsc::RecvTimeoutError::Disconnected => {
-                                        TryRecvError::Disconnected
+    let result = (|| {
+        view.draw(runtime.phase(session)?, None, out)?;
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel::<Delta>(1);
+            let worker = std::thread::Builder::new()
+                .name("ovvu-text".into())
+                .spawn_scoped(scope, move || {
+                    generate(&mut |text| {
+                        if text.is_empty() {
+                            return Ok(());
+                        }
+                        tx.send(Delta::new(text))
+                            .map_err(|_| io::Error::other("local stream closed"))
+                    })
+                })?;
+            let mut rx = Some(rx);
+            let mut quit = false;
+            let mut scratch = String::new();
+            let pump =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+                    loop {
+                        let mut dirty = false;
+                        let mut disconnected = false;
+                        let mut saturated = false;
+                        if let Some(receiver) = rx.as_ref() {
+                            // The first event must already be available. A short group
+                            // deadline can collect adjacent arrivals without increasing
+                            // the one-slot channel. Keep the 16-event pulse budget and
+                            // stop after 64 KiB (one final whole event may cross it).
+                            let mut remaining = 16;
+                            while remaining != 0 {
+                                let mut owned: [Delta; BATCH] =
+                                    std::array::from_fn(|_| Delta::EMPTY);
+                                let mut times = [0; BATCH];
+                                let (mut n, mut bytes) = (0, 0usize);
+                                let mut deadline: Option<std::time::Instant> = None;
+                                while n < BATCH.min(remaining) && bytes < 64 * 1024 {
+                                    let ready = receiver.try_recv().or_else(|e| {
+                                        if e != TryRecvError::Empty || WAIT_MS == 0 {
+                                            return Err(e);
+                                        }
+                                        let Some(deadline) = deadline else {
+                                            return Err(e);
+                                        };
+                                        receiver
+                                            .recv_timeout(deadline.saturating_duration_since(
+                                                std::time::Instant::now(),
+                                            ))
+                                            .map_err(|e| match e {
+                                                mpsc::RecvTimeoutError::Timeout => {
+                                                    TryRecvError::Empty
+                                                }
+                                                mpsc::RecvTimeoutError::Disconnected => {
+                                                    TryRecvError::Disconnected
+                                                }
+                                            })
+                                    });
+                                    match ready {
+                                        Ok(text) => {
+                                            if n == 0 && WAIT_MS != 0 {
+                                                deadline = Some(
+                                                    std::time::Instant::now()
+                                                        + Duration::from_millis(WAIT_MS),
+                                                );
+                                            }
+                                            times[n] = stamp()?;
+                                            bytes += text.len();
+                                            owned[n] = text;
+                                            n += 1;
+                                        }
+                                        Err(TryRecvError::Empty) => break,
+                                        Err(TryRecvError::Disconnected) => {
+                                            disconnected = true;
+                                            break;
+                                        }
                                     }
-                                })
-                        });
-                        match ready {
-                            Ok(text) => {
-                                if n == 0 && WAIT_MS != 0 {
-                                    deadline = Some(
-                                        std::time::Instant::now() + Duration::from_millis(WAIT_MS),
+                                }
+                                if n == 1 {
+                                    runtime.receive(
+                                        turn,
+                                        times[0],
+                                        ProviderEvent::Delta(owned[0].as_str()),
+                                    )?;
+                                } else if n > 1 {
+                                    let records: [(u64, &str); BATCH] =
+                                        std::array::from_fn(|i| (times[i], owned[i].as_str()));
+                                    runtime.receive_deltas(turn, &records[..n])?;
+                                }
+                                #[cfg(all(test, unix, feature = "chatgpt-plan"))]
+                                if n != 0 {
+                                    COMMIT_GROUPS.with(|g| g.set(g.get() + 1));
+                                }
+                                if n != 0 && view.history == 0 {
+                                    let region =
+                                        conversation_region(&view.screen, view.shell.detail);
+                                    view.transcript.push_deltas(
+                                        &mut view.screen,
+                                        region,
+                                        view.shell.detail,
+                                        owned[..n].iter().map(Delta::as_str),
                                     );
                                 }
-                                times[n] = stamp()?;
-                                bytes += text.len();
-                                owned[n] = text;
-                                n += 1;
+                                dirty |= n != 0;
+                                remaining -= n;
+                                // A producer may refill the channel during sync_data.
+                                // Check again after a nonempty commit before waiting for input.
+                                if n == 0 || disconnected {
+                                    break;
+                                }
                             }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
-                                disconnected = true;
-                                break;
+                            saturated = remaining == 0;
+                        } else if worker.is_finished() {
+                            disconnected = true;
+                        }
+                        if disconnected {
+                            break;
+                        }
+                        if dirty && view.history == 0 {
+                            view.present(out)?;
+                        }
+                        let key = input(&mut scratch, saturated)?;
+                        if let Some(key) = key
+                            && view.scroll(runtime, session, key)?
+                        {
+                            view.draw(runtime.phase(session)?, None, out)?;
+                        }
+                        if matches!(key, None | Some(Key::Quit | Key::Cancel)) {
+                            quit |= matches!(key, None | Some(Key::Quit));
+                            if rx.is_some() {
+                                runtime.cancel(turn, stamp()?, |_| {
+                                    // Journal-first. Stop the handoff and the scoped transport
+                                    // only after cancellation intent is durable.
+                                    rx.take();
+                                    interrupt();
+                                    Ok(())
+                                })?;
+                                view.event(Kind::CancelRequested, "");
+                                view.draw(Phase::Cancelling, None, out)?;
                             }
                         }
+                        if quit {
+                            // No further input after quit or EOF. The owned worker is
+                            // joined below; a dropped receiver unblocks its handoff.
+                            break;
+                        }
+                        if view.resize(runtime, session, geometry()?)? {
+                            view.draw(runtime.phase(session)?, None, out)?;
+                        }
                     }
-                    if n == 1 {
-                        runtime.receive(turn, times[0], ProviderEvent::Delta(owned[0].as_str()))?;
-                    } else if n > 1 {
-                        let records: [(u64, &str); BATCH] =
-                            std::array::from_fn(|i| (times[i], owned[i].as_str()));
-                        runtime.receive_deltas(turn, &records[..n])?;
-                    }
-                    #[cfg(all(test, unix, feature = "chatgpt-plan"))]
-                    if n != 0 {
-                        COMMIT_GROUPS.with(|g| g.set(g.get() + 1));
-                    }
-                    if n != 0 && view.history == 0 {
-                        let region = conversation_region(&view.screen, view.shell.detail);
-                        view.transcript.push_deltas(
-                            &mut view.screen,
-                            region,
-                            view.shell.detail,
-                            owned[..n].iter().map(Delta::as_str),
-                        );
-                    }
-                    dirty |= n != 0;
-                    remaining -= n;
-                    // A producer may refill the channel during sync_data.
-                    // Check again after a nonempty commit before waiting for input.
-                    if n == 0 || disconnected {
-                        break;
-                    }
-                }
-                saturated = remaining == 0;
-            } else if worker.is_finished() {
-                disconnected = true;
+                    Ok(())
+                }));
+            // Every fatal local exit must shut down the transport before the
+            // scoped join, even if the worker is blocked before its next delta.
+            // Do not fabricate a user cancellation or a remote terminal event.
+            if !matches!(&pump, Ok(Ok(()))) && rx.take().is_some() {
+                interrupt();
             }
-            if disconnected {
-                break;
-            }
-            if dirty && view.history == 0 {
-                view.present(out)?;
-            }
-            let key = input(&mut scratch, saturated)?;
-            if let Some(key) = key
-                && view.scroll(runtime, session, key)?
-            {
-                view.draw(runtime.phase(session)?, None, out)?;
-            }
-            if matches!(key, None | Some(Key::Quit | Key::Cancel)) {
-                quit |= matches!(key, None | Some(Key::Quit));
-                if rx.is_some() {
-                    runtime.cancel(turn, stamp()?, |_| {
-                        // Journal-first. Stop the handoff and the scoped transport
-                        // only after cancellation intent is durable.
-                        rx.take();
-                        interrupt();
-                        Ok(())
-                    })?;
-                    view.event(Kind::CancelRequested, "");
-                    view.draw(Phase::Cancelling, None, out)?;
+            let stopped = rx.is_none();
+            let completed = worker.join().ok().and_then(Result::ok);
+            match pump {
+                Ok(result) => result?,
+                Err(payload) => {
+                    let _ = runtime.receive(turn, 0, ProviderEvent::Lost);
+                    std::panic::resume_unwind(payload);
                 }
             }
-            if quit {
-                // No further input after quit or EOF. The owned worker is
-                // joined below; a dropped receiver unblocks its handoff.
-                break;
-            }
-            if view.resize(runtime, session, geometry()?)? {
-                view.draw(runtime.phase(session)?, None, out)?;
-            }
-        }
-        let stopped = rx.is_none();
-        let completed = worker.join().ok().and_then(Result::ok);
-        if let Some(receipt) = completed.filter(|_| !stopped) {
-            match receipt {
-                #[cfg(all(test, feature = "chatgpt-plan"))]
-                Receipt::Legacy => {
-                    runtime.receive(turn, stamp()?, ProviderEvent::Terminal(Outcome::Completed))?;
-                    view.event(Kind::TurnCompleted, "");
+            if let Some(receipt) = completed.filter(|_| !stopped) {
+                match receipt {
+                    #[cfg(all(test, feature = "chatgpt-plan"))]
+                    Receipt::Legacy => {
+                        runtime.receive(
+                            turn,
+                            stamp()?,
+                            ProviderEvent::Terminal(Outcome::Completed),
+                        )?;
+                        view.event(Kind::TurnCompleted, "");
+                    }
+                    Receipt::Measured(usage) => {
+                        let stats = journal::TurnStats {
+                            elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                            tokens: usage.map(|u| (u.input_tokens, u.output_tokens)),
+                        };
+                        runtime.complete_with_stats_projected(turn, stamp()?, stats, |text| {
+                            view.event(Kind::TurnCompleted, text);
+                        })?;
+                    }
                 }
-                Receipt::Measured(usage) => {
-                    let stats = journal::TurnStats {
-                        elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        tokens: usage.map(|u| (u.input_tokens, u.output_tokens)),
-                    };
-                    runtime.complete_with_stats_projected(turn, stamp()?, stats, |text| {
-                        view.event(Kind::TurnCompleted, text);
-                    })?;
-                }
+                view.draw(Phase::Idle, None, out)?;
+            } else {
+                runtime.receive(turn, stamp()?, ProviderEvent::Lost)?;
+                // Transport closure, HTTP failure and local cancellation are not
+                // confirmed remote terminal outcomes. No retry or next request.
+                view.replay(runtime, session)?;
+                view.draw(Phase::Unresolved, None, out)?;
             }
-            view.draw(Phase::Idle, None, out)?;
-        } else {
-            runtime.receive(turn, stamp()?, ProviderEvent::Lost)?;
-            // Transport closure, HTTP failure and local cancellation are not
-            // confirmed remote terminal outcomes. No retry or next request.
-            view.replay(runtime, session)?;
-            view.draw(Phase::Unresolved, None, out)?;
-        }
-        Ok(quit)
-    })
+            Ok(quit)
+        })
+    })();
+    if result.is_err() {
+        // A poisoned writer already projects Unresolved. A known committed
+        // terminal must remain terminal if only its final redraw failed.
+        let _ = runtime.receive(turn, 0, ProviderEvent::Lost);
+    }
+    result
 }
 
 enum Pick {
@@ -2991,6 +3029,110 @@ mod tests {
         let reopened = runtime.open(&tmp.0).unwrap();
         assert_eq!(runtime.phase(reopened).unwrap(), Phase::Unresolved);
     }
+    #[test]
+    fn fatal_local_stream_errors_interrupt_and_join_before_return() {
+        // The worker is blocked independently of the delta channel. Dropping
+        // just the receiver cannot release it. Timeout is a bounded test
+        // failure oracle, not the cleanup mechanism.
+        for fault in 0..5 {
+            let tmp = Temp::new();
+            let (mut runtime, session, mut view) = setup(&tmp.0);
+            let turn = runtime.submit(session, 1, "first", |_, _| Ok(())).unwrap();
+            view.event(Kind::TurnStarted, "first");
+            let (release, blocked) = mpsc::sync_channel::<()>(1);
+            let (ready, entered) = mpsc::sync_channel::<()>(1);
+            let interrupted = std::cell::Cell::new(0);
+            let joined = std::sync::atomic::AtomicBool::new(false);
+            let fail_output = std::cell::Cell::new(false);
+            struct Output<'a>(&'a std::cell::Cell<bool>);
+            impl Write for Output<'_> {
+                fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                    if self.0.get() {
+                        return Err(io::Error::other("ANSI fault"));
+                    }
+                    Ok(data.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut first = true;
+            let done = &joined;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drive::<BATCH_SIZE, BATCH_WAIT_MS>(
+                    &mut runtime,
+                    (session, turn),
+                    &mut view,
+                    &mut Output(&fail_output),
+                    (
+                        move |emit| {
+                            ready.send(()).unwrap();
+                            if fault == 3 {
+                                emit(&"x".repeat(MAX_PAYLOAD + 1))?;
+                            }
+                            let released = blocked.recv_timeout(Duration::from_secs(2)).is_ok();
+                            done.store(released, Ordering::SeqCst);
+                            Ok(Receipt::Legacy)
+                        },
+                        || {
+                            interrupted.set(interrupted.get() + 1);
+                            release.try_send(()).unwrap();
+                        },
+                    ),
+                    |_, _| {
+                        if std::mem::take(&mut first) {
+                            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+                            match fault {
+                                0 => return Err(io::Error::other("input fault")),
+                                1 => panic!("input panic"),
+                                2 => {
+                                    fail_output.set(true);
+                                    return Ok(Some(Key::PageUp));
+                                }
+                                _ => {}
+                            }
+                        }
+                        idle(&mut String::new(), false)
+                    },
+                    || {
+                        if fault == 4 {
+                            Err(io::Error::other("geometry fault"))
+                        } else if fault == 2 {
+                            Ok((99, 24))
+                        } else {
+                            Ok((100, 24))
+                        }
+                    },
+                )
+            }));
+            if fault == 1 {
+                assert!(result.is_err());
+            } else {
+                let err = result.unwrap().unwrap_err();
+                match fault {
+                    0 => assert_eq!(err.to_string(), "input fault"),
+                    2 => assert_eq!(err.to_string(), "ANSI fault"),
+                    4 => assert_eq!(err.to_string(), "geometry fault"),
+                    _ => {}
+                }
+            }
+            assert_eq!(interrupted.get(), 1, "fault {fault}");
+            assert!(joined.load(Ordering::SeqCst), "fault {fault}");
+            assert_eq!(runtime.phase(session).unwrap(), Phase::Unresolved);
+            let mut kinds = Vec::new();
+            runtime
+                .visit(session, |e| {
+                    kinds.push(e.kind);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(kinds, [Kind::TurnStarted]);
+            runtime.close(session).unwrap();
+            let reopened = runtime.open(&tmp.0).unwrap();
+            assert_eq!(runtime.phase(reopened).unwrap(), Phase::Unresolved);
+        }
+    }
+
     #[test]
     fn live_local_cancel_is_durable_and_not_remote_confirmation() {
         let tmp = Temp::new();

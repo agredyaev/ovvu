@@ -4,6 +4,22 @@ One binary. One memory. Many models.
 
 Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA session state, bounded MCP codecs and explicit feature-gated ChatGPT/Claude text adapters. The default executable contains no synthetic provider or mock command. Its single-session offline TUI supports draft editing and journal viewing, not inference. Provider TUI paths reuse the same editor, admission and journal; Claude live qualification, Quick authorized corporate chat, live tools and multi-session scheduling remain open. See [current C4 architecture and work-elimination review](ARCHITECTURE.md); earlier research entries below describe their original configurations.
 
+## Product completion — current TODO
+
+- [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).
+- [ ] A/S2: common bounded SSE framing; preserve protocol-specific caps, bare-data policy and exact consumption; matched A/B.
+- [ ] A/S3–S7: material diagnostics/memory/picker work elimination; retain full approval verification.
+- [ ] B: native launch, authorized provider/model/effort picker, safe session navigation and transfer consent (S14).
+- [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
+- [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
+- [ ] E: no-fixtures release, offline regressions, authorized E2E and native performance; report blocked provider/platform gates.
+
+First vertical slice: existing authorized ChatGPT route → common shell → ordinary approved memory/tool turn → existing child delegation with independently active live turns. Claude/Copilot/Quick remain explicit directions; no entitlement or metered fallback assumptions.
+
+### S1 lifecycle correctness
+
+Fatal local streaming pump errors/unwind now drop the bounded handoff and invoke the existing independent transport interruption before scoped join. No synthetic CancelRequested/terminal record for an internal fault; preserve original error or resume the panic, mark a still-live turn Unresolved (writer poison also projects Unresolved). A final redraw failure after known durable completion does not reverse completion. No new worker, state column, queue or dependency. The controlled regression covers input error, input panic, ANSI error, oversized journal delta rejection and geometry error while a worker waits on an independent release channel; each checks one interrupt, worker release before return, no terminal record and Unresolved on reopen. This is not a physical disk-write failure or live-network cancellation test. Existing cancel/stream/journal tests and all-features serial release suite: 336 passed, 58 ignored, 0 failed. Targeted regression 70 ms total (five cases); not an A/B throughput metric. fmt and diff checks pass. Rivet sandbox emits nonfatal xcrun cache permission warnings. Native PTY, remote cancellation and actual disk fault injection remain separate gates.
+
 ## Build and test
 
 ```sh
