@@ -4,7 +4,7 @@
 
 A native, data-oriented Rust agent shell. One Runtime owns session state, and an append-only binary Journal preserves conversation history, tool approvals and results. Independent child agents receive compact assignments rather than copies of the parent conversation.
 
-> Development preview — `v0.1.0-dev.1`. Experimental, not production-ready. No open-source license has been selected; this is a private development release.
+> Development preview — latest local release `v0.1.0-dev.1`; working tree version `0.1.0-dev.2` (unreleased). Experimental, not production-ready. No open-source license has been selected.
 
 ## Quick start
 
@@ -46,7 +46,8 @@ evidence and reconcile contradictions.
 - ChatGPT direct sign-in and text/tool-mode requests; Claude workspace API-key text adapter (metered).
 - Scoped memory over binary journals, local Skills and explicitly configured loopback MCP.
 - Up to 32 outstanding child assignments, with four active transport workers. Independent contexts, dynamic roles or selected Skills, individual cancellation and bounded result collection.
-- Turn duration and provider-reported input/output usage when available. Child usage is recorded separately.
+- Turn duration and provider-reported input/output usage when available. Input counts include replayed context; they are not cumulative lifetime spend. Child usage is recorded separately.
+- In the next development candidate, the live composer displays an elapsed timer and reveals the completed reply rather than repainting each fragment. Partial text remains journaled and is recoverable on failure or cancellation.
 
 | Provider | Development status |
 | --- | --- |

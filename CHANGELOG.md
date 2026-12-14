@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-dev.2 — unreleased candidate
+
+- Display a running elapsed timer and reveal replies on completion. SSE delivery and durable delta commits are unchanged; no second full response buffer. Read-only navigation and resize suppress the active reply until it completes. On transport loss, committed partial text is shown as unresolved.
+- Document provider-reported input usage as per-request context (summed across tool rounds), not lifetime spend. Context replay and provider storage policy remain unchanged.
+
 ## 0.1.0-dev.1 — first private development preview
 
 ### Available

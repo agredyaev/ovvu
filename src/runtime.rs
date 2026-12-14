@@ -105,6 +105,11 @@ impl TurnId {
     pub fn session(self) -> SessionId {
         self.session
     }
+
+    /// The durable start of this turn in its own session journal.
+    pub fn start_sequence(self) -> u64 {
+        self.start
+    }
 }
 
 /// A tool call belongs to a turn; its identity is its ToolRequested sequence.

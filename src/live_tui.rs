@@ -46,6 +46,19 @@ mod history_reference;
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use history_reference::history_input;
 
+// Presentation only; the journal continues to receive every admitted delta.
+// Keep no second answer buffer and no background clock.
+#[derive(Clone, Copy)]
+struct PendingPresentation {
+    turn: ovvu::runtime::TurnId,
+    started: std::time::Instant,
+}
+impl PendingPresentation {
+    fn visible(self, event: &journal::Event<'_>) -> bool {
+        event.sequence < self.turn.start_sequence() || event.kind != Kind::TextDelta
+    }
+}
+
 struct View {
     screen: Screen,
     transcript: Transcript,
@@ -56,6 +69,7 @@ struct View {
     model: Option<std::sync::Arc<str>>,
     effort: Option<ovvu::runtime::Effort>,
     failure: Option<String>,
+    pending: Option<PendingPresentation>,
 }
 // Operation-local lower bound, not a row index. A compact TurnStarted
 // resets parser state and begins a fresh row. Every later TurnStarted
@@ -195,6 +209,19 @@ fn failure_label(stage: &str, error: &io::Error) -> String {
 }
 
 impl View {
+    fn hidden(&self, session: SessionId) -> Option<PendingPresentation> {
+        self.pending.filter(|p| p.turn.session() == session)
+    }
+
+    fn finish_presentation(&mut self, runtime: &mut Runtime, session: SessionId) -> io::Result<()> {
+        if self.hidden(session).is_some() {
+            self.pending = None;
+            self.cursor = Default::default();
+            self.replay(runtime, session)?;
+        }
+        Ok(())
+    }
+
     fn open_history(&mut self, runtime: &mut Runtime, path: &Path) -> io::Result<SessionId> {
         self.open_history_mode::<true>(runtime, path)
     }
@@ -253,6 +280,42 @@ impl View {
         runtime: &mut Runtime,
         session: SessionId,
     ) -> io::Result<()> {
+        if let Some(pending) = self.hidden(session) {
+            if self.history == 0 {
+                editor_replay_with(
+                    &mut self.screen,
+                    &mut self.transcript,
+                    runtime,
+                    session,
+                    &self.shell,
+                    |runtime, visitor| {
+                        runtime.visit(session, |event| {
+                            if pending.visible(&event) {
+                                visitor(event)?;
+                            }
+                            Ok(())
+                        })
+                    },
+                )?;
+            } else {
+                let region = conversation_region(&self.screen, self.shell.detail);
+                self.screen.clear();
+                editor_header(&mut self.screen, runtime, session, &self.shell);
+                if self.shell.detail == Detail::Full {
+                    composer::divider(&mut self.screen, "");
+                }
+                let mut projection =
+                    HistoryPage::new_region(&mut self.screen, region, self.history);
+                runtime.visit(session, |event| {
+                    if pending.visible(&event) {
+                        projection.push_detail(event.kind, event.text, self.shell.detail);
+                    }
+                    Ok(())
+                })?;
+                projection.finish(self.shell.detail);
+            }
+            return Ok(());
+        }
         if self.history == 0
             && SUFFIX
             && self.shell.detail == Detail::Compact
@@ -356,7 +419,8 @@ impl View {
         if up && anchor == 1 {
             return Ok(false);
         }
-        if CURSOR {
+        let pending = self.hidden(session);
+        if CURSOR || pending.is_some() {
             let first = if anchor == 0 {
                 // Initial count establishes an absolute anchor. Retain at most
                 // two operation-local candidates, spaced by four viewports.
@@ -369,7 +433,9 @@ impl View {
                 let mut previous = start;
                 let mut current = previous;
                 runtime.visit(session, |event| {
-                    if event.sequence < start.sequence {
+                    if event.sequence < start.sequence
+                        || pending.is_some_and(|p| !p.visible(&event))
+                    {
                         return Ok(());
                     }
                     if count.rows() >= current.row.saturating_add(page * 4) {
@@ -415,7 +481,9 @@ impl View {
             let mut next = self.cursor;
             let target = first.saturating_sub(page * 4);
             runtime.visit(session, |event| {
-                if event.sequence < self.cursor.sequence {
+                if event.sequence < self.cursor.sequence
+                    || pending.is_some_and(|p| !p.visible(&event))
+                {
                     return Ok(());
                 }
                 // On an upward move, the existing absolute anchor proves
@@ -539,11 +607,24 @@ impl View {
         } else {
             "Ctrl+P Help"
         };
+        let mut clock = [0u8; 64];
+        let timer = self.pending.filter(|_| phase == Phase::Running).map(|p| {
+            let mut writer = std::io::Cursor::new(&mut clock[..]);
+            write!(
+                &mut writer,
+                "Working {}s / Esc stop",
+                p.started.elapsed().as_secs()
+            )
+            .expect("bounded timer");
+            writer.position() as usize
+        });
         let status = match phase {
             Phase::Idle if self.history != 0 => "History / Ctrl+End",
             Phase::Idle => controls,
             Phase::Running if self.history != 0 => "History / Esc stop",
-            Phase::Running => "Working / Esc stop",
+            Phase::Running => timer.map_or("Working / Esc stop", |n| {
+                std::str::from_utf8(&clock[..n]).expect("ASCII timer")
+            }),
             Phase::Cancelling => "Closing stream locally",
             Phase::Unresolved => "Unresolved / Ctrl+N new",
             _ => "Unexpected state",
@@ -680,6 +761,8 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
     let result = (|| {
         view.draw(runtime.phase(session)?, None, out)?;
         let started = std::time::Instant::now();
+        let deferred = view.hidden(session).is_some();
+        let mut tick = view.pending.map_or(0, |p| p.started.elapsed().as_secs());
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::sync_channel::<Delta>(1);
             let worker = std::thread::Builder::new()
@@ -771,7 +854,7 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
                                 if n != 0 {
                                     COMMIT_GROUPS.with(|g| g.set(g.get() + 1));
                                 }
-                                if n != 0 && view.history == 0 {
+                                if n != 0 && view.history == 0 && !deferred {
                                     let region =
                                         conversation_region(&view.screen, view.shell.detail);
                                     view.transcript.push_deltas(
@@ -796,7 +879,15 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
                         if disconnected {
                             break;
                         }
-                        if dirty && view.history == 0 {
+                        if deferred {
+                            if let Some(pending) = view.hidden(session) {
+                                let elapsed = pending.started.elapsed().as_secs();
+                                if elapsed != tick {
+                                    tick = elapsed;
+                                    view.draw(runtime.phase(session)?, None, out)?;
+                                }
+                            }
+                        } else if dirty && view.history == 0 {
                             view.present(out)?;
                         }
                         let key = input(&mut scratch, saturated)?;
@@ -864,7 +955,9 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
                     #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
                     Receipt::MemoryAnswer(stats) => {
                         runtime.complete_with_stats_projected(turn, stamp()?, stats, |text| {
-                            view.event(Kind::TurnCompleted, text);
+                            if !deferred {
+                                view.event(Kind::TurnCompleted, text);
+                            }
                         })?;
                     }
                     #[cfg(all(test, feature = "chatgpt-plan"))]
@@ -882,15 +975,20 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
                             tokens: usage.map(|u| (u.input_tokens, u.output_tokens)),
                         };
                         runtime.complete_with_stats_projected(turn, stamp()?, stats, |text| {
-                            view.event(Kind::TurnCompleted, text);
+                            if !deferred {
+                                view.event(Kind::TurnCompleted, text);
+                            }
                         })?;
                     }
                 }
+                view.finish_presentation(runtime, session)?;
                 view.draw(Phase::Idle, None, out)?;
             } else {
                 runtime.receive(turn, stamp()?, ProviderEvent::Lost)?;
                 // Transport closure, HTTP failure and local cancellation are not
                 // confirmed remote terminal outcomes. No retry or next request.
+                view.pending = None;
+                view.cursor = Default::default();
                 view.replay(runtime, session)?;
                 view.draw(Phase::Unresolved, None, out)?;
             }
@@ -901,6 +999,8 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
         // A poisoned writer already projects Unresolved. A known committed
         // terminal must remain terminal if only its final redraw failed.
         let _ = runtime.receive(turn, 0, ProviderEvent::Lost);
+        view.pending = None;
+        view.cursor = Default::default();
     }
     result
 }
@@ -1127,6 +1227,7 @@ fn memory_turn(
     let turn = runtime.submit(session, stamp()?, prompt, |_, _| Ok(()))?;
     // The local mode marker is not part of the actual user prompt.
     view.editor.clear();
+    view.pending = Some(PendingPresentation { turn, started });
     let mut children = children::Runs::default();
     let result = (|| -> io::Result<bool> {
         view.replay(runtime, session)?;
@@ -1313,6 +1414,8 @@ fn memory_turn(
         let _ = runtime.receive(turn, 0, ProviderEvent::Lost);
     }
     let cleanup = children.cleanup(runtime);
+    view.pending = None;
+    view.cursor = Default::default();
     match result {
         Err(e) => Err(e),
         Ok(quit) => {
@@ -1773,6 +1876,7 @@ fn run_inner<C: TextConnection>(
             ..Default::default()
         },
         failure: None,
+        pending: None,
         history: 0,
         cursor: Default::default(),
         model,
@@ -2449,6 +2553,10 @@ fn run_inner<C: TextConnection>(
                     None => {}
                     Some((turn, request)) => {
                         let interrupt = request.interrupt();
+                        view.pending = Some(PendingPresentation {
+                            turn,
+                            started: std::time::Instant::now(),
+                        });
                         if drive::<BATCH_SIZE, BATCH_WAIT_MS>(
                             &mut runtime,
                             (session, turn),
@@ -2571,6 +2679,7 @@ mod tests {
                 ..Default::default()
             },
             failure: None,
+            pending: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -3297,6 +3406,7 @@ mod tests {
                 ..Default::default()
             },
             failure: None,
+            pending: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -3332,6 +3442,7 @@ mod tests {
                 ..Default::default()
             },
             failure: None,
+            pending: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -3497,6 +3608,7 @@ mod tests {
                 ..Default::default()
             },
             failure: None,
+            pending: None,
             history: 0,
             cursor: Default::default(),
             model: None,
@@ -3729,6 +3841,7 @@ mod tests {
                 ..Default::default()
             },
             failure: None,
+            pending: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -4013,6 +4126,159 @@ mod tests {
     }
 
     #[test]
+    fn deferred_reply_hides_fragments_until_completion_even_after_resize() {
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+        struct Capture(Rc<RefCell<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let tmp = Temp::new();
+        let (mut r, id, mut v) = setup(&tmp.0);
+        let turn = r.submit(id, 1, "question", |_, _| Ok(())).unwrap();
+        v.event(Kind::TurnStarted, "question");
+        v.pending = Some(PendingPresentation {
+            turn,
+            started: std::time::Instant::now() - Duration::from_secs(2),
+        });
+        let data = Rc::new(RefCell::new(Vec::new()));
+        let mut out = Capture(data.clone());
+        let release = Arc::new(AtomicBool::new(false));
+        let wait = release.clone();
+        let mut calls = 0;
+        drive::<BATCH_SIZE, BATCH_WAIT_MS>(
+            &mut r,
+            (id, turn),
+            &mut v,
+            &mut out,
+            (
+                move |emit| {
+                    emit("SECRETFRAGMENT")?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !wait.load(Ordering::Acquire) {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::other("test timed out"));
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    emit(" END")?;
+                    Ok(Receipt::Measured(Some(ovvu::runtime::Usage {
+                        input_tokens: 7,
+                        output_tokens: 2,
+                    })))
+                },
+                || {},
+            ),
+            |_, _| {
+                calls += 1;
+                let wire = data.borrow();
+                assert!(!String::from_utf8_lossy(&wire).contains("SECRETFRAGMENT"));
+                if calls >= 8 {
+                    release.store(true, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                Ok(Some(Key::Idle))
+            },
+            || Ok((101, 24)),
+        )
+        .unwrap();
+        assert_eq!(r.phase(id).unwrap(), Phase::Idle);
+        assert!(v.pending.is_none());
+        let wire = data.borrow();
+        let wire = String::from_utf8_lossy(&wire);
+        assert!(wire.contains("Working 2s"));
+        assert!(wire.contains("SECRETFRAGMENT"), "{wire:?}");
+        assert!(wire.contains("END"), "{wire:?}");
+        // A diff frame can skip unchanged spaces and split adjacent
+        // characters across cursor moves. Check the full final projection.
+        let mut frame = Vec::new();
+        v.screen.invalidate();
+        v.draw(Phase::Idle, None, &mut frame).unwrap();
+        let frame = String::from_utf8_lossy(&frame);
+        assert!(frame.contains("SECRETFRAGMENT END"), "{frame:?}");
+        assert!(frame.contains("↑7"), "{frame:?}");
+        assert!(frame.contains("↓2"), "{frame:?}");
+        let mut text = String::new();
+        r.visit(id, |event| {
+            if event.kind == Kind::TextDelta {
+                text.push_str(event.text);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(text, "SECRETFRAGMENT END");
+        r.close(id).unwrap();
+    }
+
+    #[test]
+    #[ignore = "matched streaming versus completed reply projection; synthetic transport"]
+    fn deferred_reply_ab() {
+        for i in 0..11 {
+            for deferred in [i % 2 == 1, i % 2 == 0] {
+                let tmp = Temp::new();
+                let (mut r, id, mut v) = setup(&tmp.0);
+                let turn = r.submit(id, 1, "question", |_, _| Ok(())).unwrap();
+                v.event(Kind::TurnStarted, "question");
+                if deferred {
+                    v.pending = Some(PendingPresentation {
+                        turn,
+                        started: std::time::Instant::now(),
+                    });
+                }
+                let mut out = Vec::new();
+                let start = std::time::Instant::now();
+                drive::<BATCH_SIZE, BATCH_WAIT_MS>(
+                    &mut r,
+                    (id, turn),
+                    &mut v,
+                    &mut out,
+                    (
+                        |emit| {
+                            for _ in 0..128 {
+                                emit("synthetic response fragment ")?;
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Ok(Receipt::Measured(None))
+                        },
+                        || {},
+                    ),
+                    idle,
+                    || Ok((100, 24)),
+                )
+                .unwrap();
+                let elapsed = start.elapsed().as_micros();
+                assert_eq!(r.phase(id).unwrap(), Phase::Idle);
+                let mut text = String::new();
+                r.visit(id, |event| {
+                    if event.kind == Kind::TextDelta {
+                        text.push_str(event.text);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(text, "synthetic response fragment ".repeat(128));
+                println!(
+                    "deferred-ab round={i} deferred={deferred} elapsed_us={elapsed} ansi_bytes={}",
+                    out.len()
+                );
+                r.close(id).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn measured_completion_replays_and_keeps_context_clean() {
         use ovvu::runtime::{Effort, Usage};
         let tmp = Temp::new();
@@ -4148,6 +4414,7 @@ mod tests {
                 ..Default::default()
             },
             failure: None,
+            pending: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -4254,6 +4521,7 @@ mod tests {
                                     ..Default::default()
                                 },
                                 failure: None,
+                                pending: None,
                                 history: 0,
                                 cursor: Default::default(),
                                 model: Some("gpt-6-luna".into()),
@@ -4958,6 +5226,7 @@ fn offline_startup_frame_matches_native_key_oracle() {
             ..Default::default()
         },
         failure: None,
+        pending: None,
         history: 0,
         cursor: Default::default(),
         model: None,
