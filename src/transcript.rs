@@ -3,7 +3,7 @@
 //! Markdown source highlighting, not a CommonMark parser.
 use crate::{
     journal::{Event, Kind},
-    matrix::{MAX_ROWS, MAX_WIDTH, Screen, Style, printable_ascii, visible_chars},
+    matrix::{MAX_ROWS, MAX_WIDTH, Screen, Style, glyph_cells, printable_ascii, visible_chars},
     viewport::{ascii_bytes, label},
 };
 
@@ -113,7 +113,7 @@ trait Target {
     fn edge(&self) -> usize;
     fn advance(&mut self, row: u8) -> u8;
     fn put(&mut self, row: u8, col: u8, byte: u8, style: Style);
-    fn put_char(&mut self, row: u8, col: u8, c: char, style: Style);
+    fn put_char(&mut self, row: u8, col: u8, c: char, cells: usize, style: Style);
     fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style);
 }
 
@@ -197,9 +197,14 @@ impl Target for Live<'_> {
             style,
         );
     }
-    fn put_char(&mut self, row: u8, col: u8, c: char, style: Style) {
-        self.screen
-            .put_char(self.physical(row), self.left + usize::from(col), c, style);
+    fn put_char(&mut self, row: u8, col: u8, c: char, cells: usize, style: Style) {
+        let row = self.physical(row);
+        let col = self.left + usize::from(col);
+        if cells == 2 {
+            self.screen.put_wide(row, col, c, style);
+        } else {
+            self.screen.put_char(row, col, c, style);
+        }
     }
     fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style) {
         self.screen.put_span(
@@ -253,16 +258,17 @@ impl Target for Window<'_> {
             );
         }
     }
-    fn put_char(&mut self, _: u8, col: u8, c: char, style: Style) {
+    fn put_char(&mut self, _: u8, col: u8, c: char, cells: usize, style: Style) {
         if let Some(offset) = self.row.checked_sub(self.first)
             && offset < (self.bottom - self.top) as u64
         {
-            self.screen.put_char(
-                offset as usize + self.top,
-                self.left + usize::from(col),
-                c,
-                style,
-            );
+            let row = offset as usize + self.top;
+            let col = self.left + usize::from(col);
+            if cells == 2 {
+                self.screen.put_wide(row, col, c, style);
+            } else {
+                self.screen.put_char(row, col, c, style);
+            }
         }
     }
 }
@@ -304,7 +310,7 @@ impl Target for RowCount {
         1
     }
     fn put(&mut self, _: u8, _: u8, _: u8, _: Style) {}
-    fn put_char(&mut self, _: u8, _: u8, _: char, _: Style) {}
+    fn put_char(&mut self, _: u8, _: u8, _: char, _: usize, _: Style) {}
     fn span(&mut self, _: u8, _: u8, _: &[u8], _: Style) {}
 }
 
@@ -423,16 +429,16 @@ impl Transcript {
         self.col += 1;
     }
 
-    fn scalar(&mut self, target: &mut impl Target, c: char, style: Style) {
+    fn scalar(&mut self, target: &mut impl Target, c: char, cells: usize, style: Style) {
         if c.is_ascii() {
             self.byte(target, c as u8, style);
             return;
         }
-        if self.row == 0 || usize::from(self.col) == target.edge() {
+        if self.row == 0 || usize::from(self.col) + cells > target.edge() {
             self.next_row(target);
         }
-        target.put_char(self.row, self.col, c, style);
-        self.col += 1;
+        target.put_char(self.row, self.col, c, cells, style);
+        self.col += cells as u8;
     }
 
     fn span(&mut self, target: &mut impl Target, mut bytes: &[u8], style: Style) {
@@ -510,20 +516,22 @@ impl Transcript {
     }
 
     fn compact_glyph(&mut self, target: &mut impl Target, c: char, style: Style) {
-        if usize::from(self.col) == target.edge() && self.indent() != 0 {
+        let cells = glyph_cells(c);
+        if usize::from(self.col) + cells > target.edge() && self.indent() != 0 {
             self.wrap_indent(target);
         }
-        self.scalar(target, c, style);
+        self.scalar(target, c, cells, style);
     }
 
     fn code_glyph(&mut self, target: &mut impl Target, c: char) {
-        if usize::from(self.col) == target.edge() {
+        let cells = glyph_cells(c);
+        if usize::from(self.col) + cells > target.edge() {
             self.next_row(target);
         }
         if self.col == 0 {
             self.literal(target, "  | ", Style::Muted);
         }
-        self.scalar(target, c, Style::Code);
+        self.scalar(target, c, cells, Style::Code);
     }
 
     fn compact_style(&self) -> Style {
@@ -612,7 +620,11 @@ impl Transcript {
             checked
                 .unwrap_or_else(|| std::str::from_utf8(&word[..len]).expect("complete UTF-8 token"))
         };
-        let cells = if bulk { len } else { token.chars().count() };
+        let cells = if bulk {
+            len
+        } else {
+            token.chars().map(glyph_cells).sum()
+        };
         if self.col != 0
             && usize::from(self.col) + cells > target.edge()
             && cells + indent <= target.edge()
@@ -1037,7 +1049,7 @@ impl Transcript {
         if let Some((input, output)) = stats.tokens {
             for (arrow, count) in [('↑', input), ('↓', output)] {
                 self.literal(target, "  ", Style::Muted);
-                self.scalar(target, arrow, Style::Muted);
+                self.scalar(target, arrow, 1, Style::Muted);
                 let mut out = std::io::Cursor::new(&mut buf[..]);
                 write!(&mut out, "{count}").expect("bounded token count");
                 let len = out.position() as usize;
@@ -1172,8 +1184,8 @@ mod tests {
         fn put(&mut self, row: u8, col: u8, byte: u8, style: Style) {
             self.0.put(row, col, byte, style)
         }
-        fn put_char(&mut self, row: u8, col: u8, c: char, style: Style) {
-            self.0.put_char(row, col, c, style)
+        fn put_char(&mut self, row: u8, col: u8, c: char, cells: usize, style: Style) {
+            self.0.put_char(row, col, c, cells, style)
         }
         fn span(&mut self, row: u8, col: u8, bytes: &[u8], style: Style) {
             self.0.span(row, col, bytes, style)
@@ -1852,6 +1864,53 @@ mod tests {
         live.draw(&mut a).unwrap();
         window.draw(&mut b).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn wide_cjk_live_history_and_count_share_geometry() {
+        let text = format!(
+            "{}界語\n- 日本語 漢字 한글\n> abc界 カナ\n```rust\n{}界\n```\n{}\n",
+            "x".repeat(11),
+            "y".repeat(31),
+            "漢字あカ한𠀀".repeat(80)
+        );
+        for (w, h) in [(12, 5), (39, 7), (40, 12), (120, 40)] {
+            let region = (1, h - 1, 0, w);
+            let mut a = Screen::new(w, h).unwrap();
+            let mut b = Screen::new(w, h).unwrap();
+            let mut t = Transcript::default();
+            for c in text.chars() {
+                t.push_offset(
+                    &mut a,
+                    region,
+                    Kind::TextDelta,
+                    c.encode_utf8(&mut [0; 4]),
+                    Detail::Compact,
+                );
+            }
+            t.finish(&mut a, region, Detail::Compact);
+            let mut count = HistoryCount::new(w);
+            count.push_detail(Kind::TextDelta, &text, Detail::Compact);
+            count.finish(Detail::Compact);
+            let total = count.rows();
+            let mut p = HistoryPage::new_region(
+                &mut b,
+                region,
+                total
+                    .saturating_sub((h - 2) as u64)
+                    .saturating_add(1)
+                    .max(1),
+            );
+            p.push_detail(Kind::TextDelta, &text, Detail::Compact);
+            p.finish(Detail::Compact);
+            assert_eq!(p.rows(), total);
+            let (mut aa, mut bb) = (Vec::new(), Vec::new());
+            a.draw(&mut aa).unwrap();
+            b.draw(&mut bb).unwrap();
+            assert_eq!(aa, bb, "{w}x{h}");
+            assert!(std::str::from_utf8(&aa).unwrap().contains('漢'));
+            assert!(!aa.contains(&0x7f));
+        }
     }
 
     #[test]

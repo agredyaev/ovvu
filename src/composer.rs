@@ -1,8 +1,8 @@
 //! Bounded UTF-8 editor with grapheme navigation and escaped ASCII projection.
 //! No terminal cell-width assumptions.
+use crate::matrix::{Screen, Style, native_cells, printable_ascii, wide_cell};
 #[cfg(test)]
-use crate::matrix::visible_chars;
-use crate::matrix::{Screen, Style, printable_ascii, single_cell};
+use crate::matrix::{glyph_cells, visible_chars};
 use std::io;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
@@ -157,7 +157,16 @@ impl Editor {
         } else {
             divider(screen, "");
         }
-        let (cursor_row, cursor_col) = position(&self.text[..self.cursor], width);
+        let (mut cursor_row, mut cursor_col) = position(&self.text[..self.cursor], width);
+        if cursor_col + 1 == width
+            && self.text[self.cursor..]
+                .chars()
+                .next()
+                .is_some_and(wide_cell)
+        {
+            cursor_row += 1;
+            cursor_col = 0;
+        }
         let first = cursor_row.saturating_sub(height - 1);
         screen.clear_rows(top, rows - 1);
         screen.paint(
@@ -177,14 +186,19 @@ impl Editor {
                 row += 1;
                 col = 0;
             } else {
-                if col == width {
+                let cells = glyph_cells(c);
+                if col + cells > width {
                     row += 1;
                     col = 0;
                 }
                 if (first..first + height).contains(&row) {
-                    screen.put_char(top + row - first, col + 2 + pad, c, draft_style);
+                    if cells == 2 {
+                        screen.put_wide(top + row - first, col + 2 + pad, c, draft_style);
+                    } else {
+                        screen.put_char(top + row - first, col + 2 + pad, c, draft_style);
+                    }
                 }
-                col += 1;
+                col += cells;
             }
         });
         // End of line or draft: the cursor may be on an unoccupied cell.
@@ -246,27 +260,36 @@ impl Editor {
                 unicode_view(&self.text, self.cursor, width, height);
             let (mut row, mut col) = (0, 0);
             for c in self.text[start..].chars() {
-                let mut emit = |c| {
+                let mut emit = |c, cells| {
                     if skip != 0 {
                         skip -= 1;
                     } else if c == '\n' {
                         row += 1;
                         col = 0;
                     } else {
-                        if col == width {
+                        if col + cells > width {
                             row += 1;
                             col = 0;
                         }
                         if row < height {
-                            screen.put_char(top + row, col + 2 + pad, c, draft_style);
+                            if cells == 2 {
+                                screen.put_wide(top + row, col + 2 + pad, c, draft_style);
+                            } else {
+                                screen.put_char(top + row, col + 2 + pad, c, draft_style);
+                            }
                         }
-                        col += 1;
+                        col += cells;
                     }
                 };
-                if c == '\n' || single_cell(c) {
-                    emit(c);
+                if c == '\n' {
+                    emit(c, 0);
                 } else {
-                    c.escape_default().for_each(emit);
+                    let cells = native_cells(c);
+                    if cells != 0 {
+                        emit(c, cells);
+                    } else {
+                        c.escape_default().for_each(|c| emit(c, 1));
+                    }
                 }
                 if row >= height || (row + 1 == height && col == width) {
                     break;
@@ -376,21 +399,32 @@ fn unicode_view(
             starts[row % 3] = (at + 1, 0);
             continue;
         }
-        let cells = if single_cell(c) {
-            1
+        let native = native_cells(c);
+        let native_wide = native == 2;
+        let cells = if native != 0 {
+            native
         } else {
             c.escape_default().count()
         };
         // At least ten cells per composer row; an escaped scalar is at most ten.
         if col + cells > width {
             row += 1;
-            starts[row % 3] = (at, width - col);
-            col = col + cells - width;
+            if native_wide {
+                starts[row % 3] = (at, 0);
+                col = cells;
+            } else {
+                starts[row % 3] = (at, width - col);
+                col = col + cells - width;
+            }
         } else {
             col += cells;
         }
     }
-    if col == width {
+    if col + 1 == width && text[cursor..].chars().next().is_some_and(wide_cell) {
+        row += 1;
+        col = 0;
+        starts[row % 3] = (cursor, 0);
+    } else if col == width {
         row += 1;
         col = 0;
         // An exact-width prefix places the cursor on the next row. If
@@ -410,11 +444,12 @@ fn position(text: &str, width: usize) -> (usize, usize) {
             row += 1;
             col = 0;
         } else {
-            if col == width {
+            let cells = glyph_cells(c);
+            if col + cells > width {
                 row += 1;
                 col = 0;
             }
-            col += 1;
+            col += cells;
         }
     });
     if col == width {
@@ -448,6 +483,12 @@ mod tests {
                     "Ж".repeat(width + 1)
                 ),
                 "e\u{301}👩\u{200d}💻🇪🇸\u{10ffff}\n".repeat(4),
+                format!(
+                    "{}界語あカ한𠀀\n{}界\n末尾",
+                    "x".repeat(width - 1),
+                    "x".repeat(width - 1)
+                ),
+                "漢字かなカナ한국어 Latin русский e\u{301}\n".repeat(8),
                 format!("{}\n\n{}", "Ж".repeat(width * 3), "Ж".repeat(width * 2)),
             ];
             for text in drafts {
