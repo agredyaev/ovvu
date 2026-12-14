@@ -208,7 +208,10 @@ pub(crate) fn agent() -> ureq::Agent {
 }
 pub(crate) fn body(mut r: ureq::http::Response<ureq::Body>) -> io::Result<Vec<u8>> {
     if r.status().as_u16() != 200 {
-        return Err(error("unexpected HTTPS response status"));
+        return Err(io::Error::other(format!(
+            "HTTPS HTTP {}",
+            r.status().as_u16()
+        )));
     }
     let mut b = Vec::new();
     r.body_mut()

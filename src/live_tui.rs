@@ -55,6 +55,7 @@ struct View {
     cursor: ovvu::transcript::HistoryCursor,
     model: Option<std::sync::Arc<str>>,
     effort: Option<ovvu::runtime::Effort>,
+    failure: Option<String>,
 }
 // Operation-local lower bound, not a row index. A compact TurnStarted
 // resets parser state and begins a fresh row. Every later TurnStarted
@@ -122,6 +123,75 @@ impl Tail {
             self.proven = self.start;
         }
     }
+}
+
+// Notices are navigation or progress, not errors. Only explicit failures
+// and unresolved turns receive warning styling.
+fn footer_status<'a>(
+    phase: Phase,
+    default: &'a str,
+    notice: Option<&'a str>,
+    failure: Option<&'a str>,
+) -> (&'a str, Style) {
+    if let Some(notice) = notice {
+        return (notice, Style::Muted);
+    }
+    if let Some(failure) = failure {
+        return (failure, Style::Warning);
+    }
+    (
+        default,
+        if phase == Phase::Unresolved {
+            Style::Warning
+        } else {
+            Style::Muted
+        },
+    )
+}
+
+#[cfg(unix)]
+fn failure_label(stage: &str, error: &io::Error) -> String {
+    // Do not display arbitrary provider bodies, paths, credentials or control
+    // bytes. Known adapter messages and numeric HTTP statuses are sufficient
+    // for the next recovery step.
+    let raw = error.to_string();
+    let status = ["Responses HTTP ", "HTTPS HTTP ", "Claude HTTP "]
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix))
+        .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
+        .filter(|s| s.len() == 3 && s.parse::<u16>().is_ok_and(|n| (100..=599).contains(&n)));
+    if let Some(status) = status {
+        return format!("{stage}: HTTP {status}");
+    }
+    let reason = match raw.as_str() {
+        "profile is already in use" => "profile in use; close other OVVU",
+        "profile not configured" | "profile credentials missing" => {
+            "not configured; ovvu auth list"
+        }
+        "unsafe credential file"
+        | "credential file must be owner-only"
+        | "unsafe profile binding" => "unsafe credential permissions",
+        "model not in account catalog" => "model unavailable; Ctrl+K",
+        "empty model catalog" => "empty model catalog",
+        "invalid model choice catalog" | "invalid Claude model catalog" => "invalid model catalog",
+        "OAuth refresh not confirmed; credentials preserved; no automatic retry" => {
+            "OAuth refresh failed"
+        }
+        "HTTPS GET failed" => "HTTPS connection failed",
+        "unexpected HTTPS response status" => "HTTPS request rejected",
+        "Responses request failed; no automatic retry"
+        | "Claude request failed; no automatic retry" => "transport failed; no retry",
+        _ => match error.kind() {
+            io::ErrorKind::PermissionDenied => "permission denied",
+            io::ErrorKind::NotFound => "file not found",
+            io::ErrorKind::TimedOut => "timed out",
+            io::ErrorKind::ConnectionRefused => "connection refused",
+            io::ErrorKind::UnexpectedEof => "unexpected end of stream",
+            io::ErrorKind::InvalidData => "invalid data",
+            _ => "request or local validation failed",
+        },
+    };
+    format!("{stage}: {reason}")
 }
 
 impl View {
@@ -475,15 +545,10 @@ impl View {
             Phase::Running if self.history != 0 => "History / Esc stop",
             Phase::Running => "Working / Esc stop",
             Phase::Cancelling => "Closing stream locally",
-            Phase::Unresolved => "Unresolved / ^Q quit",
+            Phase::Unresolved => "Unresolved / Ctrl+N new",
             _ => "Unexpected state",
         };
-        let status = notice.unwrap_or(status);
-        let style = if notice.is_some() || phase == Phase::Unresolved {
-            Style::Warning
-        } else {
-            Style::Muted
-        };
+        let (status, style) = footer_status(phase, status, notice, self.failure.as_deref());
         let status = &status[..status.len().min(room)];
         let right = w - pad - status.len();
         self.screen.paint(h - 1, right, status, style);
@@ -772,7 +837,9 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
                 interrupt();
             }
             let stopped = rx.is_none();
-            let completed = worker.join().ok().and_then(Result::ok);
+            let completed = worker
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("provider worker panicked")));
             match pump {
                 Ok(result) => result?,
                 Err(payload) => {
@@ -780,7 +847,15 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
                     std::panic::resume_unwind(payload);
                 }
             }
-            if let Some(receipt) = completed.filter(|_| !stopped) {
+            let completed = match completed {
+                Ok(receipt) if !stopped => Some(receipt),
+                Err(error) if !stopped => {
+                    view.failure = Some(failure_label("Response", &error));
+                    None
+                }
+                _ => None,
+            };
+            if let Some(receipt) = completed {
                 match receipt {
                     #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
                     Receipt::MemoryCall(call) => return Ok(DriveExit::MemoryCall(call)),
@@ -1279,7 +1354,10 @@ fn prepare_admitted<'a, C: TextConnection>(
         |visitor| runtime.visit(session, visitor),
     ) {
         Ok(request) => request,
-        Err(_) => return Ok(None),
+        Err(error) => {
+            view.failure = Some(failure_label("Prepare", &error));
+            return Ok(None);
+        }
     };
     if view.history != 0 {
         view.history = 0;
@@ -1389,6 +1467,7 @@ fn run_inner<C: TextConnection>(
             detail: Detail::Compact,
             ..Default::default()
         },
+        failure: None,
         history: 0,
         cursor: Default::default(),
         model,
@@ -1438,6 +1517,9 @@ fn run_inner<C: TextConnection>(
         let resized = view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
         let phase = runtime.phase(session)?;
         let mut notice = None;
+        if matches!(key, Some(Key::Open | Key::ModelPicker | Key::Enter)) && phase == Phase::Idle {
+            view.failure = None;
+        }
         match key.expect("key") {
             Key::Idle | Key::Ignore if !resized => continue,
             Key::Idle | Key::Ignore => {}
@@ -1542,6 +1624,7 @@ fn run_inner<C: TextConnection>(
                         match switch_journal(&mut runtime, session, &mut view, &target, existing) {
                             Ok(next) => {
                                 session = next;
+                                view.failure = None;
                                 ws.switched(name, &mut view.editor)?;
                                 history_allowed = !existing;
                             }
@@ -1605,14 +1688,15 @@ fn run_inner<C: TextConnection>(
                     }
                     Pick::Select(i) => {
                         let provider = Provider::ALL[i - 1];
+                        let profile_result = selected_profile(provider);
                         if provider.blocked().is_some() {
-                            notice = Some("Provider unavailable");
+                            view.failure = Some("Provider unavailable".into());
                         } else if current == i
                             && connection.is_some()
                             && ws.selection().is_some_and(Selection::profile_current)
                         {
                             notice = Some("Already selected / Ctrl+K Model");
-                        } else if let Ok(profile) = selected_profile(provider) {
+                        } else if let Ok(profile) = &profile_result {
                             // Even within a fresh shell, any existing record has
                             // unknown durable provenance. Require explicit consent
                             // before changing the destination of completed context.
@@ -1652,7 +1736,7 @@ fn run_inner<C: TextConnection>(
                             if confirmed {
                                 view.draw(phase, Some("Loading models..."), &mut out)?;
                                 let mut quit = false;
-                                let result = C::open_managed(provider, &profile, |choices| {
+                                let result = C::open_managed(provider, profile, |choices| {
                                     match pick(
                                         &mut view.screen,
                                         &mut out,
@@ -1681,7 +1765,7 @@ fn run_inner<C: TextConnection>(
                                             .then_some(ovvu::runtime::Effort::Auto);
                                         ws.select(Some(Selection {
                                             provider,
-                                            profile,
+                                            profile: profile.clone(),
                                             model: model.to_string(),
                                             effort: effort.map(|e| e.label().to_owned()),
                                         }))?;
@@ -1691,15 +1775,16 @@ fn run_inner<C: TextConnection>(
                                         history_allowed = true;
                                     }
                                     Ok(None) => {}
-                                    Err(_) => notice = Some("Cannot connect; check ovvu auth list"),
+                                    Err(error) => {
+                                        view.failure = Some(failure_label("Connect", &error))
+                                    }
                                 }
                             }
                         } else {
-                            notice = Some(match provider {
-                                Provider::ChatGpt => "Run ovvu auth login chatgpt / auth use",
-                                Provider::Claude => "Run ovvu auth login claude / auth use",
-                                _ => "Provider unavailable",
-                            });
+                            view.failure = Some(failure_label(
+                                "Profile",
+                                profile_result.as_ref().unwrap_err(),
+                            ));
                         }
                     }
                 }
@@ -1769,8 +1854,8 @@ fn run_inner<C: TextConnection>(
                 if quit {
                     break;
                 }
-                if result.is_err() {
-                    notice = Some("Cannot load model catalog");
+                if let Err(error) = result {
+                    view.failure = Some(failure_label("Catalog", &error));
                 }
                 if let Some(c) = connection.as_ref() {
                     let model = c.model();
@@ -1838,12 +1923,9 @@ fn run_inner<C: TextConnection>(
                         view.draw(phase, Some("Connecting..."), &mut out)?;
                         match C::restore_managed(saved.provider, &saved.profile, &saved.model) {
                             Ok(c) => connection = Some(c),
-                            Err(_) => {
-                                view.draw(
-                                    phase,
-                                    Some("Cannot connect; Ctrl+K choose model / Ctrl+O provider"),
-                                    &mut out,
-                                )?;
+                            Err(error) => {
+                                view.failure = Some(failure_label("Connect", &error));
+                                view.draw(phase, None, &mut out)?;
                                 continue;
                             }
                         }
@@ -1892,8 +1974,9 @@ fn run_inner<C: TextConnection>(
                     ensure_connection(&mut connection, profile, &mut view)
                 } {
                     Ok(c) => c,
-                    Err(_) => {
-                        view.draw(phase, Some("Cannot connect; check profile/model"), &mut out)?;
+                    Err(error) => {
+                        view.failure = Some(failure_label("Connect", &error));
+                        view.draw(phase, None, &mut out)?;
                         continue;
                     }
                 };
@@ -1940,13 +2023,10 @@ fn run_inner<C: TextConnection>(
                     ) {
                         Ok(true) => break,
                         Ok(false) => {}
-                        Err(_) => {
+                        Err(error) => {
+                            view.failure = Some(failure_label("Agent", &error));
                             view.replay(&mut runtime, session)?;
-                            view.draw(
-                                runtime.phase(session)?,
-                                Some("Memory turn failed; check scope/budget"),
-                                &mut out,
-                            )?;
+                            view.draw(runtime.phase(session)?, None, &mut out)?;
                         }
                     }
                     if runtime.phase(session)? == Phase::Unresolved {
@@ -1956,7 +2036,7 @@ fn run_inner<C: TextConnection>(
                     continue;
                 }
                 match prepare_admitted(selected, &mut runtime, session, &mut view, stamp)? {
-                    None => notice = Some("Cannot prepare request; check profile/budget"),
+                    None => {}
                     Some((turn, request)) => {
                         let interrupt = request.interrupt();
                         if drive::<BATCH_SIZE, BATCH_WAIT_MS>(
@@ -2036,7 +2116,8 @@ fn run_inner<C: TextConnection>(
         view.draw(
             phase,
             notice.or_else(|| {
-                (managed && view.model.is_none()).then_some("Ctrl+S Sessions / Ctrl+O Provider")
+                (managed && view.model.is_none() && view.failure.is_none())
+                    .then_some("Ctrl+S Sessions / Ctrl+O Provider")
             }),
             &mut out,
         )?;
@@ -2079,6 +2160,7 @@ mod tests {
                 detail: Detail::Compact,
                 ..Default::default()
             },
+            failure: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -2208,6 +2290,85 @@ mod tests {
                 wire.extend_from_slice(prompt.as_bytes());
             }
             Ok(FixtureRequest { owner: self, wire })
+        }
+    }
+
+    #[test]
+    fn neutral_help_and_progress_are_not_warnings() {
+        for notice in [
+            "Ctrl+S Sessions / Ctrl+O Provider",
+            "Loading models...",
+            "Connecting...",
+        ] {
+            let (text, style) = footer_status(Phase::Idle, "default", Some(notice), None);
+            assert_eq!(text, notice);
+            assert!(matches!(style, Style::Muted));
+            let tmp = Temp::new();
+            let (mut r, id, mut v) = setup(&tmp.0);
+            let mut out = Vec::new();
+            v.draw(Phase::Idle, Some(notice), &mut out).unwrap();
+            assert!(out.windows(notice.len()).any(|x| x == notice.as_bytes()));
+            assert!(!out.windows(7).any(|x| x == b"\x1b[0;33m"));
+            r.close(id).unwrap();
+        }
+        let (_, style) = footer_status(Phase::Idle, "default", None, Some("Connect: HTTP 401"));
+        assert!(matches!(style, Style::Warning));
+        let (_, style) = footer_status(Phase::Unresolved, "Unresolved", None, None);
+        assert!(matches!(style, Style::Warning));
+        assert_eq!(
+            failure_label(
+                "Connect",
+                &io::Error::other("Responses HTTP 401; token=secret")
+            ),
+            "Connect: HTTP 401"
+        );
+        assert_eq!(
+            failure_label("Connect", &io::Error::other("profile is already in use")),
+            "Connect: profile in use; close other OVVU"
+        );
+        assert!(
+            !failure_label("Connect", &io::Error::other("untrusted secret \x1b[31m"))
+                .contains("secret")
+        );
+    }
+
+    #[test]
+    #[ignore = "matched footer style projection A/B"]
+    fn neutral_footer_ab() {
+        use std::{hint::black_box, time::Instant};
+        let notice = "Ctrl+S Sessions / Ctrl+O Provider";
+        let mut rows = [[0u128; 51]; 2];
+        let [a, b] = &mut rows;
+        for (i, (a, b)) in a.iter_mut().zip(b).enumerate() {
+            let pair = [a, b];
+            for arm in [i % 2, 1 - i % 2] {
+                let tmp = Temp::new();
+                let (mut r, id, mut view) = setup(&tmp.0);
+                let mut out = Vec::new();
+                if arm == 0 {
+                    view.failure = Some(notice.into());
+                }
+                let t = Instant::now();
+                for _ in 0..256 {
+                    view.screen.invalidate();
+                    out.clear();
+                    if arm == 0 {
+                        view.draw(Phase::Idle, None, &mut out).unwrap();
+                    } else {
+                        view.draw(Phase::Idle, Some(notice), &mut out).unwrap();
+                    }
+                    black_box(&out);
+                }
+                *pair[arm] = t.elapsed().as_nanos() / 256;
+                r.close(id).unwrap();
+            }
+        }
+        for (arm, rows) in rows.iter_mut().enumerate() {
+            rows.sort_unstable();
+            println!(
+                "neutral footer arm={arm} p50_ns={} p95_ns={}",
+                rows[25], rows[48]
+            );
         }
     }
 
@@ -2546,6 +2707,7 @@ mod tests {
                 detail,
                 ..Default::default()
             },
+            failure: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -2580,6 +2742,7 @@ mod tests {
                 detail,
                 ..Default::default()
             },
+            failure: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -2744,6 +2907,7 @@ mod tests {
                 detail: Detail::Compact,
                 ..Default::default()
             },
+            failure: None,
             history: 0,
             cursor: Default::default(),
             model: None,
@@ -2975,6 +3139,7 @@ mod tests {
                 detail,
                 ..Default::default()
             },
+            failure: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -3393,6 +3558,7 @@ mod tests {
                 detail,
                 ..Default::default()
             },
+            failure: None,
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
@@ -3498,6 +3664,7 @@ mod tests {
                                     detail: Detail::Compact,
                                     ..Default::default()
                                 },
+                                failure: None,
                                 history: 0,
                                 cursor: Default::default(),
                                 model: Some("gpt-6-luna".into()),
@@ -4201,6 +4368,7 @@ fn offline_startup_frame_matches_native_key_oracle() {
             detail: Detail::Compact,
             ..Default::default()
         },
+        failure: None,
         history: 0,
         cursor: Default::default(),
         model: None,

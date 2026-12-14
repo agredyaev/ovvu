@@ -6,6 +6,10 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 
 [Workflow methodology and current child-assignment contract](WORKFLOWS.md). The latest implementation supersedes the older text-only child description in historical C/D evidence below; the live acceptance gates remain open.
 
+### Provider UI diagnostics
+
+Neutral help/progress notices use muted footer styling; explicit connection/catalog/preparation/response failures use warning styling and bounded redacted diagnostics. An unresolved turn stays unresolved; Ctrl+N creates a new session without retrying an ambiguous request. No automatic reauthentication or inference retry. Production TUI regression: 33 passed, 19 ignored. Matched footer projection (51 batches of 256): p50 10226 / 10295 ns, p95 12616 / 12324 ns; no performance improvement claim. Actual user profile and native terminal are inaccessible in Rivet, so the reported provider failure is not reproduced. Raw A/B: target/gen184-footer-ab.log.
+
 ## Product completion — current TODO
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).
