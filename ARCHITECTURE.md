@@ -1,136 +1,377 @@
-# OVVU — as-is C4 architecture and work-elimination review
+# OVVU — whole-system C4 and data-oriented work-elimination audit
 
-Scope: native Rust shell, source inspected at `3c73835` (baseline `cc95434` plus accepted limited wide-CJK support). This is a source/ownership review, not a claim of production, live-provider, physical-terminal or cross-platform qualification. Historical README entries retain the configuration under which they were measured. Current decisions follow AGENTS.md: Do More With Less, one owner, one canonical journal, bounded work, no speculative layers.
+**Scope:** all 39 tracked Rust source files at `dfb9630`, all feature/CLI roots, including historical fixtures and all four provider directions. This replaces the earlier text-TUI-centric C4. Source inspection is not proof of dead machine code or runtime equivalence. Prior matched experiments are reused; new feature-matrix builds use release, locked/offline, no fixtures. No provider accounts, credentials, protected journals, live endpoints or billing accessed. This is a review with a ranked experimental backlog, not implementation of all proposed refactors.
+
+Legend: solid = existing source path or explicit entry, dashed = library candidate/fixture-only or intended but unconnected product edge as labelled. Auth, inference entitlement and billing are independent.
 
 ## L1 — System context
 
 ```mermaid
 flowchart LR
-    U[User / terminal] --> O[OVVU native agent shell]
-    O <-->|Authorized account API / HTTPS| CG[ChatGPT route]
-    O <-->|Explicit metered Messages API| CL[Claude workspace]
-    O -.->|Not production-connected| Q[Amazon Quick corporate]
-    O -.->|Controlled MCP only| M[Trusted MCP endpoint / process]
-    O <--> F[Local filesystem]
-    U <-->|Explicit sign-in / consent| B[Browser / provider identity]
-    B -.->|Provider-specific callback| O
+  USER["User / trusted local operator"] --> O["OVVU native agent shell"]
+  O <-->|Existing direct-route text adapter| GPT["OpenAI / ChatGPT"]
+  O <-->|Explicit metered API adapter| CLA["Anthropic / Claude"]
+  O <-->|Native device login only| GH["GitHub identity"]
+  O -.->|Inference authority / endpoint not qualified| COP["GitHub Copilot"]
+  O -.->|Codec and WS candidate; authorization unresolved| Q["Amazon Quick corporate"]
+  O <-->|Explicit loopback discovery; controlled fixtures| MCP["Trusted MCP server"]
+  O <-->|Journals, private profiles, skill files| FS["Local filesystem"]
+  USER -->|Explicit account consent| ID["Provider browser / identity service"]
+  ID -.->|Provider-owned callback / device grant| O
+  DEV["Rivet / cargo / tests"] -.->|Development only| O
 ```
 
-OVVU does not require installed provider CLI agents, an external orchestrator, SQLite, a vector DB, web UI or local daemon. Rivet is development tooling, not part of the deployable. Authentication, inference entitlement and billing are independent gates. Quick codec/WS fixture qualification is not authority to use a corporate chat endpoint. Live MCP execution is not enabled by the text TUI.
+OVVU is a native Rust modular monolith, not a wrapper around installed provider CLIs. No mandatory external runtime, embedded scripting engine, vector DB, second durable history, daemon, provider IPC or orchestrator. External MCP child and remote services are real independent trust boundaries; provider modules inside the process are not security sandboxes. No automatic account/model fallback. Copilot and Quick are retained first-class target adapters; missing edges are explicitly shown, not removed from scope.
 
-## L2 — Containers / deployable and external boundaries
+## L2 — Containers, deployment, reachability
 
-| Unit | Runtime and authority | Persistence |
+```mermaid
+flowchart TB
+  U["Terminal user"]
+  subgraph O["One ovvu executable — one native process"]
+    C["Composition / CLI roots"]
+    UI["Native TUI / terminal"]
+    RT["Runtime + Journal + local tools"]
+    PA["Selected in-process provider adapter"]
+    W["Scoped text worker — thread, not container"]
+    C --> UI
+    C --> RT
+    UI --> RT
+    UI --> PA
+    PA --> W
+    W -->|one-slot delta handoff| UI
+  end
+  U --> C
+  RT --> J["Local V1 journal files"]
+  PA --> P["Private provider profile files"]
+  RT --> S["Explicit skills/memory root"]
+  W --> G["ChatGPT HTTPS"]
+  W --> A["Claude HTTPS"]
+  PA --> I["GitHub OAuth endpoints"]
+  PA -.-> CO["Copilot inference pending"]
+  PA -.-> Q["Quick native corporate transport pending"]
+  C --> H["Loopback MCP HTTP discovery"]
+  C -.->|fixture-only owned child| X["Trusted MCP stdio process"]
+```
+
+Only `ovvu` is a local product executable. A Rust library is linked into it; it is not a service/container. One scoped worker exists during an admitted live text turn; no detached worker. A fixture child may execute a separate role of the same executable; an external MCP process is allowed only as an explicit tool transport. Memory CLI and diagnostics use their own selected entry, not an always-on second runtime.
+
+| Feature / roots | Existing behavior | Missing qualification |
 |---|---|---|
-| `ovvu` executable | Single native Rust process; CLI or interactive TUI; feature-selected adapters | Owns open journals and private authorized profile |
-| Scoped text worker | One thread inside that process per active text turn, not a service/container | None; borrows admitted provider connection and owns request wire |
-| External MCP endpoint | Optional explicitly trusted child/loopback fixture paths; not another agent owner | Endpoint-owned state; never owns OVVU journal authority |
-| External provider | Auth, model catalog, inference and provider-side retention/billing | Provider-owned remote state |
-| Filesystem | One V1 event journal per session; private provider profiles and skill files | Canonical history is journal only; no persistent secondary transcript or index |
+| default (no provider feature) | init/recover/append/read/search; view/frame; offline tui; mcp-list loopback discovery; Unix sessions-list/search/read | Native PTY/startup/RSS, filesystem/power-loss and real MCP lifecycle |
+| chatgpt-plan (Unix) | chatgpt-login/models/test, tui-chatgpt, chatgpt-memory, chatgpt-transport-bench; explicit selected profile | Authorized route, live lifecycle and performance matrix; do not infer general entitlement from login |
+| claude-api (Unix) | claude-login/models/test, tui-claude; native Messages codec and shared journal admission | Live workspace, key/billing, transport and remote cancellation |
+| copilot-direct (Unix) | copilot-login with caller-owned registered client; offline prepare_responses/read_responses public library functions | Actual authorized inference route/model catalog/usage/history/Connection and TUI |
+| quick-codec | bounded encode_text, EventStream CRC and event validation in library | Independent authorized corporate client and exact protocol |
+| quick-ws | adds TextSocket over caller-provided authorized bounded Read+Write stream; no CLI | Dial/TLS/session/auth, heartbeat/cancel/reuse, usage, integration |
+| fixtures | mock/chat/tui-mock/tui-edit/tui-keys/tui-fixture/tui-keys-fixture/fixture-stdio; deterministic scheduling/delegation/tool approval | Not a shipping mode; independent reference behavior |
 
-Default build is offline; `chatgpt-plan`, `claude-api`, `copilot-direct`, `quick-codec` and `quick-ws` are opt-in. `fixtures` exposes historical mock/controlled tool paths and is not a shipping feature. ChatGPT and Claude have explicit separate TUI entry points; Copilot and Quick are not integrated into that live text loop. No generic internal JSON-RPC between provider and core.
+Do not confuse compilation or public library export with executable reachability. Cargo features share one dependency version where resolved; enabling Quick compiles a WS dependency tree but no product Quick command/Connection exists. `fixtures` changes the plain tui root and is deliberately excluded from production builds.
 
-## L3 — Components and dependencies
+## L3 — Full component graph
 
 ```mermaid
 flowchart TD
-    CLI["main::run / feature composition"] --> UI["live_tui::run / terminal / keys"]
-    UI --> C["Editor / Transcript / Screen"]
-    UI --> R["Runtime — exclusive session/turn owner"]
-    R --> J["Journal — locked V1 file, framing, CRC, sync"]
-    UI --> A["live_provider — static admission contract"]
-    A --> G["ChatGPT Connection / Prepared"]
-    A --> L["Claude Connection / Prepared"]
-    G --> H["provider_history — bounded selected history"]
-    L --> H
-    H --> R
-    G --> W["provider_wire + sse"]
-    L --> W
-    G --> S["provider_support: Local / agent"]
-    L --> S
-    S --> NET["ureq / Rustls HTTPS"]
-    W --> NET
-    CLI -.-> T["controlled tools / delegation / acceptance"]
-    T --> R
-    T --> CAT["Catalog / BytesColumn / skills"]
-    T --> RPC["Rpc / transport / MCP HTTP + stdio"]
-    RPC --> P["ProcessCall / EndpointSlots"]
-    CLI -.-> MEM["explicit scoped memory read/search"]
+  ROOT["main::run / feature composition"]
+  subgraph UI["Presentation"]
+    LT["live_tui: View / run / drive"]
+    FIX["fixture UI: edit_mock / Shell / ActiveRuns"]
+    DIAG["view / frame / read / search"]
+    KEY["keys + terminal"]
+    EDIT["composer::Editor"]
+    TR["transcript: live / window / count"]
+    SC["matrix::Screen"]
+    VP["viewport: ASCII diagnostic ring"]
+    LT --> KEY
+    FIX --> KEY
+    LT --> EDIT
+    FIX --> EDIT
+    LT --> TR
+    FIX --> TR
+    DIAG --> TR
+    DIAG --> VP
+    TR --> SC
+    EDIT --> SC
+    TR -->|labels / ASCII policy| VP
+  end
+  subgraph CORE["Canonical state and local effects"]
+    RT["runtime: session / turn / tool owner"]
+    J["journal: V1 / CRC / sync"]
+    ACCEPT["acceptance: evidence predicate"]
+    MEM["memory::Scope: bounded retrieval"]
+    CAT["catalog: tools + skills metadata"]
+    COL["columns::BytesColumn"]
+    SK["skills: lazy bounded file read"]
+    MR["mock_run + provider fixture Step"]
+    DEL["delegation: mock continuation"]
+    RT --> J
+    RT --> ACCEPT
     MEM --> J
-    CLI -.-> Q["quick_codec / quick_ws (candidate)"]
+    MEM --> RT
+    CAT --> COL
+    CAT --> SK
+    MR --> RT
+    DEL --> RT
+  end
+  subgraph PROVIDERS["Four native provider directions"]
+    AD["live_provider: TextConnection / TextRequest"]
+    GPT["chatgpt_live + chatgpt_plan"]
+    CL["claude_api"]
+    COP["copilot_direct"]
+    QWS["quick_ws::TextSocket"]
+    QC["quick_codec: EventStream"]
+    CM["chatgpt_memory: explicit tool round"]
+    HIST["provider_history: selected journal to wire"]
+    PW["provider_wire: Messages/Role/Writer/Responses"]
+    SSE["sse: bounded generic provider framing"]
+    PS["provider_support: Local / agent / body / crypto"]
+    AD --> GPT
+    AD --> CL
+    AD -.->|no implementation yet| COP
+    AD -.->|no implementation yet| QWS
+    GPT --> HIST
+    CL --> HIST
+    HIST --> PW
+    GPT --> PW
+    CL --> PW
+    COP --> PW
+    GPT --> PS
+    CL --> PS
+    COP --> PS
+    GPT --> CM
+    CM --> PW
+    CM --> SSE
+    CM --> MEM
+    PW --> SSE
+    CL --> SSE
+    QWS --> QC
+    QC -->|shared CRC| J
+  end
+  subgraph TOOLS["External MCP transport"]
+    RPC["mcp::Rpc / PreparedCall / discovery"]
+    HTTP["mcp_http::LoopbackHttp"]
+    ST["transport::StdioCall / AdmittedStdio"]
+    PROC["process::ProcessCall / ProcessEndpoint / EndpointSlots"]
+    BLOCK["mcp_stdio::exchange: blocking reference API"]
+    RPC --> CAT
+    HTTP --> RPC
+    ST --> RPC
+    ST --> RT
+    PROC --> ST
+    BLOCK -.->|alternative framing API| RPC
+  end
+  ROOT --> LT
+  ROOT -.-> FIX
+  ROOT --> DIAG
+  ROOT --> MEM
+  ROOT --> HTTP
+  ROOT --> GPT
+  ROOT --> CL
+  ROOT -->|login only| COP
+  LT --> RT
+  LT --> AD
+  LT -->|selected Runtime::visit callback| HIST
+  FIX --> MR
+  FIX --> DEL
+  FIX --> PROC
+  FIX --> CAT
+  PW -->|append_wire| RPC
+  SSE -->|append_wire| RPC
 ```
 
-Arrows describe calls/ownership relationships, not additional services. `provider_history` receives a selected journal visitor from the application; it does not retain Runtime or select a journal itself. `provider_wire` supplies bounded JSON primitives and Responses parsing, while Claude owns Messages event semantics. `sse` frames data without interpreting provider terminal outcomes. Quick has distinct binary EventStream and WS framing; do not normalize it into SSE.
+Important as-is coupling: the generic capped-buffer primitive lives in `mcp.rs`, so provider wire/SSE depend on a tool-protocol module for byte growth; Quick CRC and wire limits refer to Journal. No domain-level MCP invocation occurs on provider text path. These are source dependencies, not proof that all MCP code is executed or retained in linked text.
 
-## L4 — Retained data, canonical owner, derived work
+### Source coverage ledger (39/39)
 
-| Owner / source | Retained facts | Work derived rather than stored |
+Every tracked src/*.rs file is assigned one component/role. Public library APIs may be link-dead in a particular binary; no deletion inferred from that.
+
+| Module(s) | Responsibility and live/fixture roots | Disposition |
 |---|---|---|
-| [Runtime](src/runtime.rs) | Four lazy SoA vectors: journals, generations, phases, turn starts; cap 128 | Session IDs from slot/generation; pending tool sequences from phase + journal next sequence; stale handle rejection |
-| [Journal](src/journal.rs) | Exclusive locked file, next sequence, writer state (draft/ready/poisoned) | Borrowed validated frames, CRC, UTF-8, recovery; 1 MiB max payload; 8 KiB scan block and large-frame scratch only when needed |
-| [View](src/live_tui.rs) | One Screen, Transcript, Editor, Shell, selected history row, one HistoryCursor, optional shared model Arc and effort | Selected replay, dimensions, chrome, viewport and absolute row counts; no per-session view cache |
-| [Screen](src/matrix.rs) | Two flat glyph snapshots, packed style snapshots, lazy scalar plane | Height/stride, dirty rows, runs, changed blocks, ANSI; previous snapshot commits only after successful output |
-| [Editor](src/composer.rs) | Bounded UTF-8 draft + cursor (32 B on measured 64-bit target; 4096 B text cap) | Grapheme editing, visual layout; no retained grapheme index |
-| [Transcript](src/transcript.rs) | Row/col, parser state, 64 B token, length (68 B on measured target) | Compact line/word projection, wrap and scroll; live/history/count share parser; Full/tool diagnostic escaping stays separate by policy |
-| [TextConnection](src/live_provider.rs), [Claude](src/claude_api.rs), [ChatGPT](src/chatgpt_live.rs) | One lazy admitted selected provider owner; Local profile lock, credentials, agent, model; token expiry only where needed | Catalog selection on demand; one Prepared borrowing connection and owning wire; no second history |
-| [Catalog](src/catalog.rs), [BytesColumn](src/columns.rs), [skills](src/skills.rs) | SoA variable-length names/descriptions/details, contiguous bytes + N+1 offsets; bounded metadata | Kind from admitted detail invariant, lazy skill body; no extra lengths/path registry |
-| [Rpc](src/mcp.rs), [StdioCall](src/transport.rs) | Two bounded reusable exchange buffers / one moved invocation wire, JSON-RPC ID and state | Borrowed typed envelopes, result spans; no Value-tree or permanent RPC cache |
-| [EndpointSlots](src/process.rs) | Separate active/idle owners (combined cap 4 in fixture scheduler), process/namespace/scope/expiry | Earliest useful maintenance from actual owner state; no idle timer service |
-| [Scoped memory](src/memory.rs), [acceptance](src/acceptance.rs) | No secondary durable store; bounded explicit read/search/receipt evidence | Search from validated journals and selected scope, not background indexing; acceptance from matching immutable evidence |
+| main.rs, lib.rs | composition, public exports, feature gates; main also contains large fixture scheduler/UI | Keep composition; separate shipping diagnostics/fixture code where measured |
+| live_tui.rs, live_provider.rs | text shell, common static admission, worker/handoff and selected adapter | Keep common path; review linked specializations |
+| terminal.rs, keys.rs | Unix modes/size/wait/input and normalized key decode | Keep; physical PTY gate |
+| composer.rs, matrix.rs, transcript.rs | bounded editor, cell plane renderer, streaming parser/window/count | Keep; no duplicate retained history; grapheme subset gate |
+| viewport.rs | ASCII diagnostic ring (view command), shared labels/escaping, independent matrix oracle | Review legacy CLI surface; do not delete reference blindly |
+| runtime.rs, journal.rs | canonical state/effect admission and locked durable V1 framing | Keep authority and full validation |
+| catalog.rs, columns.rs, skills.rs | common metadata and lazy skill discovery/load | Keep; no provider-model registry |
+| acceptance.rs, delegation.rs | independent receipt predicate in core, fixture delegation orchestration | Keep core semantic contract; fixture orchestration stays nonshipping |
+| memory.rs, chatgpt_memory.rs | provider-independent local search and separate explicit Responses tool-round driver | Real active CLI path; audit redundant scans/parse/copy |
+| chatgpt_plan.rs, chatgpt_live.rs | Responses public facade/catalog, native auth/connection/transport, diagnostics | Keep; extract generic primitives only where proven |
+| claude_api.rs | explicit key profile, Messages and SSE lifecycle, TUI Connection | Keep; share admitted catalog UI and HTTP framing work |
+| copilot_direct.rs | own OAuth device grant/login, offline model policy and Responses codec | Keep; fill authorization and common adapter gap |
+| quick_codec.rs, quick_ws.rs | bounded binary envelope/EventStream and consuming RFC6455 connection candidate | Keep feature-gated; no forced SSE or hidden TLS stack |
+| provider_history.rs, provider_wire.rs, provider_support.rs, sse.rs | shared projection/JSON/Responses, profile/HTTPS and framing | Keep/reuse; remove narrow duplication and coupling |
+| mcp.rs, mcp_http.rs, mcp_stdio.rs, transport.rs, process.rs | JSON-RPC, loopback HTTP, blocking reference, incremental call + OS owner | Keep actual boundaries; inspect framing reuse/reference reachability |
+| provider.rs, mock_run.rs | deterministic mock models/steps and bounded continuation | Fixture/test only |
+| history_reference.rs, process_probe.rs, tui_tests.rs | independent oracle, allocation probe and fixture tests | Test only; preserve independent correctness and benchmark oracles |
 
-Independent facts are not duplicates: Runtime phase vs journal poison/sequence; remote protocol delivery vs child OS lifecycle; approval vs external effect; model auth vs billing; terminal previous frame vs desired frame. Preserve them.
+`process_probe.rs` is included via a cfg(test) path in process.rs; history_reference.rs via test path and tests/history_encode.rs. The `tests/` tree and Rivet measurements are not deployable components. `provider.rs` is a mock provider, **not** a fifth production adapter.
 
-### Turn hot path
+## L4 — Data/ownership and sequence views
+
+### Canonical retained data
+
+| Owner | Data | Derived / transient / independent fact |
+|---|---|---|
+| Runtime | journals, generations, phases, turn starts: 4 lazy SoA Vecs, max 128 | typed SessionId slot/generation; TurnId sequence; pending tool ID derived from phase/next; no tool payload registry |
+| Journal | locked File, next sequence, writer state (draft/ready/poisoned) | V1 CRC, full physical UTF-8/sequence validation; 8 KiB scan block and conditional large frame scratch; 1 MiB frame cap, max 16 delta group |
+| View | one Screen, Transcript, Editor, Shell, history anchor, one HistoryCursor, optional Arc model and effort | row counts, layout/geometry, selected suffix replay, no per-session screen/history cache |
+| Screen | 72 B + two byte glyph halves and packed style halves; lazy palette/dense u32 plane | changed rows/runs computed; 500 B narrow palette, 508 B wide palette; dense only on overflow; previous commits after flush |
+| Editor | 32 B + bounded 4 KiB draft, cursor | grapheme navigation/visible layout; no retained grapheme index |
+| Transcript | 68 B: row/col/state/64 B token/length | same compact parser for live/window/count; wide-CJK subset, explicit Full/tool diagnostic escaping |
+| GPT Connection | Local lock, access_token Box, expires_at, Agent, Arc model | account/renewal/membership gates, temporary catalog; Prepared borrows connection + one wire |
+| Claude Connection | Local lock, key bytes Vec, Agent, Arc model | key view, strict model membership; Prepared borrows connection + one wire |
+| Copilot login | Local, temporary Agent and DeviceGrant/Token, private copilot.json profile | stable user id and expiry; no retained live inference Connection; offline codec caller owns output Vec |
+| Quick TextSocket | WebSocket<Bounded<S>> owning supplied stream + deadline | consumes on exchange; local Turn repr(u8), reusable caller scratch, remote ids supplied by caller; no persisted thread mapping |
+| Shared text worker | scoped borrowed Connection + request wire; sync_channel(1) | Delta Inline <=22 B / Box<str>; max 16 stack group + borrowed timestamp/text tuples |
+| Catalog | 3 BytesColumn (u32 end-offsets, implicit zero, contiguous bytes) | kind derived from detail emptiness; no duplicate length/kind/path registry |
+| Rpc / StdioCall | request+response buffers in Rpc; moved invocation wire in StdioCall, request id, state, deadline | prepared job reuses wire for response; validated result/ID; no second RPC tree |
+| EndpointSlots | active/idle owner vectors; cap 4 total; child process, namespace/scope/expiry | earliest expiry computed from actual owners; one process owner, no duplicate scheduler timer |
+| Memory Scope | private dir descriptor and path | enumerate <=128 journals, validated scans, bounded hits/records; no index |
+| Memory Exchange | one <=256 KiB continuation wire, <=4 seen call IDs | ToolCall owns ID/action/raw terminal output across round and approval; no separate persisted conversation; exact action journaled |
+| Delegation / acceptance | active fixture child association; transient brief/review/check evidence | parent approval + child identity + receipt derived from journal, no acceptance registry |
+| Local profiles / skill files | separate security and metadata persistence | no credentials in journal; scope/identity checks independent of history state |
+
+### Native text turn (ChatGPT and Claude today; Copilot future only after admission)
 
 ```mermaid
 sequenceDiagram
-    participant U as User / UI owner
-    participant A as Selected adapter
-    participant R as Runtime / Journal
-    participant W as Scoped worker
-    participant P as Provider
-    U->>A: Lazy open / prepare selected history
-    A->>R: Validated visitor via UI
-    R-->>A: Borrowed committed events
-    A-->>U: Prepared wire (no inference yet)
-    U->>R: submit / append and sync TurnStarted
-    R-->>U: Admitted TurnId
-    U->>W: Move prepared request; borrow connection
-    W->>P: Explicit request
-    P-->>W: SSE / typed validated text
-    W-->>U: Delta (inline up to 22 B, otherwise owned Box)
-    U->>R: Up to 16 ordered deltas, group writev / sync
-    R-->>U: Durable commit
-    U->>U: Direct transcript projection / ANSI diff
-    P-->>W: Verified terminal or error
-    W-->>U: Join receipt / failure
-    U->>R: Durable terminal stats or Unresolved
+  participant UI as UI owner
+  participant A as Selected adapter
+  participant R as Runtime + Journal
+  participant W as Scoped worker
+  participant P as Provider
+  UI->>A: Lazy open / validate identity and model
+  UI->>R: selected visitor (read only)
+  R-->>A: borrowed committed events
+  A-->>UI: Prepared exact bounded wire
+  UI->>R: submit + sync TurnStarted
+  R-->>UI: TurnId
+  UI->>W: move request, borrow Connection
+  W->>P: admitted request
+  P-->>W: SSE / typed validated deltas
+  W-->>UI: bounded owned Delta
+  UI->>R: receive group + writev + sync
+  R-->>UI: durable receipt
+  UI->>UI: project directly into Screen; ANSI diff
+  P-->>W: terminal / error
+  W-->>UI: join result
+  UI->>R: durable terminal stats or Unresolved
 ```
 
-One sync_channel(1), one bounded UI group, one scoped worker. No separate dispatcher, response accumulator, full conversation String, model response cache or internal message bus. Worker does not own Journal. On Esc, persist CancelRequested before interrupting local transport; worker join is not remote cancellation proof. On lost/ambiguous delivery, do not resend. Stream data cannot borrow a temporary SSE buffer after callback, so the cross-thread owned delta is intentional. The inline variant avoids allocation for short text. The grouped durability policy changes write syscall count, not the physical V1 frame format or sync-before-ack.
+Cancel is journal-first; local interrupt/join does not prove remote cancellation. History encoder sends completed pairs plus next prompt, raw/serialized cap 1 MiB, max 255 completed pairs. Failed/cancelled/abandoned pair rollback; unresolved rejected. Heavily escaped committed input may trigger one bounded second validated scan. No internal RPC or second history DTO. Copilot currently only single-prompt candidate; share selected history encoder after exact Responses envelope is qualified, not by assuming ChatGPT authority. Quick's remote thread protocol is different.
 
-History admission sends only completed pairs and next prompt, exact scoped journal visitor, 1 MiB raw/encoded bounds and up to 255 completed pairs. Failed/cancelled/abandoned pair encoding rolls back; unresolved history rejects. Heavily escaped committed input may trigger a bounded second validated scan; avoiding this cannot justify storing a second history or weakening CRC/sequence/lifecycle validation. Pinned navigation similarly reuses one cursor, not a persistent index.
+### Quick candidate path (not a product entry)
 
-## Work-elimination review: decisions and next experiments
+```mermaid
+flowchart LR
+  OWNER["Authorized remote session owner — missing"] -.->|thread/message IDs + mode| E["quick_codec::encode_text"]
+  E --> B["one JSON/base64 wire Vec"]
+  B --> X["quick_ws::TextSocket::exchange"]
+  S["Caller-provided authenticated bounded stream"] --> X
+  X --> F["WS binary messages"]
+  F --> C["EventStream lengths / CRC / headers"]
+  C --> D["base64 decode into reusable scratch"]
+  D --> T["Turn: start / text / complete / failed"]
+  T --> O["borrowed Text / ResolvedModel"]
+  O -.->|future admitted common turn sink| UI["UI / Runtime"]
+```
 
-The accumulated experiments already remove full transcript storage, redundant history DTOs, repeated canonical stats encoding, repeated parser work for tail/pinned history, per-token durable write calls, redundant model admission code, idle cache sweeps and repeated MCP result validation. Keep them. Current evidence is in README and the named A/B receipts. The cumulative prior comparison measured large CPU improvements on long histories; sync still dominated durable streaming wall time (roughly 85–96% on measured fixtures). Do not treat further renderer micro-optimizations as a substitute for provider qualification or native end-to-end measurements.
+No actual dialing/TLS, credential discovery, persistent remote thread mapping, reliable cancel or reuse. Quick Mode Fast/Balanced/Smart is not necessarily Runtime Effort. Local SessionId/TurnId and remote session/message IDs are distinct facts, not duplicates; don't send a full local history if the authorized remote thread already owns it. Verify no remote tools before inference; decoder rejection cannot undo a remote effect. Retain strict CRC, size and message caps. `quick-ws` remains opt-in; its current library transport is one-turn consuming, not the existing agent pool.
 
-| ID / priority | Actual source observation | Next decision / acceptance evidence |
+### Copilot candidate path
+
+```mermaid
+flowchart LR
+  OWN["User's registered GitHub client"] --> LOGIN["DeviceGrant / Poll / /user identity"]
+  LOGIN --> LOCAL["provider_support::Local / copilot.json"]
+  CAT["Explicit supplied model catalog"] --> FILTER["Streaming catalog eligibility + /responses"]
+  FILTER --> W["provider_wire::encode"]
+  R["Offline Responses SSE fixture"] --> D["provider_wire::nonempty"]
+  LOCAL -.->|authorized endpoint/entitlement absent| C["Future native Connection"]
+  W -.-> C
+  D -.-> C
+  C -.-> A["Common TextConnection / TextRequest"]
+```
+
+No speculative endpoint request, OAuth identity impersonation, refresh assumptions, SDK/CLI wrapper, or metered fallback. Login route alone is real CLI reachability, not verified live Copilot inference.
+
+### Explicit memory, MCP and delegation
+
+```mermaid
+flowchart TD
+  M["chatgpt-memory CLI: explicit scope/destination consent"] --> EX["chatgpt_memory::Exchange / run_turn"]
+  EX --> G["same ChatGPT Connection / SSE"]
+  G --> F["validate completed function call"]
+  F --> RT["Runtime: durable ToolRequested"]
+  RT --> SHOW["display exact action / approve"]
+  SHOW --> APPROVE["Runtime: revalidate / sync approval"]
+  APPROVE --> S["memory::Scope: list/search/read"]
+  S --> J["validated local journals"]
+  S --> RES["durable ToolResult"]
+  RES --> EX
+  H["mcp-list"] --> HTTP["LoopbackHttp + Rpc discovery"]
+  HTTP --> CAT["Catalog / BytesColumn"]
+  FX["mock / fixture scheduler"] --> RT
+  FX --> PROC["EndpointSlots -> ProcessCall"]
+  PROC --> ST["AdmittedStdio / StdioCall"]
+  ST --> RPC["PreparedCall / Rpc"]
+  RPC --> CAT
+  FX --> DEL["Delegation: parent receipt + child session"]
+  DEL --> RT
+  DEL --> AC["Acceptance: brief/review/check receipt"]
+  AC --> RT
+```
+
+Memory tool loop is a separate **real executable path**, not only a test. It uses same Runtime/Journal, local memory scope and same ChatGPT Connection; at most 4 calls, no automatic general MCP execution. Unlike text TUI it commits each delta synchronously, no worker or UI matrix. Keep separate tool-round semantics (raw encrypted reasoning, exact provider call ID, durable approval/result, scope). MCP loopback listing only is a default CLI root; generic authorized calls/process lifecycle remain controlled library/fixture paths. Do not equate fixture delegation with production multi-agent scheduling.
+
+## System-level work elimination — concrete findings
+
+Status: OBSERVED = source-level duplicated operation or unnecessary reachability; HYPOTHESIS = requires matched measurement; KEEP = independent behavior or previously qualified tradeoff. An observed duplicate is not authorization to remove validation. Do not claim benefit before A/B.
+
+| ID / priority | Evidence / duplicated work | Minimal candidate and acceptance gate |
 |---|---|---|
-| Q0 / P0 | Real provider gates and native PTY/RSS remain open; `run<C>` is a real composition point, not yet validated across actual Claude and Quick environments | Run on authorized user environment, matched startup/ready-to-prompt, TTFT, steady streaming CPU, RSS/physical footprint/FDs, cancellation/terminal/usage, billing and identity. No remote inference retries or credential reuse. |
-| Q1 / P0 | `live_tui::drive` interrupts on explicit durable cancel; error during journal/ANSI/input may return early from scoped closure and wait for worker before local transport timeout | Qualify error cleanup using controlled blocked reader and sink failure. Ensure interrupt/join on fatal local error, durable state remains honest, no detach. Correctness gate, not a throughput optimization. |
-| Q2 / P1 | `drive` checks terminal geometry after input pulse while streaming; idle already parks in `Terminal::wait_idle` | Measure native syscall counts and resize/cancel/input latency. Consider reuse of native event readiness only if proven; no polling thread or stale resize cache. |
-| Q3 / P1 | `native_cells` and word-width calculation use existing scalar token; full extended grapheme rendering across streaming fragments is not guaranteed | Qualify bounded cluster admission and terminal width independently, including ZWJ/RI/combining and split events. Do not retain unbounded clusters or add duplicate visible buffer. |
-| Q4 / P1 | `TextConnection` static TUI composition specializes for selected provider; combined #18 binary grew 33,136 B (+1.49%), ChatGPT-only unchanged | Keep now. Reassess with third real adapter and link map. Consider minimal composition enum only if material size/CPU benefit; no general plugin bus, dynamic process or RPC layer. |
-| Q5 / P1 | Provider-specific catalog membership/selection and private HTTPS response gates partly repeat; Local, agent, writer, SSE and journal projection already shared | Qualify actual catalog/auth/response contracts first; extract only proven common operations. No unification of ChatGPT/Claude/Quick identity, terminal reason or billing semantics. |
-| Q6 / P2 | Outer input scratch and temporary active-turn scratch have disjoint use; currently two String owners during a turn, each bounded | Measure actual allocation/retained capacity under paste then stream. Reuse caller scratch only if it reduces measured live memory and does not complicate tests/authority. |
-| Q7 / P2 | Bounded 16-slot batch stack is initialized per group; one received event has direct path; larger groups build borrowed records | Existing sync dominates. Measure on high-rate synthetic and real SSE with exact journal bytes before attempting initialization or batching refinements; no unsafe uninitialized data or new queue. |
-| Q8 / P2 | History replay and provider wire have valid separate read work: projection vs complete context vs CRC validation | Keep scans. No persistent index, cache or relaxed validation absent measured bottleneck and trust model. Revisit only with representative actual long histories. |
-| Q9 / gate | Journal is plaintext; explicit `--open` permits selected history transfer, but V1 does not encode provider provenance or consent policy | Before real cross-account/provider session switching, enforce explicit trust scope/consent at composition boundary. Avoid silent history transfer; don't introduce an unqualified second store. |
-| Q10 / gate | MCP controlled stdio/loopback paths and local skill/acceptance primitives exist; real standard MCP lifecycle/auth/containment not fully qualified | Prioritize real approved transport and tool authorization before live provider tool injection; preserve journal-first approval and uncertain outcome. No premature generic scheduler. |
+| S1 P0 | Fatal local error in live_tui::drive can exit scoped closure before explicit interrupt; scope still joins blocked transport. No detached worker, but possibly waits for timeout. | Controlled blocked-reader + journal/ANSI/input failure and panic oracle. Interrupt/join reliably; preserve durable Unresolved and exact effect ordering. Correctness first, no new supervisor. |
+| S2 P0 | Provider sse::read retains line Vec + frame Vec and copies data from line to frame. mcp_http::read_sse_line/frames already use 8-byte stack prefix and direct assembly into response buffer. Both execute SSE framing. | Generalize existing direct assembly once; provider callback borrows frame, MCP keeps final bytes. Preserve provider line/frame 1 MiB + total 16 MiB vs MCP total 1 MiB, current bare-data policy, LF/CRLF, ignored fields, EOF/truncation/error and bytes consumed. Independent prior oracles. A/B plain/escaped/multiline/large/fragmented/comment-heavy + actual Responses/Claude/memory/MCP decoders; compare alloc/peak requested heap and CPU, exact output/error. Historical MCP optimization measured -2.53..-44% in isolated cases; not a current provider speed claim. |
+| S3 P0 | chatgpt_live::send_with lines 1026–1064 constructs owned request-id on every response even normal success, then only uses it in error diagnostics. ObservedRead/timing optional branches and transport_bench CLI are linked into shipping chatgpt-plan build. | First derive/borrow request-id or allocate only on diagnostic paths, no lost error detail; exact successful stream/error/size oracle. Separate measurement of optional diagnostic instrumentation and explicit diagnostics feature (retain bench command under feature); no hidden change to public CLI without approval. |
+| S4 P0/P1 | chatgpt_memory::run_turn commits call.action, then Runtime::pending_action scans entire journal and allocates String before display; Runtime::admit_approval scans again to compare exact shown bytes. Same just-committed action still owned by ToolCall. | Use immutable exact committed call.action for immediate display only after successful receive; keep full validating approval scan and stale/poison checks before any effect. General UI pending_action remains for reopened/arbitrary requests. Differential tests of tampering before approval, denial, stale ID, callback failure, exact journal and scope; measure history-length vs scan cost. No retained index. |
+| S5 P1 | chatgpt_memory::completed parses Vec<&RawValue> before MAX_ITEMS check; parses item header then typed payload; Answer content Vec retained just to check kinds/nonempty. ToolCall.output copies full raw terminal array then appends to wire. memory::validate_action parses owned Call then approved_call parses again. | Bounded streaming serde visitor / borrow typed data; enforce item cap during decode, retain exact encrypted continuation only when needed. Single admitted normalized action with exact wire identity, no weakening approval parse/revalidation. Measure function/answer/reasoning, malformed/oversize/duplicate fields; exact continuation bytes, effect count, peak heap. Do not erase raw provider continuation needed across rounds. |
+| S6 P1 | mcp::append_wire and CappedWriter; provider_wire::Writer delegates to MCP for byte growth, sse also depends on MCP. quick_codec::Budget<W> caps serialized inner JSON before base64, not same output buffer. CRC32 and MAX_PAYLOAD located in journal but reused by protocol codecs. | Move existing leaf byte/CRC primitives to neutral low-level ownership (one implementation), reuse one capped Vec writer with explicit logical-vs-capacity budget. No new framework, no extra copy; preserve error kind/text where public tests rely, fallible capacity, distinct protocol budgets. Quick's streaming inner budget remains distinct. This is coupling/source elimination; runtime gain unproven. |
+| S7 P1 | ChatGPT and Claude duplicate selection bounds/Arc clone and cold/warm picker orchestration; main duplicates tui profile/model/--open parsing. Claude catalog parsed as borrowed Vec<Model> then Vec<Arc>; ChatGPT visible row projection has its own semantics; Copilot membership is one-pass visitor. | Share minimal selected-index/model owner and parser of common CLI arguments, not catalog schema or policy. Measure one-pass transient compact model labels and exact catalog validation; no repeated GET (already optimized), preserve auth/refresh/hidden rows/duplicate policy. A/B 1/16/128/1024 models and catalog errors. |
+| S8 P1 | Copilot prepare_responses already reuses provider_wire but no provider_history/Connection/TUI. Quick codecs use different wire but no common lifecycle. | Add Copilot shared bounded history preparation and Connection only as authorized contract permits; offline fixture can qualify exact request/history and common Runtime admission. For Quick preserve separate wire and establish remote owner contract, then reuse same admission/turn sink. Do not construct four copies of Runtime, auth identity, TLS stack or UI. |
+| S9 P1 | Static live_tui::run<C> and drive callbacks specialize by provider; common source does not prove common linked machine code. Offline/fixture variants also exist. | Use current feature-size matrix, then link map/size and paired CPU startup probe; compare static generic vs narrow enum at cold adapter boundary if material, not dynamic dispatch per cell/delta. Keep single selected owner; no new process. |
+| S10 P1 | main::view uses separate Viewport ring while frame uses Transcript+Screen. Blocking mcp_stdio::exchange has similar LF validation to StdioCall but different I/O ownership; source usage only reference/test for mcp_stdio in this tree. | Clarify retained CLI/library API and independent oracle role. If no caller requires legacy plain view/blocking exchange, gate to fixtures or implement equivalent behavior via shared primitive after exact output/error comparison. Not an automatic production footprint gain (link dead possible); preserve reference tests. |
+| S11 P1/P2 | ChatGPT-memory per-delta durable receive vs live_tui grouped receive_deltas; sync dominated previous fixture wall 85–96%. One mode synchronous and terminal callback lifetime differs. | Measure actual memory-mode delta rate / sync count. Reuse existing bounded grouping only if exact durable order, tool barriers, error/prompt display timing preserved; don't add second worker just to batch. No weaken sync-before-ack. |
+| S12 P2 | provider_support::Local and memory::Scope have descriptor-relative owner-only checks; skills/journal have distinct path/lock contracts. Duplicate timestamp helpers and some validation utilities exist. | Consolidate truly identical leaf operations only after adversarial path/symlink/permission/hardlink/lock parity. Epoch-ms vs epoch-seconds/Instant are independent; do not unify units blindly. Avoid general filesystem abstraction. |
+| S13 P2 | Outer input scratch vs drive temporary scratch; repeated geometry ioctl after streaming input pulse; fixed batch arrays initialized each group. | Existing #20 Q2/Q6/Q7; measured representative native workloads only. Reuse scratch when ownership permits; derive readiness without stale geometry; no hidden task queue. |
+| S14 gate | V1 journal lacks durable provider provenance; selected --open can transfer history. Live tools/delegation/skills injection not qualified across all provider routes. Quick and Copilot authority/contract unresolved. | Enforce explicit trust/consent boundary before account/provider switch; retain one journal, independent tool permission and delivery. Qualify allowed live/native environment, no unauthorized fallback. |
 
-Q0 and Q1 are the shortest path to useful safe live operation. Q2–Q8 are measured hypotheses, not a commitment to implement all of them. Q9/Q10 are prerequisites for broader effects. The appropriate next step is environment qualification, not a new architecture layer.
+### Previously measured KEEP decisions (do not repeat without reason)
 
-## Explicit non-goals
+- Modular monolith vs provider IPC: GEN95 matched synthetic wall/CPU/RSS/footprint shows in-process lower active aggregate RSS and lower cold preparation; split frees some high-water after close but costs active memory and IPC. No default provider subprocess. External MCP process boundary remains required.
+- Journal-to-wire projection removes Vec<(Role,String)> history and Vec<Message> DTO; adaptive second full validation scan only for high expansion; preserved corruption/phase checks. The test-only history reference is an independent oracle, not duplicate product history.
+- Journal grouped writev and completion stats reuse eliminate repeated syscalls/serialization while keeping sync and exact V1. Don't merge independent auth/approval/terminal boundaries.
+- Full replay vs visible suffix and RowCount cursor: accepted tail and PageUp optimization; full physical validation retained, no persistent index or row cache.
+- Model picker cold double GET removed in #P0/3; warm refresh uses same authorized response. Don't reintroduce a catalog cache or speculate on reducing security revalidation.
+- Catalog direct decode, MCP result span and frame buffer reuse were qualified; don't re-add JSON Value trees or repeated parse on successful result. ProcessEndpoint idle expiry is derived, not a periodic timer.
+- Screen adaptive Unicode palette and A3 limited CJK, row-level commit, inline Delta, one handoff, selected-only connection are existing measured decisions. Full grapheme/native PTY still open. Keep independent fixture renderers for exact behavior comparison, not as live duplicate state.
 
-No agent microservice, TUI widget tree, second durable store, vector search database, global provider registry, detached workers, task queue, generic internal RPC, mandatory SDK/CLI wrapper, or automatic fallback. No optimizations claimed from diagrams alone. New dependency or retained state requires separate justification and measured acceptance.
+## Decision and sequence
+
+There is **remaining duplicate work**. Do not claim completed architecture optimization. The shortest useful implementation sequence is S1 correctness; S2 one SSE framing implementation (MCP proven fast path generalized to text adapters); S3 remove unused success-path diagnostic work; S4/S5 memory pipeline; S6 neutral leaf primitive ownership; S7 shared picker; S8 Copilot/Quick qualification in approved environment; S9 link/monomorphization only if measured. S10/S11/S12/S13 lower priority and only after workload evidence. S14 trust gates remain prerequisites. No new worker, generic transport manager, provider registry, caching service, second history or tool scheduler proposed. Every changed hot path requires independent matched A/B, exact protocol/ANSI/journal/error oracle, and explicit residual regression reporting.
+
+All 39 modules reviewed at source ownership/entry-point level. Not an exhaustive call-graph proof or independent runtime coverage trace; no all-provider live transport, physical PTY/RSS, or security qualification claimed. Existing 335 release tests/58 ignored from preceding step are prior evidence, not rerun by this documentation-only audit. New release feature-matrix build evidence is recorded below after completion.
+
+### Current production feature-matrix build evidence
+
+All five configurations below built successfully on the same checkout with release, locked/offline, no fixtures, sequential shared target directory. Package counts are unique package/version pairs in cargo tree normal+build (root included). Binary size is on disk, not RSS, and hashes may differ by build location. No code change since dfb9630.
+
+| Configuration | Stripped ovvu bytes | Activated packages |
+|---|---:|---:|
+| Core | 901264 | 24 |
+| Copilot only | 1829504 | 39 |
+| Quick-ws only | 901280 | 41 |
+| ChatGPT + Claude | 2278576 | 44 |
+| All four features | 2295152 | 59 |
+
+Quick-ws-only adds just 16 bytes to the executable despite +17 activated packages; consistent with source inspection showing no Quick CLI root, **not** a measurement of a working Quick adapter. All four features add 16576 bytes (+0.728%) over ChatGPT+Claude, but only Copilot login is linked as an additional provider entry. This does not measure four real active adapters, startup, RSS, or per-turn latency. Cargo build graph and executable reachability are different. Preserve Quick candidate opt-in; measure actual integration later. Evidence: target/dod-layout-ab/c4-full-feature-matrix.json, c4-full-build.py, c4-full-*-build.log.
