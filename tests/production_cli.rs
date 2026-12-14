@@ -16,6 +16,28 @@ impl Drop for Temp {
 }
 
 #[test]
+fn release_version_and_help() {
+    let exe = env!("CARGO_BIN_EXE_ovvu");
+    let out = Command::new(exe).arg("--version").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("ovvu {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    let out = Command::new(exe).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage: ovvu"));
+    assert!(
+        !Command::new(exe)
+            .args(["--version", "extra"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn production_excludes_fixtures_and_preserves_journal_cli() {
     let dir = Temp(std::env::temp_dir().join(format!(
         "ovvu-production-{}-{}",

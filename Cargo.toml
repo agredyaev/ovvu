@@ -1,7 +1,10 @@
 [package]
 name = "ovvu"
-version = "0.1.0"
+version = "0.1.0-dev.1"
 edition = "2024"
+description = "Native data-oriented multi-model agent runtime"
+readme = "README.md"
+publish = false
 
 [features]
 default = []

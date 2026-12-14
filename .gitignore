@@ -3,3 +3,13 @@
 /streaming.bin
 **/__pycache__/
 *.pyc
+
+# Local state and build/release artifacts
+.DS_Store
+/.ovvu/
+/.logvyr-chatgpt-test/
+/dist/
+.env
+.env.local
+*.key
+*.pem

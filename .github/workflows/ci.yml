@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --no-default-features --all-targets --target-dir target/ci-core -- -D warnings
+      - run: cargo clippy --locked --all-features --all-targets --target-dir target/ci-fixtures -- -D warnings
+      - run: cargo test --release --locked --all-features --target-dir target/ci-fixtures -- --test-threads=1
+      - run: cargo clippy --locked --no-default-features --features chatgpt-plan,claude-api,copilot-direct,quick-ws --all-targets --target-dir target/ci-production -- -D warnings
+      - run: cargo test --release --locked --no-default-features --features chatgpt-plan,claude-api,copilot-direct,quick-ws --target-dir target/ci-production -- --test-threads=1
+      - run: cargo build --release --locked --no-default-features --features chatgpt-plan,claude-api,copilot-direct,quick-ws --target-dir target/ci-production
+      - run: target/ci-production/release/ovvu --version

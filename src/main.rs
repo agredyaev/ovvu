@@ -2544,6 +2544,20 @@ fn run() -> io::Result<()> {
         #[cfg(not(all(unix, not(feature = "fixtures"))))]
         return Err(usage());
     };
+    if matches!(command.as_str(), "--version" | "-V") {
+        if args.next().is_some() {
+            return Err(usage());
+        }
+        println!("ovvu {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if matches!(command.as_str(), "--help" | "-h") {
+        if args.next().is_some() {
+            return Err(usage());
+        }
+        println!("ovvu {}\n{}", env!("CARGO_PKG_VERSION"), usage());
+        return Ok(());
+    }
     #[cfg(all(unix, feature = "fixtures"))]
     if command == "fixture-stdio" && args.next().is_none() {
         return fixture_stdio();
