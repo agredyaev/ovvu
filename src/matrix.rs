@@ -6,6 +6,16 @@ use unicode_width::UnicodeWidthChar;
 // Only directly printable width-one scalars are admitted. Controls, format
 // characters and unsupported wide/zero-width scalars remain visibly escaped.
 const UNICODE: u8 = 0x80;
+// Stable screen-local scalar codes; no eviction while either frame may
+// refer to a code. Overflow promotes both snapshots to the dense plane.
+const PALETTE_FIRST: u8 = 0x83;
+const PALETTE_LEN: usize = 256 - PALETTE_FIRST as usize;
+fn dense_slice(p: &[u32]) -> Option<&[u32]> {
+    (p.len() != PALETTE_LEN).then_some(p)
+}
+fn dense_slice_mut(p: &mut [u32]) -> Option<&mut [u32]> {
+    (p.len() != PALETTE_LEN).then_some(p)
+}
 // Fixed, width-one UTF-8 glyphs. Never emit their internal byte values.
 const UP: u8 = 0x81;
 const DOWN: u8 = 0x82;
@@ -307,7 +317,7 @@ impl Screen {
         if left == 0 && right == width {
             self.glyphs[top * width..bottom * width].rotate_left(offset * width);
             self.styles[top * stride..bottom * stride].rotate_left(offset * stride);
-            if let Some(p) = self.unicode.as_mut() {
+            if let Some(p) = self.unicode.as_deref_mut().and_then(dense_slice_mut) {
                 p[top * width..bottom * width].rotate_left(offset * width);
             }
             return;
@@ -323,7 +333,7 @@ impl Screen {
                 let (x, y) = self.styles.split_at_mut(b * stride);
                 x[a * stride + left / 2..a * stride + right.div_ceil(2)]
                     .swap_with_slice(&mut y[left / 2..right.div_ceil(2)]);
-                if let Some(p) = self.unicode.as_mut() {
+                if let Some(p) = self.unicode.as_deref_mut().and_then(dense_slice_mut) {
                     let (x, y) = p.split_at_mut(b * width);
                     x[a * width + left..a * width + right].swap_with_slice(&mut y[left..right]);
                 }
@@ -339,7 +349,7 @@ impl Screen {
         let start = top * width;
         let end = bottom * width;
         self.glyphs.copy_within(start + width..end, start);
-        if let Some(plane) = self.unicode.as_mut() {
+        if let Some(plane) = self.unicode.as_deref_mut().and_then(dense_slice_mut) {
             plane.copy_within(start + width..end, start);
         }
         let stride = self.style_stride();
@@ -375,7 +385,7 @@ impl Screen {
             let from = (row + 1) * self.width;
             self.glyphs
                 .copy_within(from + left..from + right, row * self.width + left);
-            if let Some(plane) = self.unicode.as_mut() {
+            if let Some(plane) = self.unicode.as_deref_mut().and_then(dense_slice_mut) {
                 plane.copy_within(from + left..from + right, row * self.width + left);
             }
             let from = (row + 1) * stride;
@@ -426,9 +436,48 @@ impl Screen {
                 return;
             }
         }
+        let value = c as u32;
+        if INLINE
+            && self
+                .unicode
+                .as_deref()
+                .is_none_or(|p| p.len() == PALETTE_LEN)
+        {
+            let p = self
+                .unicode
+                .get_or_insert_with(|| vec![0; PALETTE_LEN].into_boxed_slice());
+            // Bounded open addressing. Once published a slot never changes.
+            let mut slot = ((value.wrapping_mul(0x9e3779b9) >> 16) as usize) % PALETTE_LEN;
+            for _ in 0..8 {
+                if p[slot] == 0 || p[slot] == value {
+                    p[slot] = value;
+                    self.glyphs[i] = PALETTE_FIRST + slot as u8;
+                    self.set_style(row, col, style);
+                    return;
+                }
+                slot += 1;
+                if slot == PALETTE_LEN {
+                    slot = 0;
+                }
+            }
+        }
         let len = self.glyphs.len();
-        self.unicode
-            .get_or_insert_with(|| vec![0; len].into_boxed_slice())[i] = c as u32;
+        let p = self
+            .unicode
+            .get_or_insert_with(|| vec![0; len].into_boxed_slice());
+        if p.len() == PALETTE_LEN {
+            // Convert both snapshots before changing the representation.
+            // A zero invalidation sentinel and fixed arrows are untouched.
+            let mut expanded = vec![0; len].into_boxed_slice();
+            for (g, scalar) in self.glyphs.iter_mut().zip(expanded.iter_mut()) {
+                if *g >= PALETTE_FIRST {
+                    *scalar = p[(*g - PALETTE_FIRST) as usize];
+                    *g = UNICODE;
+                }
+            }
+            *p = expanded;
+        }
+        p[i] = value;
         self.glyphs[i] = UNICODE;
         self.set_style(row, col, style);
     }
@@ -445,7 +494,7 @@ impl Screen {
     }
 
     fn draw_variant<const DIFF: bool>(&mut self, out: &mut impl Write) -> io::Result<usize> {
-        if self.unicode.is_none() {
+        if self.unicode.as_deref().and_then(dense_slice).is_none() {
             self.draw_mixed::<DIFF, false>(out)
         } else {
             self.draw_mixed::<DIFF, true>(out)
@@ -503,7 +552,7 @@ impl Screen {
         let start = top * self.width;
         let end = bottom * self.width;
         self.glyphs.copy_within(start..end, n + start);
-        if let Some(plane) = self.unicode.as_mut() {
+        if let Some(plane) = self.unicode.as_deref_mut().and_then(dense_slice_mut) {
             plane.copy_within(start..end, n + start);
         }
         let half = self.styles.len() / 2;
@@ -522,10 +571,11 @@ impl Screen {
         let (glyphs, previous_glyphs) = self.glyphs.split_at(n);
         let stride = self.style_stride();
         let (styles, previous_styles) = self.styles.split_at(self.styles.len() / 2);
+        let dense = self.unicode.as_deref().and_then(dense_slice);
         let changed = |i: usize, row: usize, col: usize| {
             first == 0
                 || glyphs[i] != if i == 0 { first } else { previous_glyphs[i] }
-                || (glyphs[i] == UNICODE && self.unicode.as_ref().is_some_and(|p| p[i] != p[n + i]))
+                || (glyphs[i] == UNICODE && dense.is_some_and(|p| p[i] != p[n + i]))
                 || code_at(styles, stride, row, col) != code_at(previous_styles, stride, row, col)
         };
         let mut count = 0;
@@ -551,10 +601,7 @@ impl Screen {
                 && (row != 0 || glyphs[0] == first)
                 && glyphs[start + usize::from(row == 0)..end]
                     == previous_glyphs[start + usize::from(row == 0)..end]
-                && self
-                    .unicode
-                    .as_ref()
-                    .is_none_or(|p| p[start..end] == p[n + start..n + end])
+                && dense.is_none_or(|p| p[start..end] == p[n + start..n + end])
                 && styles[style_start..style_start + stride]
                     == previous_styles[style_start..style_start + stride]
             {
@@ -585,7 +632,7 @@ impl Screen {
                 // individual lanes; row equality above handles stable rows.
                 if DIFF
                     && first != 0
-                    && (MIXED || self.unicode.is_none())
+                    && (MIXED || dense.is_none())
                     && i != 0
                     && (i - start).is_multiple_of(8)
                     && end - i >= 8
@@ -597,10 +644,7 @@ impl Screen {
                     if delta == 0
                         && (!MIXED
                             || glyph_word & 0x8080_8080_8080_8080 == 0
-                            || self
-                                .unicode
-                                .as_ref()
-                                .is_some_and(|p| p[i..i + 8] == p[n + i..n + i + 8]))
+                            || dense.is_some_and(|p| p[i..i + 8] == p[n + i..n + i + 8]))
                     {
                         i += 8;
                         continue;
@@ -659,23 +703,22 @@ impl Screen {
                         if b == b'>' {
                             out.write_all("❯".as_bytes())?;
                         } else if INLINE && b >= UNICODE {
-                            self.emit_glyph(out, run_start + j, b)?;
+                            self.emit_glyph::<MIXED>(out, run_start + j, b)?;
                         } else {
                             out.write_all(&[b])?;
                         }
                     }
-                } else if self.unicode.is_some() || (INLINE && !run.is_ascii()) {
+                } else if MIXED || (INLINE && !run.is_ascii()) {
                     let mut from = 0;
                     for (j, &b) in run.iter().enumerate() {
                         if b == UNICODE || (INLINE && b >= UNICODE) {
                             out.write_all(&run[from..j])?;
                             if INLINE {
-                                self.emit_glyph(out, run_start + j, b)?;
+                                self.emit_glyph::<MIXED>(out, run_start + j, b)?;
                             } else {
-                                let c = char::from_u32(
-                                    self.unicode.as_ref().expect("Unicode plane")[run_start + j],
-                                )
-                                .expect("valid Unicode glyph");
+                                let c =
+                                    char::from_u32(dense.expect("Unicode plane")[run_start + j])
+                                        .expect("valid Unicode glyph");
                                 out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?;
                             }
                             from = j + 1;
@@ -695,16 +738,27 @@ impl Screen {
         Ok((if first == 0 { n } else { count }, changed_rows))
     }
 
-    fn emit_glyph(&self, out: &mut impl Write, index: usize, code: u8) -> io::Result<()> {
+    fn emit_glyph<const MIXED: bool>(
+        &self,
+        out: &mut impl Write,
+        index: usize,
+        code: u8,
+    ) -> io::Result<()> {
         match code {
             UP => out.write_all("↑".as_bytes()),
             DOWN => out.write_all("↓".as_bytes()),
-            UNICODE => {
-                let c = char::from_u32(self.unicode.as_ref().expect("Unicode plane")[index])
-                    .expect("valid Unicode glyph");
+            _ => {
+                let p = self.unicode.as_ref().expect("Unicode plane");
+                let scalar = if MIXED {
+                    debug_assert_eq!(code, UNICODE);
+                    p[index]
+                } else {
+                    debug_assert!(code >= PALETTE_FIRST);
+                    p[(code - PALETTE_FIRST) as usize]
+                };
+                let c = char::from_u32(scalar).expect("valid Unicode glyph");
                 out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())
             }
-            _ => unreachable!("internal glyph code"),
         }
     }
 }
@@ -713,7 +767,7 @@ impl Screen {
 mod tests {
     use super::*;
     fn glyph_draw<const INLINE: bool>(r: &mut Screen, out: &mut impl Write) -> io::Result<usize> {
-        if r.unicode.is_none() {
+        if r.unicode.as_deref().and_then(dense_slice).is_none() {
             r.draw_encoded::<true, false, INLINE>(out)
         } else {
             r.draw_encoded::<true, true, INLINE>(out)
@@ -751,7 +805,7 @@ mod tests {
     }
 
     fn snapshot_draw<const ROWS: bool>(r: &mut Screen, out: &mut impl Write) -> io::Result<usize> {
-        if r.unicode.is_none() {
+        if r.unicode.as_deref().and_then(dense_slice).is_none() {
             r.draw_snapshot::<true, false, true, ROWS>(out)
         } else {
             r.draw_snapshot::<true, true, true, ROWS>(out)
@@ -914,6 +968,75 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_promotion_matches_dense_across_snapshots_and_failed_output() {
+        struct Fail;
+        impl Write for Fail {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("write fault"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for (w, h) in [(12, 4), (39, 7), (120, 40), (240, 80)] {
+            for invalid in [false, true] {
+                let (mut a, mut b) = (Screen::new(w, h).unwrap(), Screen::new(w, h).unwrap());
+                let (mut x, mut y) = (Vec::new(), Vec::new());
+                // Both snapshots contain stable palette codes before promotion.
+                for (i, c) in ['Ж', 'ё', 'ñ', '’', '𐐀'].into_iter().enumerate() {
+                    a.put_char_encoded::<false>(0, i, c, Style::Normal);
+                    b.put_char(0, i, c, Style::Normal);
+                    a.put_char_encoded::<false>(1, i, c, Style::Muted);
+                    b.put_char(1, i, c, Style::Muted);
+                }
+                assert_eq!(b.unicode.as_ref().unwrap().len(), PALETTE_LEN);
+                assert_eq!(a.draw(&mut x).unwrap(), b.draw(&mut y).unwrap());
+                assert_eq!(x, y);
+                if invalid {
+                    a.put_ascii(0, 0, b'x', Style::Warning);
+                    b.put_ascii(0, 0, b'x', Style::Warning);
+                    assert!(a.draw(&mut Fail).is_err());
+                    assert!(b.draw(&mut Fail).is_err());
+                }
+                // Fill more distinct scalars than the entire code space even
+                // on a tiny screen, without drawing between mutations.
+                for (i, c) in (0x100..0x180)
+                    .chain(0x410..0x450)
+                    .chain(0x10400..0x10450)
+                    .filter_map(char::from_u32)
+                    .filter(|&c| single_cell(c))
+                    .enumerate()
+                {
+                    let row = 2 + i % (h - 2);
+                    let col = (i / (h - 2)) % w;
+                    a.put_char_encoded::<false>(row, col, c, Style::Normal);
+                    b.put_char(row, col, c, Style::Normal);
+                }
+                assert_eq!(b.unicode.as_ref().unwrap().len(), 2 * w * h);
+                for i in 0..12 {
+                    if i % 3 == 0 {
+                        a.scroll_region(1, h, 2, (w - 2) & !1);
+                        b.scroll_region(1, h, 2, (w - 2) & !1);
+                    }
+                    if i % 5 == 0 {
+                        a.rotate_region(0, h, 0, w, 1);
+                        b.rotate_region(0, h, 0, w, 1);
+                    }
+                    x.clear();
+                    y.clear();
+                    assert_eq!(a.draw(&mut x).unwrap(), b.draw(&mut y).unwrap());
+                    assert_eq!(x, y);
+                    assert_eq!(b.draw(&mut Vec::new()).unwrap(), 0);
+                }
+                b.resize(w, h + usize::from(h < MAX_ROWS)).unwrap();
+                if h < MAX_ROWS {
+                    assert!(b.unicode.is_none());
                 }
             }
         }
