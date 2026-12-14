@@ -703,15 +703,9 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                         elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                         tokens: usage.map(|u| (u.input_tokens, u.output_tokens)),
                     };
-                    runtime.complete_with_stats(turn, stamp()?, stats)?;
-                    let mut buf = [0u8; 80];
-                    let mut writer = io::Cursor::new(&mut buf[..]);
-                    stats.write(&mut writer)?;
-                    let len = writer.position() as usize;
-                    view.event(
-                        Kind::TurnCompleted,
-                        std::str::from_utf8(&buf[..len]).expect("ASCII statistics"),
-                    );
+                    runtime.complete_with_stats_projected(turn, stamp()?, stats, |text| {
+                        view.event(Kind::TurnCompleted, text);
+                    })?;
                 }
             }
             view.draw(Phase::Idle, None, out)?;
@@ -1706,6 +1700,158 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Baseline performs the same second encode as the old measured drive path.
+    fn stats_completion<const PROJECTED: bool>(
+        runtime: &mut Runtime,
+        turn: TurnId,
+        timestamp: u64,
+        view: &mut View,
+        stats: journal::TurnStats,
+    ) -> io::Result<()> {
+        if PROJECTED {
+            runtime.complete_with_stats_projected(turn, timestamp, stats, |text| {
+                view.event(Kind::TurnCompleted, text);
+            })
+        } else {
+            runtime.complete_with_stats(turn, timestamp, stats)?;
+            let mut buf = [0u8; 80];
+            let mut writer = io::Cursor::new(&mut buf[..]);
+            stats.write(&mut writer)?;
+            let len = writer.position() as usize;
+            view.event(
+                Kind::TurnCompleted,
+                std::str::from_utf8(&buf[..len]).unwrap(),
+            );
+            Ok(())
+        }
+    }
+
+    fn stats_completion_arm<const PROJECTED: bool>(
+        detail: Detail,
+        size: (usize, usize),
+        count: usize,
+        pinned: bool,
+    ) -> (u128, u64, Vec<u8>, Vec<u8>) {
+        let tmp = Temp::new();
+        let (mut runtime, session, mut view) = setup(&tmp.0);
+        // Temporary physical filenames differ between A/B arms. Keep
+        // their displayed session identity identical for exact ANSI.
+        view.shell.path(session, Path::new("stats-fixture.bin"));
+        view.shell.detail = detail;
+        view.resize(&mut runtime, session, size).unwrap();
+        view.replay(&mut runtime, session).unwrap();
+        view.editor.insert("draft русский").unwrap();
+        let mut ansi = Vec::with_capacity(256 * 1024);
+        let mut wall = 0;
+        let mut cpu = 0;
+        fn cpu_ns() -> u64 {
+            let mut r = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_SELF, r.as_mut_ptr()) },
+                0
+            );
+            let r = unsafe { r.assume_init() };
+            let ns = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000;
+            ns(r.ru_utime) + ns(r.ru_stime)
+        }
+        for i in 0..count {
+            let ts = i as u64 * 4;
+            if view.history != 0 {
+                view.scroll(&mut runtime, session, Key::Latest).unwrap();
+            }
+            let turn = runtime
+                .submit(session, ts, "prompt", |_, _| Ok(()))
+                .unwrap();
+            view.event(Kind::TurnStarted, "prompt");
+            let text = if pinned {
+                "line\n".repeat(160) + "pending"
+            } else {
+                "pending русский".into()
+            };
+            runtime
+                .receive(turn, ts + 1, ProviderEvent::Delta(&text))
+                .unwrap();
+            view.event(Kind::TextDelta, &text);
+            if pinned {
+                view.scroll(&mut runtime, session, Key::PageUp).unwrap();
+                assert_ne!(view.history, 0);
+            }
+            view.draw(Phase::Running, None, &mut ansi).unwrap();
+            let stats = match i % 4 {
+                0 => journal::TurnStats {
+                    elapsed_ms: 0,
+                    tokens: None,
+                },
+                1 => journal::TurnStats {
+                    elapsed_ms: 1320,
+                    tokens: Some((0, 0)),
+                },
+                2 => journal::TurnStats {
+                    elapsed_ms: u64::MAX,
+                    tokens: Some((u64::MAX, u64::MAX)),
+                },
+                _ => journal::TurnStats {
+                    elapsed_ms: 12345,
+                    tokens: Some((1234, 567)),
+                },
+            };
+            let c = cpu_ns();
+            let start = std::time::Instant::now();
+            stats_completion::<PROJECTED>(&mut runtime, turn, ts + 2, &mut view, stats).unwrap();
+            view.draw(Phase::Idle, None, &mut ansi).unwrap();
+            wall += start.elapsed().as_nanos();
+            cpu += cpu_ns() - c;
+            assert_eq!(runtime.phase(session).unwrap(), Phase::Idle);
+        }
+        if view.history != 0 {
+            view.scroll(&mut runtime, session, Key::Latest).unwrap();
+        }
+        view.draw(Phase::Idle, None, &mut ansi).unwrap();
+        assert_eq!(view.editor.text(), "draft русский");
+        runtime.close(session).unwrap();
+        let bytes = fs::read(&tmp.0).unwrap();
+        (wall, cpu, bytes, ansi)
+    }
+
+    #[test]
+    fn projected_stats_completion_matches_old_bytes_and_ansi() {
+        for detail in [Detail::Compact, Detail::Full] {
+            for size in [(40, 8), (100, 24), (240, 80)] {
+                for pinned in [false, true] {
+                    let a = stats_completion_arm::<false>(detail, size, 4, pinned);
+                    let b = stats_completion_arm::<true>(detail, size, 4, pinned);
+                    assert_eq!((a.2, a.3), (b.2, b.3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "matched durable stats commit and projection, no network or PTY"]
+    fn stats_completion_ab() {
+        for detail in [Detail::Compact, Detail::Full] {
+            for round in 0..13 {
+                let mut reference = None;
+                for arm in [round % 2, 1 - round % 2] {
+                    let (wall, cpu, bytes, ansi) = if arm == 0 {
+                        stats_completion_arm::<false>(detail, (100, 24), 32, false)
+                    } else {
+                        stats_completion_arm::<true>(detail, (100, 24), 32, false)
+                    };
+                    if let Some(expected) = reference.take() {
+                        assert_eq!((bytes, ansi), expected);
+                    } else {
+                        reference = Some((bytes, ansi));
+                    }
+                    println!(
+                        "stats-ab compact={} round={round} arm={arm} count=32 wall_ns={wall} cpu_ns={cpu}",
+                        detail == Detail::Compact
+                    );
                 }
             }
         }

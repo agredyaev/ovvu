@@ -867,6 +867,18 @@ impl Runtime {
         timestamp_ms: u64,
         stats: crate::journal::TurnStats,
     ) -> io::Result<()> {
+        self.complete_with_stats_projected(turn, timestamp_ms, stats, |_| {})
+    }
+
+    /// Borrow the canonical terminal payload after successful durable commit.
+    /// The callback cannot retain the stack buffer or affect admission.
+    pub fn complete_with_stats_projected(
+        &mut self,
+        turn: TurnId,
+        timestamp_ms: u64,
+        stats: crate::journal::TurnStats,
+        project: impl FnOnce(&str),
+    ) -> io::Result<()> {
         let i = self.turn_slot(turn)?;
         let mut buf = [0u8; 80];
         let mut writer = io::Cursor::new(&mut buf[..]);
@@ -874,6 +886,7 @@ impl Runtime {
         let len = writer.position() as usize;
         let text = std::str::from_utf8(&buf[..len]).expect("ASCII statistics");
         self.commit(i, Kind::TurnCompleted, timestamp_ms, text)?;
+        project(text);
         Ok(())
     }
 
@@ -1350,6 +1363,58 @@ mod tests {
         r.close(s).unwrap();
         let reopened = r.open(&p.0).unwrap();
         assert_eq!(r.phase(reopened).unwrap(), Phase::Unresolved);
+    }
+
+    #[test]
+    fn stats_projection_is_post_commit_and_never_on_rejection() {
+        let p = Temp::new();
+        let mut r = Runtime::default();
+        let s = r.create(&p.0).unwrap();
+        let t = r.submit(s, 1, "prompt", |_, _| Ok(())).unwrap();
+        let stats = journal::TurnStats {
+            elapsed_ms: u64::MAX,
+            tokens: Some((0, u64::MAX)),
+        };
+        let mut projected = 0;
+        r.complete_with_stats_projected(t, 2, stats, |text| {
+            assert_eq!(journal::TurnStats::decode(text).unwrap(), Some(stats));
+            // The on-disk terminal frame must already be present before projection.
+            assert!(
+                fs::read(&p.0)
+                    .unwrap()
+                    .windows(text.len())
+                    .any(|x| x == text.as_bytes())
+            );
+            projected += 1;
+        })
+        .unwrap();
+        assert_eq!(projected, 1);
+        assert_eq!(r.phase(s).unwrap(), Phase::Idle);
+        let before = fs::read(&p.0).unwrap();
+        assert!(
+            r.complete_with_stats_projected(t, 3, stats, |_| panic!("stale projection"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&p.0).unwrap(), before);
+        let fresh = r.submit(s, 4, "next", |_, _| Ok(())).unwrap();
+        let call = r.request_tool(fresh, 5, "action").unwrap();
+        r.approve_tool(call, 6, "action", |_, _| Ok(())).unwrap();
+        let before = fs::read(&p.0).unwrap();
+        assert!(
+            r.complete_with_stats_projected(fresh, 7, stats, |_| panic!(
+                "invalid phase projection"
+            ))
+            .is_err()
+        );
+        assert_eq!(r.phase(s).unwrap(), Phase::ToolRunning);
+        assert_eq!(fs::read(&p.0).unwrap(), before);
+        assert!(r.visit(s, |_| Err(io::Error::other("poison"))).is_err());
+        assert!(
+            r.complete_with_stats_projected(fresh, 8, stats, |_| panic!("poisoned projection"))
+                .is_err()
+        );
+        assert_eq!(r.phase(s).unwrap(), Phase::Unresolved);
+        assert_eq!(fs::read(&p.0).unwrap(), before);
     }
 
     #[test]

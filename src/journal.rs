@@ -109,6 +109,63 @@ impl TurnStats {
 
 #[cfg(test)]
 #[test]
+#[ignore = "isolated canonical stats serialization and two unchanged validation/render decodes"]
+fn stats_codec_ab() {
+    use std::{hint::black_box, time::Instant};
+    fn encode(stats: TurnStats, buf: &mut [u8; 80]) -> &str {
+        let mut writer = io::Cursor::new(&mut buf[..]);
+        stats.write(&mut writer).unwrap();
+        let len = writer.position() as usize;
+        std::str::from_utf8(&buf[..len]).unwrap()
+    }
+    fn arm<const REUSE: bool>(n: u64) -> (u128, u64) {
+        let start = Instant::now();
+        let mut sum = 0u64;
+        for i in 0..n {
+            let stats = black_box(TurnStats {
+                elapsed_ms: i.wrapping_mul(123456789),
+                tokens: if i % 4 == 0 {
+                    None
+                } else {
+                    Some((i, u64::MAX - i))
+                },
+            });
+            let mut first = [0; 80];
+            let wire = black_box(encode(stats, &mut first));
+            let a = black_box(TurnStats::decode(wire).unwrap().unwrap());
+            let mut second = [0; 80];
+            let display = if REUSE {
+                wire
+            } else {
+                black_box(encode(stats, &mut second))
+            };
+            let b = black_box(TurnStats::decode(black_box(display)).unwrap().unwrap());
+            sum = sum.wrapping_add(a.elapsed_ms ^ b.tokens.map_or(0, |(x, y)| x ^ y));
+        }
+        (start.elapsed().as_nanos(), black_box(sum))
+    }
+    for round in 0..13 {
+        let mut expected = None;
+        for v in [round % 2, 1 - round % 2] {
+            let (wall, sum) = if v == 0 {
+                arm::<false>(200000)
+            } else {
+                arm::<true>(200000)
+            };
+            if let Some(a) = expected.take() {
+                assert_eq!(a, sum);
+            } else {
+                expected = Some(sum);
+            }
+            println!(
+                "stats-codec round={round} arm={v} count=200000 wall_ns={wall} checksum={sum}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn turn_stats_are_backward_readable_and_strict() {
     assert_eq!(TurnStats::decode("").unwrap(), None);
     for stats in [
