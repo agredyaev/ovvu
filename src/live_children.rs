@@ -196,7 +196,7 @@ impl Run {
         if terminal {
             match self.join() {
                 Some(Completion::Text(usage)) => self.complete(r, usage)?,
-                Some(Completion::Agent(_, Round::Answer)) => self.complete(r, None)?,
+                Some(Completion::Agent(agent, Round::Answer)) => self.complete(r, agent.usage())?,
                 Some(Completion::Agent(mut agent, Round::Call(call))) => {
                     // Only the foreground owner admits a tool request. A
                     // worker cannot dispatch effects or mutate the journal.

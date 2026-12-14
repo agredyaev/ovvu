@@ -464,6 +464,8 @@ struct Completed<'a> {
     status: &'a str,
     #[serde(borrow)]
     output: &'a RawValue,
+    #[serde(default, borrow)]
+    usage: Option<&'a RawValue>,
 }
 #[derive(Deserialize)]
 struct Header<'a> {
@@ -628,9 +630,13 @@ impl<'a> ItemSummary<'a> {
 // scratch is operation-local; no heap growth or retained output index.
 #[cfg(test)]
 fn completed(raw: &RawValue, emitted: bool) -> io::Result<Round> {
-    completed_mode(raw, emitted, false)
+    completed_mode(raw, emitted, false).map(|(round, _)| round)
 }
-fn completed_mode(raw: &RawValue, emitted: bool, agent: bool) -> io::Result<Round> {
+fn completed_mode(
+    raw: &RawValue,
+    emitted: bool,
+    agent: bool,
+) -> io::Result<(Round, Option<crate::runtime::Usage>)> {
     use serde::Deserializer as _;
     let c: Completed<'_> = decode(raw.get())?;
     if c.status != "completed" {
@@ -684,7 +690,9 @@ fn completed_mode(raw: &RawValue, emitted: bool, agent: bool) -> io::Result<Roun
     for &item in &items[..count] {
         summary.push(item, agent)?;
     }
-    summary.finish(c.output, emitted)
+    let round = summary.finish(c.output, emitted)?;
+    let usage = c.usage.and_then(|raw| serde_json::from_str(raw.get()).ok());
+    Ok((round, usage))
 }
 
 #[cfg(test)]
@@ -778,10 +786,19 @@ pub(super) fn stream_observed(
 }
 pub(super) fn stream_mode(
     reader: impl BufRead,
-    mut emit: impl FnMut(&str) -> io::Result<()>,
+    emit: impl FnMut(&str) -> io::Result<()>,
     first_event: impl FnOnce(),
     agent: bool,
 ) -> io::Result<Round> {
+    stream_measured(reader, emit, first_event, agent).map(|(round, _)| round)
+}
+
+pub(super) fn stream_measured(
+    reader: impl BufRead,
+    mut emit: impl FnMut(&str) -> io::Result<()>,
+    first_event: impl FnOnce(),
+    agent: bool,
+) -> io::Result<(Round, Option<crate::runtime::Usage>)> {
     let mut first_event = Some(first_event);
     let mut result = None;
     let mut emitted = false;
@@ -1361,6 +1378,79 @@ mod tests {
             serde_json::json!({"type":"response.completed","response":{"status":"completed","output":items}})
         )
     }
+    #[test]
+    fn measured_rounds_keep_provider_usage_and_unknown_totals() {
+        use crate::runtime::Usage;
+        let mut frame = serde_json::json!({"type":"response.completed","response":{
+            "status":"completed","output":[call("sessions_list","{}","call_usage")],
+            "usage":{"input_tokens":7,"output_tokens":11}
+        }});
+        let read = |frame: &serde_json::Value| {
+            let bytes = format!("data: {frame}\n\n");
+            stream_measured(Cursor::new(bytes), |_| Ok(()), || {}, false).unwrap()
+        };
+        let (round, a) = read(&frame);
+        assert!(matches!(round, Round::Call(_)));
+        assert_eq!(
+            a,
+            Some(Usage {
+                input_tokens: 7,
+                output_tokens: 11
+            })
+        );
+        frame["response"]["usage"] = serde_json::json!({"input_tokens":20,"output_tokens":30});
+        let (_, b) = read(&frame);
+        assert_eq!(
+            Usage::sum(a, b),
+            Some(Usage {
+                input_tokens: 27,
+                output_tokens: 41
+            })
+        );
+        frame["response"]["usage"] = serde_json::json!({"input_tokens":20});
+        assert_eq!(read(&frame).1, None);
+        frame["response"]["usage"] = serde_json::Value::Null;
+        assert_eq!(read(&frame).1, None);
+        assert_eq!(Usage::sum(a, None), None);
+        assert_eq!(Usage::sum(None, b), None);
+        assert_eq!(
+            Usage::sum(
+                Some(Usage {
+                    input_tokens: u64::MAX,
+                    output_tokens: 0
+                }),
+                a
+            ),
+            None
+        );
+        let mut answer = serde_json::json!({"type":"response.completed","response":{
+            "status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done"}]}],
+            "usage":{"input_tokens":51,"output_tokens":2}
+        }});
+        let bytes = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"done\"}}\n\ndata: {answer}\n\n"
+        );
+        let (round, usage) = stream_measured(Cursor::new(bytes), |_| Ok(()), || {}, true).unwrap();
+        assert!(matches!(round, Round::Answer));
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: 51,
+                output_tokens: 2
+            })
+        );
+        answer["response"]["usage"] = serde_json::json!({"input_tokens":"bad","output_tokens":2});
+        let bytes = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"done\"}}\n\ndata: {answer}\n\n"
+        );
+        assert_eq!(
+            stream_measured(Cursor::new(bytes), |_| Ok(()), || {}, true)
+                .unwrap()
+                .1,
+            None
+        );
+    }
+
     fn call(name: &str, args: &str, id: &str) -> serde_json::Value {
         serde_json::json!({"type":"function_call","status":"completed","call_id":id,"name":name,"arguments":args})
     }

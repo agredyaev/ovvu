@@ -1085,14 +1085,18 @@ impl Transcript {
         let len = out.position() as usize;
         self.span(target, &buf[..len], Style::Muted);
         if let Some((input, output)) = stats.tokens {
+            self.literal(target, " (", Style::Muted);
             for (arrow, count) in [('↑', input), ('↓', output)] {
-                self.literal(target, "  ", Style::Muted);
+                if arrow == '↓' {
+                    self.literal(target, " ", Style::Muted);
+                }
                 self.scalar(target, arrow, 1, Style::Muted);
                 let mut out = std::io::Cursor::new(&mut buf[..]);
                 write!(&mut out, "{count}").expect("bounded token count");
                 let len = out.position() as usize;
                 self.span(target, &buf[..len], Style::Muted);
             }
+            self.literal(target, ")", Style::Muted);
         }
     }
 

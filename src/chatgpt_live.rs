@@ -1144,6 +1144,7 @@ impl Connection {
             agent: None,
             token: self.access_token.clone(),
             exchange,
+            usage: Some(super::Usage::ZERO),
         })
     }
 
@@ -1162,10 +1163,10 @@ impl Connection {
         &mut self,
         exchange: &crate::chatgpt_memory::Exchange,
         emit: &mut dyn FnMut(&str) -> io::Result<()>,
-    ) -> io::Result<crate::chatgpt_memory::Round> {
+    ) -> io::Result<(crate::chatgpt_memory::Round, Option<super::Usage>)> {
         self.renew()?;
         self.send_with(exchange.wire(), None, |reader| {
-            crate::chatgpt_memory::stream_mode(reader, emit, || {}, exchange.agent())
+            crate::chatgpt_memory::stream_measured(reader, emit, || {}, exchange.agent())
         })
     }
     pub fn memory_interrupt(&self) -> impl FnMut() + use<> {
@@ -1256,6 +1257,7 @@ pub struct ChildAgent {
     agent: Option<ureq::Agent>,
     token: Box<str>,
     exchange: crate::chatgpt_memory::Exchange,
+    usage: Option<super::Usage>,
 }
 impl ChildAgent {
     /// Allocate the independent transport only when the child gets a worker.
@@ -1269,19 +1271,23 @@ impl ChildAgent {
     pub fn exchange(&mut self) -> &mut crate::chatgpt_memory::Exchange {
         &mut self.exchange
     }
+    pub fn usage(&self) -> Option<super::Usage> {
+        self.usage
+    }
     pub fn round(
-        self,
+        mut self,
         emit: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<(Self, crate::chatgpt_memory::Round)> {
-        let round = send_response(
+        let (round, usage) = send_response(
             self.agent
                 .as_ref()
                 .ok_or_else(|| io::Error::other("child transport not active"))?,
             &self.token,
             self.exchange.wire(),
             None,
-            |reader| crate::chatgpt_memory::stream_mode(reader, emit, || {}, true),
+            |reader| crate::chatgpt_memory::stream_measured(reader, emit, || {}, true),
         )?;
+        self.usage = super::Usage::sum(self.usage, usage);
         Ok((self, round))
     }
 }

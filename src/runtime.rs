@@ -178,6 +178,20 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
 }
+impl Usage {
+    pub const ZERO: Self = Self {
+        input_tokens: 0,
+        output_tokens: 0,
+    };
+    /// No partial token total when any round is missing or overflows.
+    pub fn sum(total: Option<Self>, next: Option<Self>) -> Option<Self> {
+        let (a, b) = total.zip(next)?;
+        Some(Self {
+            input_tokens: a.input_tokens.checked_add(b.input_tokens)?,
+            output_tokens: a.output_tokens.checked_add(b.output_tokens)?,
+        })
+    }
+}
 
 /// Borrowed normalized provider input. Approval and tool results are deliberately
 /// absent: they arrive only through trusted local operations.

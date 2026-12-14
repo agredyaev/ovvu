@@ -24,6 +24,10 @@ See [WORKFLOWS.md](WORKFLOWS.md) for current limits: 32 outstanding jobs, four a
 
 Ctrl+T in the live TUI opens a recent-operation list (up to 80 records), rather than changing the whole conversation to the legacy raw Journal projection. Enter opens selected action/result fields with native Unicode, Esc returns; large payloads are explicit 16 KiB previews. No persistent index, tool dispatch, or changes to the Journal. Recorded result is not proof of success. Raw CLI projection is unchanged. Offline production checks: 38 binary + 3 CLI tests passed; the new 84-operation fixture verifies bounded list, status, Cyrillic fields and unchanged Journal. Strict Clippy passed. Matched CLI auth-list A/B, 51 pairs, p50 111.148/111.228 ms, p95 120.316/121.552 ms (process/launcher overhead, not native startup). Binary 2576688/2593216 B (+0.64%). Raw evidence target/gen186-inspector/. Physical PTY interaction remains unqualified.
 
+### Turn statistics for agent and memory modes
+
+Compact transcript completion renders `3.2s (↑7 ↓310)` when provider usage is known, otherwise duration only. Parent tool-mode turns now persist elapsed time from admission preparation through the final parent response and aggregate provider-reported input/output across their own successful rounds. Tool-enabled children retain separate totals across their own rounds; no double counting or implied workflow-wide cost. Missing or invalid usage in any round or arithmetic overflow yields unknown totals, not zero. Already completed journals lacking statistics cannot be reconstructed. Journal format unchanged. Production-feature regression: 259 library + 38 binary + 3 CLI tests passed; strict Clippy and existing bounded terminal and completion projection A/B oracles passed. These A/Bs compare existing internal variants, not the incremental cost of usage parsing. Binary unchanged at 2593216 bytes. Native PTY and real usage reporting remain unqualified. Evidence target/gen187-stats/.
+
 ## Product completion — current TODO
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).

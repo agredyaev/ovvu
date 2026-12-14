@@ -620,15 +620,15 @@ enum Receipt {
     Legacy,
     Measured(Option<ovvu::runtime::Usage>),
     #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
-    MemoryCall(ovvu::chatgpt_memory::ToolCall),
+    MemoryCall(ovvu::chatgpt_memory::ToolCall, Option<ovvu::runtime::Usage>),
     #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
-    MemoryAnswer,
+    MemoryAnswer(journal::TurnStats),
 }
 #[cfg(unix)]
 enum DriveExit {
     Finished(bool),
     #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
-    MemoryCall(ovvu::chatgpt_memory::ToolCall),
+    MemoryCall(ovvu::chatgpt_memory::ToolCall, Option<ovvu::runtime::Usage>),
 }
 
 // One scoped worker and one bounded handoff. No detached work. The UI
@@ -657,7 +657,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
     )? {
         DriveExit::Finished(quit) => Ok(quit),
         #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
-        DriveExit::MemoryCall(_) => Err(io::Error::other(
+        DriveExit::MemoryCall(..) => Err(io::Error::other(
             "unexpected tool receipt in text-only turn",
         )),
     }
@@ -858,15 +858,14 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
             if let Some(receipt) = completed {
                 match receipt {
                     #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
-                    Receipt::MemoryCall(call) => return Ok(DriveExit::MemoryCall(call)),
+                    Receipt::MemoryCall(call, usage) => {
+                        return Ok(DriveExit::MemoryCall(call, usage));
+                    }
                     #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
-                    Receipt::MemoryAnswer => {
-                        runtime.receive(
-                            turn,
-                            stamp()?,
-                            ProviderEvent::Terminal(ovvu::runtime::Outcome::Completed),
-                        )?;
-                        view.event(Kind::TurnCompleted, "");
+                    Receipt::MemoryAnswer(stats) => {
+                        runtime.complete_with_stats_projected(turn, stamp()?, stats, |text| {
+                            view.event(Kind::TurnCompleted, text);
+                        })?;
                     }
                     #[cfg(all(test, feature = "chatgpt-plan"))]
                     Receipt::Legacy => {
@@ -1086,6 +1085,8 @@ fn memory_turn(
     (root, profile, mut local): (&Path, &Path, Option<ovvu::agent_tools::LocalTools>),
 ) -> io::Result<bool> {
     use ovvu::chatgpt_memory::{Exchange, Round};
+    let started = std::time::Instant::now();
+    let mut usage = Some(ovvu::runtime::Usage::ZERO);
     let scope = ovvu::memory::Scope::open(root)?;
     let mode = if local.is_some() {
         "/agent "
@@ -1147,9 +1148,14 @@ fn memory_turn(
                     move |emit| {
                         worker
                             .memory_round_quiet(wire, emit)
-                            .map(|round| match round {
-                                Round::Answer => Receipt::MemoryAnswer,
-                                Round::Call(call) => Receipt::MemoryCall(call),
+                            .map(|(round, reported)| match round {
+                                Round::Answer => Receipt::MemoryAnswer(journal::TurnStats {
+                                    elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128)
+                                        as u64,
+                                    tokens: ovvu::runtime::Usage::sum(usage, reported)
+                                        .map(|u| (u.input_tokens, u.output_tokens)),
+                                }),
+                                Round::Call(call) => Receipt::MemoryCall(call, reported),
                             })
                     },
                     interrupt,
@@ -1170,7 +1176,8 @@ fn memory_turn(
                     }
                     return Ok(quit);
                 }
-                DriveExit::MemoryCall(call) => {
+                DriveExit::MemoryCall(call, reported) => {
+                    usage = ovvu::runtime::Usage::sum(usage, reported);
                     let id = exchange.admit_call(runtime, turn, stamp()?, &call)?;
                     let mut scratch = String::new();
                     let target = if call.is_memory() {
