@@ -8,7 +8,9 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).
 - [ ] A/S2: common bounded SSE framing deferred; three measured candidates rejected, retain existing framers. Revisit only with representative evidence after product vertical slice.
-- [ ] A/S3–S7: material diagnostics/memory/picker work elimination; retain full approval verification.
+- [x] A/S3: eliminate success-path request-ID allocation; matched response/diagnostic A/B.
+- [x] A/S4: avoid repeated Journal scan on approved memory action; preserve full pre-effect validation and denial safety; matched journal/continuation A/B.
+- [ ] A/S5–S7: material memory/picker work elimination only.
 - [ ] B: native launch, authorized provider/model/effort picker, safe session navigation and transfer consent (S14).
 - [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
 - [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
@@ -39,7 +41,31 @@ Provider 4 KiB allocations 4 → 2 per operation; requested allocation bytes ove
 
 ### Product path after A
 
-Next: S3 borrow diagnostic header from split response parts; S4 reuse the exact admitted memory action for display, retaining complete durable approval revalidation before dispatch; S5–S7 only demonstrated material work. Move to B–D instead of repeated SSE microbenchmarks. The live text connection currently borrows mutable connection state, owns an exclusive profile lock, and interrupts its HTTP agent. Independent children therefore need independently interruptible operations under one authorized account/profile owner; opening duplicate same-profile locks or sharing a shutdown boundary between siblings is not a valid solution. Preserve one Runtime and existing durable spawn/read receipts, bounded handoffs, and provider tool continuation. Reuse existing memory exchange and scope rather than a second memory pipeline. Qualify actual concurrent overlap and cancellation isolation; do not treat sequential mocks as live qualification. Provider/session transfer and restored history require explicit consent; V1 does not currently bind all provider provenance.
+Next: S5–S7 only demonstrated material work; S3/S4 selected after matched A/B (see below). Move to B–D instead of repeated SSE microbenchmarks. The live text connection currently borrows mutable connection state, owns an exclusive profile lock, and interrupts its HTTP agent. Independent children therefore need independently interruptible operations under one authorized account/profile owner; opening duplicate same-profile locks or sharing a shutdown boundary between siblings is not a valid solution. Preserve one Runtime and existing durable spawn/read receipts, bounded handoffs, and provider tool continuation. Reuse existing memory exchange and scope rather than a second memory pipeline. Qualify actual concurrent overlap and cancellation isolation; do not treat sequential mocks as live qualification. Provider/session transfer and restored history require explicit consent; V1 does not currently bind all provider provenance.
+
+### S3/S4 — matched work elimination
+
+S3 splits the HTTP response into headers and body; success never looks up or copies the request ID. The error branch borrows the bounded header and preserves diagnostic redaction, status, prefix validation, terminal handling, and body consumption. Test-only const eager arm reproduces prior header ownership. 51 alternating matched batches of 256 local responses per arm (13,056 operations); actual decoder, synthetic header/body, no network. Per-response allocation count decreases by exactly one (36 requested bytes for fixture ID).
+
+| S3 case | A/B p50 ns | A/B p95 ns | Allocations A/B per response |
+| --- | ---: | ---: | ---: |
+| SSE | 404 / 323 | 551 / 570 | 3 / 2 |
+| Missing content type, SSE | 385 / 312 | 464 / 506 | 4 / 3 |
+| HTTP error | 623 / 581 | 867 / 684 | 7 / 6 |
+| Missing content type, non-SSE | 393 / 351 | 561 / 517 | 6 / 5 |
+
+Selected: exact diagnostic/stream/consumption oracle passes; median gains with p95 +3.4%/+9.1% for successful paths, no tail-latency improvement claimed. This measures local response decoding, not full HTTP/TLS or live TTFT.
+
+S4 borrows the immutable just-committed action for immediate approval display. Full Journal CRC/semantic scan and exact action comparison before approved memory access remain unchanged. Denied actions still undergo a full scan and comparison (after user reply, before continuation); earlier corruption can now be detected at decision rather than display, with no tool access or continuation on failure. Reopened/arbitrary requests retain pending_action. 21 alternating matched pairs per case, real filesystem, same seeded physical journals and fixed-clock exact byte equality, same memory scope/continuation. Seed copies and open outside timed region.
+
+| S4 prior records | Decision | A/B p50 ms | A/B p95 ms | Allocations A/B per turn |
+| --- | --- | ---: | ---: | ---: |
+| 0 | approve | 17.115 / 16.956 | 23.578 / 23.262 | 45 / 44 |
+| 64 | approve | 14.982 / 15.162 | 22.359 / 20.406 | 45 / 44 |
+| 1024 | approve | 17.573 / 16.591 | 23.307 / 21.833 | 45 / 44 |
+| 64 | deny | 14.257 / 14.034 | 21.236 / 17.115 | 33 / 33 |
+
+Selected: one less full history scan and one less allocation (35 requested bytes in fixture) on approved action. Full turn fsync dominates, 64-record p50 +1.2%; no statistical significance or universal latency gain claimed. Exact physical journal/continuation equality and corrupted-history rejection for both decisions pass. No changes to format, permissions, memory scope or provider protocol. Raw logs target/s3-diagnostic-header-ab.log and target/s4-memory-display-ab.log. No actual provider, CPU, peak RSS, native PTY or live billing qualification.
 
 ## Build and test
 

@@ -328,8 +328,22 @@ fn stamp() -> io::Result<u64> {
 /// callback decides whether to read and transmit the scoped result.
 pub(super) fn run_turn(
     runtime: &mut Runtime,
+    selection: (SessionId, &str, &str),
+    scope: &Scope<'_>,
+    callbacks: (
+        impl FnMut(&Exchange, &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Round>,
+        impl FnMut(&str) -> io::Result<bool>,
+        impl FnMut(&str) -> io::Result<()>,
+    ),
+) -> io::Result<()> {
+    run_turn_with::<false>(runtime, selection, scope, stamp, callbacks)
+}
+
+fn run_turn_with<const EAGER: bool>(
+    runtime: &mut Runtime,
     (session, model, prompt): (SessionId, &str, &str),
     scope: &Scope<'_>,
+    mut clock: impl FnMut() -> io::Result<u64>,
     (mut generate, mut approve, mut emit): (
         impl FnMut(&Exchange, &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Round>,
         impl FnMut(&str) -> io::Result<bool>,
@@ -337,29 +351,42 @@ pub(super) fn run_turn(
     ),
 ) -> io::Result<()> {
     let mut exchange = Exchange::new(model, prompt)?;
-    let turn = runtime.submit(session, stamp()?, prompt, |_, _| Ok(()))?;
+    let turn = runtime.submit(session, clock()?, prompt, |_, _| Ok(()))?;
     let result = (|| {
         loop {
             let round = generate(&exchange, &mut |text| {
-                runtime.receive(turn, stamp()?, ProviderEvent::Delta(text))?;
+                runtime.receive(turn, clock()?, ProviderEvent::Delta(text))?;
                 emit(text)
             })?;
             let Round::Call(call) = round else {
-                runtime.receive(turn, stamp()?, ProviderEvent::Terminal(Outcome::Completed))?;
+                runtime.receive(turn, clock()?, ProviderEvent::Terminal(Outcome::Completed))?;
                 return Ok(());
             };
             // Prevent repeat dispatch before recording or asking for approval.
             exchange.check(&call)?;
             let id = runtime
-                .receive(turn, stamp()?, ProviderEvent::ToolRequest(&call.action))?
+                .receive(turn, clock()?, ProviderEvent::ToolRequest(&call.action))?
                 .ok_or_else(|| invalid("missing memory tool ID"))?;
-            let shown = runtime.pending_action(id)?;
+            // Successful receive committed these exact immutable bytes.
+            // Reopened/arbitrary requests still use Runtime::pending_action.
+            let shown = if EAGER {
+                Cow::Owned(runtime.pending_action(id)?)
+            } else {
+                Cow::Borrowed(call.action.as_ref())
+            };
             if approve(&shown)? {
-                scope.approved_call(runtime, id, stamp()?, &shown, |_, result| {
+                // Full journal validation and exact comparison remain mandatory
+                // inside approve_tool before any memory read or continuation.
+                scope.approved_call(runtime, id, clock()?, &shown, |_, result| {
                     exchange.continue_with(&call, result)
                 })?;
             } else {
-                runtime.deny_tool(id, stamp()?, |_| {
+                // Denial cannot bypass the validation previously performed
+                // before display; no external effect is executed.
+                if !EAGER && runtime.pending_action(id)? != shown {
+                    return Err(invalid("denial does not match displayed action"));
+                }
+                runtime.deny_tool(id, clock()?, |_| {
                     exchange.continue_with(&call, r#"{"error":"user denied memory access"}"#)
                 })?;
             }
@@ -371,7 +398,7 @@ pub(super) fn run_turn(
             Phase::Running | Phase::AwaitingApproval | Phase::ToolRunning | Phase::Cancelling
         )
     {
-        runtime.receive(turn, stamp()?, ProviderEvent::Lost)?;
+        runtime.receive(turn, clock()?, ProviderEvent::Lost)?;
     }
     result
 }
@@ -585,6 +612,197 @@ mod tests {
             assert!(stream(Cursor::new(bad), |_| Ok(())).is_err());
         }
     }
+    // Real canonical journal and memory continuation in both arms. Fixed
+    // clock ensures exact physical journal equality, not just event kinds.
+    fn display_arm<const EAGER: bool>(
+        runtime: &mut Runtime,
+        session: SessionId,
+        scope: &Scope<'_>,
+        allow: bool,
+        tool: &str,
+        answer: &str,
+    ) -> io::Result<Vec<u8>> {
+        let mut round = 0;
+        let mut output = Vec::new();
+        run_turn_with::<EAGER>(
+            runtime,
+            (session, "m", "remember?"),
+            scope,
+            || Ok(1000),
+            (
+                |x: &Exchange, emit: &mut dyn FnMut(&str) -> io::Result<()>| {
+                    round += 1;
+                    if round == 1 {
+                        stream(Cursor::new(tool), emit)
+                    } else {
+                        output.extend_from_slice(x.wire());
+                        stream(Cursor::new(answer), emit)
+                    }
+                },
+                |shown: &str| {
+                    assert_eq!(shown, r#"sessions_search: {"query":"needle"}"#);
+                    Ok(allow)
+                },
+                |_: &str| Ok(()),
+            ),
+        )?;
+        assert_eq!(round, 2);
+        Ok(output)
+    }
+
+    fn seed_display(path: &std::path::Path, records: usize) {
+        let mut journal = Journal::create(path).unwrap();
+        let data = "x".repeat(256);
+        for i in 0..records {
+            journal.append(Kind::Note, i as u64, &data).unwrap();
+        }
+    }
+
+    #[test]
+    fn memory_display_matches_exact_journal_and_continuation() {
+        let root = Temp::new();
+        let mut prior = Journal::create(&root.0.join("prior.journal")).unwrap();
+        prior.append(Kind::Note, 1, "unique memory needle").unwrap();
+        drop(prior);
+        let scope = Scope::open(&root.0).unwrap();
+        let active = Temp::new();
+        let tool = terminal(serde_json::json!([call(
+            "sessions_search",
+            r#"{"query":"needle"}"#,
+            "call_1"
+        )]));
+        let answer = text();
+        for allow in [true, false] {
+            for records in [0, 64, 1024] {
+                let run = |eager| {
+                    let path = active.0.join(format!("{allow}-{records}-{eager}.journal"));
+                    seed_display(&path, records);
+                    let mut r = Runtime::default();
+                    let id = r.open(&path).unwrap();
+                    let continuation = if eager {
+                        display_arm::<true>(&mut r, id, &scope, allow, &tool, &answer)
+                    } else {
+                        display_arm::<false>(&mut r, id, &scope, allow, &tool, &answer)
+                    }
+                    .unwrap();
+                    assert_eq!(r.phase(id).unwrap(), Phase::Idle);
+                    r.close(id).unwrap();
+                    (fs::read(path).unwrap(), continuation)
+                };
+                assert_eq!(run(true), run(false));
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_display_still_rejects_tampered_history_before_effect() {
+        use std::io::{Seek, SeekFrom};
+        let root = Temp::new();
+        let mut prior = Journal::create(&root.0.join("prior.journal")).unwrap();
+        prior.append(Kind::Note, 1, "unique memory needle").unwrap();
+        drop(prior);
+        let scope = Scope::open(&root.0).unwrap();
+        let active = Temp::new();
+        for allow in [true, false] {
+            let path = active.0.join(format!("{allow}.journal"));
+            seed_display(&path, 1);
+            let mut r = Runtime::default();
+            let id = r.open(&path).unwrap();
+            let tool = terminal(serde_json::json!([call(
+                "sessions_search",
+                r#"{"query":"needle"}"#,
+                "call_1"
+            )]));
+            let mut rounds = 0;
+            let result = run_turn_with::<false>(
+                &mut r,
+                (id, "m", "remember?"),
+                &scope,
+                || Ok(1000),
+                (
+                    |_: &Exchange, emit: &mut dyn FnMut(&str) -> io::Result<()>| {
+                        rounds += 1;
+                        assert_eq!(rounds, 1, "must not continue after corruption");
+                        stream(Cursor::new(&tool), emit)
+                    },
+                    |shown: &str| {
+                        assert_eq!(shown, r#"sessions_search: {"query":"needle"}"#);
+                        let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+                        file.seek(SeekFrom::Start(8 + 28))?;
+                        file.write_all(b"y")?;
+                        file.sync_data()?;
+                        Ok(allow)
+                    },
+                    |_: &str| Ok(()),
+                ),
+            );
+            assert!(result.is_err());
+            assert_eq!(rounds, 1);
+            assert_eq!(r.phase(id).unwrap(), Phase::Unresolved);
+        }
+    }
+
+    #[test]
+    #[ignore = "matched local memory action journal A/B"]
+    fn memory_display_ab() {
+        use crate::process::probe::snapshot;
+        use std::time::Instant;
+        let root = Temp::new();
+        let mut prior = Journal::create(&root.0.join("prior.journal")).unwrap();
+        prior.append(Kind::Note, 1, "unique memory needle").unwrap();
+        drop(prior);
+        let scope = Scope::open(&root.0).unwrap();
+        let active = Temp::new();
+        let tool = terminal(serde_json::json!([call(
+            "sessions_search",
+            r#"{"query":"needle"}"#,
+            "call_1"
+        )]));
+        let answer = text();
+        for (records, allow) in [(0, true), (64, true), (1024, true), (64, false)] {
+            let seed = active.0.join(format!("seed-{records}-{allow}.journal"));
+            seed_display(&seed, records);
+            let mut samples = [[0u128; 21]; 2];
+            let mut counts = [(0u64, 0u64); 2];
+            let [a, b] = &mut samples;
+            for (round, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                let pair = [a, b];
+                let mut evidence = [None, None];
+                for arm in [round % 2, 1 - round % 2] {
+                    let path = active
+                        .0
+                        .join(format!("{records}-{allow}-{round}-{arm}.journal"));
+                    fs::copy(&seed, &path).unwrap();
+                    let mut r = Runtime::default();
+                    let id = r.open(&path).unwrap();
+                    let before = snapshot();
+                    let start = Instant::now();
+                    let continuation = if arm == 0 {
+                        display_arm::<true>(&mut r, id, &scope, allow, &tool, &answer)
+                    } else {
+                        display_arm::<false>(&mut r, id, &scope, allow, &tool, &answer)
+                    }
+                    .unwrap();
+                    *pair[arm] = start.elapsed().as_nanos();
+                    let after = snapshot();
+                    counts[arm].0 += after.0 - before.0;
+                    counts[arm].1 += after.1 - before.1;
+                    r.close(id).unwrap();
+                    evidence[arm] = Some((fs::read(&path).unwrap(), continuation));
+                    fs::remove_file(path).unwrap();
+                }
+                assert_eq!(evidence[0], evidence[1]);
+            }
+            for arm in 0..2 {
+                samples[arm].sort_unstable();
+                println!(
+                    "S4 records={records} allow={allow} arm={arm} p50_ns={} p95_ns={} alloc={} bytes={} ops=21",
+                    samples[arm][10], samples[arm][19], counts[arm].0, counts[arm].1
+                );
+            }
+        }
+    }
+
     #[test]
     fn approved_retrieval_and_denial_are_durable_before_continuation() {
         let root = Temp::new();
