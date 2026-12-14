@@ -10,7 +10,8 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 - [ ] A/S2: common bounded SSE framing deferred; three measured candidates rejected, retain existing framers. Revisit only with representative evidence after product vertical slice.
 - [x] A/S3: eliminate success-path request-ID allocation; matched response/diagnostic A/B.
 - [x] A/S4: avoid repeated Journal scan on approved memory action; preserve full pre-effect validation and denial safety; matched journal/continuation A/B.
-- [ ] A/S5–S7: material memory/picker work elimination only.
+- [x] A/S5: bound terminal output index and fold answer parts; exact decoder/continuation A/B (B2 selected).
+- [ ] A/S6–S7: material shared leaf/picker work elimination only.
 - [ ] B: native launch, authorized provider/model/effort picker, safe session navigation and transfer consent (S14).
 - [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
 - [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
@@ -41,7 +42,7 @@ Provider 4 KiB allocations 4 → 2 per operation; requested allocation bytes ove
 
 ### Product path after A
 
-Next: S5–S7 only demonstrated material work; S3/S4 selected after matched A/B (see below). Move to B–D instead of repeated SSE microbenchmarks. The live text connection currently borrows mutable connection state, owns an exclusive profile lock, and interrupts its HTTP agent. Independent children therefore need independently interruptible operations under one authorized account/profile owner; opening duplicate same-profile locks or sharing a shutdown boundary between siblings is not a valid solution. Preserve one Runtime and existing durable spawn/read receipts, bounded handoffs, and provider tool continuation. Reuse existing memory exchange and scope rather than a second memory pipeline. Qualify actual concurrent overlap and cancellation isolation; do not treat sequential mocks as live qualification. Provider/session transfer and restored history require explicit consent; V1 does not currently bind all provider provenance.
+Next: S6/S7 only demonstrated material work; S3–S5 selected after matched A/B (see below). Move to B–D instead of repeated SSE microbenchmarks. The live text connection currently borrows mutable connection state, owns an exclusive profile lock, and interrupts its HTTP agent. Independent children therefore need independently interruptible operations under one authorized account/profile owner; opening duplicate same-profile locks or sharing a shutdown boundary between siblings is not a valid solution. Preserve one Runtime and existing durable spawn/read receipts, bounded handoffs, and provider tool continuation. Reuse existing memory exchange and scope rather than a second memory pipeline. Qualify actual concurrent overlap and cancellation isolation; do not treat sequential mocks as live qualification. Provider/session transfer and restored history require explicit consent; V1 does not currently bind all provider provenance.
 
 ### S3/S4 — matched work elimination
 
@@ -66,6 +67,26 @@ S4 borrows the immutable just-committed action for immediate approval display. F
 | 64 | deny | 14.257 / 14.034 | 21.236 / 17.115 | 33 / 33 |
 
 Selected: one less full history scan and one less allocation (35 requested bytes in fixture) on approved action. Full turn fsync dominates, 64-record p50 +1.2%; no statistical significance or universal latency gain claimed. Exact physical journal/continuation equality and corrupted-history rejection for both decisions pass. No changes to format, permissions, memory scope or provider protocol. Raw logs target/s3-diagnostic-header-ab.log and target/s4-memory-display-ab.log. No actual provider, CPU, peak RSS, native PTY or live billing qualification.
+
+### S5 — bounded terminal decode
+
+Independent eager decoder retained only in tests. Exact error kind/text, admitted tool ID/action/raw output and serialized continuation checked for both emitted states, mixed reasoning/calls/messages, empty/wrong types, duplicates, missing/invalid fields, Unicode/escaped strings, and item limits (including 32/33/4096). No execution from partially decoded output. Preserve terminal status, exact continuation, encrypted reasoning requirements and pre-effect approval. No new dependency or durable state.
+
+B1 streamed raw items directly into the semantic summary. Rejected: 33-item invalid case p50 3,704 → 6,561 ns (+77.1%) because it semantically decoded the first 32 items before rejecting. Raw evidence target/s5-terminal-streaming-ab.log and target/s5-terminal-streaming-rejected.rs (rejected function excerpt, not a standalone patch).
+
+B2 bounds the borrowed item index at 32 entries with a fixed local 512-byte scratch on 64-bit targets; reject at item 33 before semantic decode. Answer parts fold into unsupported/nonempty flags and retain no content Vec. Preserve borrowed RawValue scan of the enclosing JSON and existing SSE frame/stream caps; this is not early network-frame rejection or a new content count limit. Typed header/payload parsing and owning the exact continuation across SSE-buffer lifetime remain unchanged. Matched alternating A/B, 51 batches per arm, fixture-only terminal decoder (not HTTP, TLS, journal, or end-to-end inference).
+
+| S5 scenario | A/B p50 ns | A/B p95 ns | Allocations A/B per op | Requested bytes A/B per op |
+| --- | ---: | ---: | ---: | ---: |
+| Function call | 1107 / 1088 | 1201 / 1298 | 13 / 12 | 426 / 362 |
+| Reasoning + call | 1255 / 1261 | 1382 / 1414 | 13 / 12 | 476 / 412 |
+| Answer | 601 / 555 | 648 / 628 | 5 / 3 | 248 / 24 |
+| 128 answer parts | 25654 / 25111 | 27153 / 27686 | 10 / 3 | 10168 / 24 |
+| 32 output items | 7082 / 6955 | 7164 / 7346 | 16 / 12 | 2872 / 1912 |
+| 33 output items (reject) | 3623 / 3580 | 4054 / 3794 | 9 / 7 | 2083 / 214 |
+| 8192 output items (reject) | 824229 / 394239 | 864927 / 419864 | 16 / 8 | 262179 / 254 |
+
+13,056 operations/arm for call/reasoning/answer, 1,632 for 128 parts/32/33 items, 204 for 8192 items. B2 selected for bounded item storage and lower heap traffic, not a universal latency improvement: reasoning+call p50 +0.5%, call p95 +8.1%, remaining valid p95 changes small. Requested bytes are aggregate allocator traffic divided by operations, not retained/peak heap, RSS, or process tree memory. Local raw log target/s5-terminal-bounded-ab.log. No CPU/physical footprint/startup/binary-size or live transport claim. Continue to S6/S7 and product vertical slice; do not broaden parsing or remove continuation copy without evidence and ownership proof.
 
 ## Build and test
 

@@ -175,12 +175,50 @@ struct Function<'a> {
 struct Reasoning<'a> {
     encrypted_content: Option<&'a str>,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
-struct Answer<'a> {
+struct BaselineAnswer<'a> {
     role: &'a str,
     status: Option<&'a str>,
     #[serde(borrow)]
     content: Vec<Part<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Answer<'a> {
+    role: &'a str,
+    status: Option<&'a str>,
+    content: Parts,
+}
+
+#[derive(Default)]
+struct Parts {
+    unsupported: bool,
+    nonempty: bool,
+}
+
+impl<'de> Deserialize<'de> for Parts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Parts;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("answer content array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Parts, A::Error> {
+                let mut parts = Parts::default();
+                while let Some(part) = seq.next_element::<Part<'de>>()? {
+                    parts.unsupported |= part.kind != "output_text";
+                    parts.nonempty |= !part.text.is_empty();
+                }
+                Ok(parts)
+            }
+        }
+        d.deserialize_seq(Visitor)
+    }
 }
 #[derive(Deserialize)]
 struct Part<'a> {
@@ -192,7 +230,141 @@ struct Part<'a> {
 fn decode<'a, T: Deserialize<'a>>(s: &'a str) -> io::Result<T> {
     serde_json::from_str(s).map_err(|_| invalid("invalid memory response item"))
 }
+#[derive(Default)]
+struct ItemSummary<'a> {
+    call: Option<(&'a str, String)>,
+    answer: bool,
+    reasoning_without_encryption: bool,
+}
+
+impl<'a> ItemSummary<'a> {
+    fn push(&mut self, raw: &'a RawValue) -> io::Result<()> {
+        let header: Header<'_> = decode(raw.get())?;
+        match header.kind {
+            "function_call" => {
+                let f: Function<'_> = decode(raw.get())?;
+                if self.call.is_some()
+                    || f.status.is_some_and(|s| s != "completed")
+                    || !f.call_id.starts_with("call_")
+                    || f.call_id.len() <= 5
+                    || f.call_id.len() > 128
+                    || !f
+                        .call_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    || !matches!(
+                        f.name,
+                        "sessions_list" | "sessions_search" | "sessions_read"
+                    )
+                    || f.arguments.len() + f.name.len() + 2 > MAX_ACTION
+                {
+                    return Err(invalid("unsupported or parallel memory function call"));
+                }
+                let action = format!("{}: {}", f.name, f.arguments);
+                crate::memory::validate_action(&action)?;
+                self.call = Some((f.call_id, action));
+            }
+            "reasoning" => {
+                let r: Reasoning<'_> = decode(raw.get())?;
+                self.reasoning_without_encryption |= r.encrypted_content.is_none_or(str::is_empty);
+            }
+            "message" => {
+                let m: Answer<'_> = decode(raw.get())?;
+                if m.role != "assistant"
+                    || m.status.is_some_and(|s| s != "completed")
+                    || m.content.unsupported
+                {
+                    return Err(invalid("unsupported memory answer item"));
+                }
+                self.answer |= m.content.nonempty;
+            }
+            _ => return Err(invalid("unknown memory output item")),
+        }
+        Ok(())
+    }
+
+    fn finish(self, output: &RawValue, emitted: bool) -> io::Result<Round> {
+        if self.answer != emitted {
+            return Err(invalid("missing or unexpected memory text stream"));
+        }
+        if let Some((id, action)) = self.call {
+            if self.reasoning_without_encryption {
+                return Err(invalid("stateless reasoning continuation unavailable"));
+            }
+            Ok(Round::Call(ToolCall {
+                id: id.into(),
+                action: action.into(),
+                output: output.get().into(),
+            }))
+        } else if self.answer {
+            Ok(Round::Answer)
+        } else {
+            Err(invalid("empty memory response"))
+        }
+    }
+}
+
+// Bound the borrowed raw items before semantic decoding. The small fixed
+// scratch is operation-local; no heap growth or retained output index.
 fn completed(raw: &RawValue, emitted: bool) -> io::Result<Round> {
+    use serde::Deserializer as _;
+    let c: Completed<'_> = decode(raw.get())?;
+    if c.status != "completed" {
+        return Err(invalid("memory response not completed"));
+    }
+    struct Visitor<'a, 'de> {
+        items: &'a mut [&'de RawValue; MAX_ITEMS],
+        overflow: &'a mut bool,
+    }
+    impl<'de> serde::de::Visitor<'de> for Visitor<'_, 'de> {
+        type Value = usize;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("terminal output array")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut count = 0;
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                let Some(slot) = self.items.get_mut(count) else {
+                    *self.overflow = true;
+                    return Err(serde::de::Error::custom(
+                        "terminal output exceeds item budget",
+                    ));
+                };
+                *slot = raw;
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+    let mut items = [c.output; MAX_ITEMS];
+    let mut overflow = false;
+    let mut d = serde_json::Deserializer::from_str(c.output.get());
+    let count = d
+        .deserialize_seq(Visitor {
+            items: &mut items,
+            overflow: &mut overflow,
+        })
+        .map_err(|_| {
+            if overflow {
+                invalid("memory response item budget")
+            } else {
+                invalid("invalid memory response item")
+            }
+        })?;
+    d.end()
+        .map_err(|_| invalid("invalid memory response item"))?;
+    if count == 0 {
+        return Err(invalid("memory response item budget"));
+    }
+    let mut summary = ItemSummary::default();
+    for &item in &items[..count] {
+        summary.push(item)?;
+    }
+    summary.finish(c.output, emitted)
+}
+
+#[cfg(test)]
+fn completed_baseline(raw: &RawValue, emitted: bool) -> io::Result<Round> {
     let c: Completed<'_> = decode(raw.get())?;
     if c.status != "completed" {
         return Err(invalid("memory response not completed"));
@@ -235,7 +407,7 @@ fn completed(raw: &RawValue, emitted: bool) -> io::Result<Round> {
                 reasoning_without_encryption |= r.encrypted_content.is_none_or(str::is_empty);
             }
             "message" => {
-                let m: Answer<'_> = decode(raw.get())?;
+                let m: BaselineAnswer<'_> = decode(raw.get())?;
                 if m.role != "assistant"
                     || m.status.is_some_and(|s| s != "completed")
                     || m.content.iter().any(|p| p.kind != "output_text")
@@ -545,6 +717,160 @@ mod tests {
             }
             stats(&format!("codec deltas={count}"), &mut codec);
             stats(&format!("durable turn deltas={count}"), &mut durable);
+        }
+    }
+
+    fn raw_terminal(output: serde_json::Value) -> Box<RawValue> {
+        RawValue::from_string(serde_json::json!({"status":"completed","output":output}).to_string())
+            .unwrap()
+    }
+
+    type OutputOracle = Result<Option<(String, String, String, Vec<u8>)>, (io::ErrorKind, String)>;
+
+    fn output_oracle(result: io::Result<Round>) -> OutputOracle {
+        match result {
+            Ok(Round::Answer) => Ok(None),
+            Ok(Round::Call(c)) => {
+                let mut x = Exchange::new("m", "remember?").unwrap();
+                x.continue_with(&c, r#"{"hits":[]}"#).unwrap();
+                Ok(Some((
+                    c.id.to_string(),
+                    c.action.to_string(),
+                    c.output.to_string(),
+                    x.wire,
+                )))
+            }
+            Err(e) => Err((e.kind(), e.to_string())),
+        }
+    }
+
+    #[test]
+    fn bounded_terminal_matches_independent_eager_oracle() {
+        use serde_json::json;
+        let function = call("sessions_search", r#"{"query":"needle"}"#, "call_1");
+        let reasoning = json!({"type":"reasoning","encrypted_content":"opaque"});
+        let message = json!({"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"found\n\u{1f642}"}]});
+        let mut cases = vec![
+            json!([]),
+            json!(null),
+            json!({}),
+            json!([function.clone()]),
+            json!([reasoning.clone(), function.clone()]),
+            json!([message.clone()]),
+            json!([message.clone(), function.clone()]),
+            json!([function.clone(), function.clone()]),
+            json!([{"type":"reasoning"},function.clone()]),
+            json!([{"type":"unknown"}]),
+            json!([{"type":"function_call"}]),
+            json!([{"type":"message","role":"assistant","content":null}]),
+            json!([{"type":"message","role":"assistant","content":[{"type":"unsupported","text":"x"},{"type":"output_text"}]}]),
+            json!([{"type":"message","role":"assistant","content":[{"type":"unsupported","text":"x"}]}]),
+            json!([{"type":"message","role":"assistant","content":[]}]),
+            json!([{"type":"message","role":"user","content":[{"type":"output_text","text":"x"}]}]),
+            json!([{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"x"}]}]),
+            json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":""},{"type":"output_text","text":"x"}]}]),
+        ];
+        for count in [1, 31, 32, 33, 4096] {
+            let mut items = vec![reasoning.clone(); count - 1];
+            items.push(function.clone());
+            cases.push(json!(items));
+            let mut items = vec![reasoning.clone(); count];
+            items[0] = json!({"type":"unknown"});
+            cases.push(json!(items));
+            cases.push(json!([{"type":"message","role":"assistant","content":vec![json!({"type":"output_text","text":"x\n"});count]}]));
+        }
+        for output in cases {
+            let raw = raw_terminal(output);
+            for emitted in [false, true] {
+                assert_eq!(
+                    output_oracle(completed_baseline(&raw, emitted)),
+                    output_oracle(completed(&raw, emitted))
+                );
+            }
+        }
+        for raw in [
+            r#"{"status":"completed","output":[{"type":"message","type":"reasoning","role":"assistant","content":[]}]}"#,
+            r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"x","text":"y"}]}]}"#,
+            r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"\ud800"}]}]}"#,
+            r#"{"status":"failed","output":[]}"#,
+            r#"{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"sessions_list","arguments":"{}","extra":"\ud800"}]}"#,
+        ] {
+            let raw = RawValue::from_string(raw.to_owned()).unwrap();
+            for emitted in [false, true] {
+                assert_eq!(
+                    output_oracle(completed_baseline(&raw, emitted)),
+                    output_oracle(completed(&raw, emitted))
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "matched terminal JSON parsing A/B"]
+    fn bounded_terminal_ab() {
+        use crate::process::probe::snapshot;
+        use serde_json::json;
+        use std::{hint::black_box, time::Instant};
+        let function = call("sessions_search", r#"{"query":"needle"}"#, "call_1");
+        let reasoning = json!({"type":"reasoning","encrypted_content":"opaque"});
+        let message = |n| json!({"type":"message","role":"assistant","content":vec![json!({"type":"output_text","text":"found it"});n]});
+        for (case, output, emitted, loops) in [
+            ("call", json!([function.clone()]), false, 256),
+            (
+                "reasoning-call",
+                json!([reasoning.clone(), function.clone()]),
+                false,
+                256,
+            ),
+            ("answer", json!([message(1)]), true, 256),
+            ("parts-128", json!([message(128)]), true, 32),
+            (
+                "items-32",
+                json!([vec![reasoning.clone(); 31], vec![function.clone()]].concat()),
+                false,
+                32,
+            ),
+            ("items-33", json!(vec![reasoning.clone(); 33]), false, 32),
+            ("items-8192", json!(vec![reasoning.clone(); 8192]), false, 4),
+        ] {
+            let raw = raw_terminal(output);
+            assert_eq!(
+                output_oracle(completed_baseline(&raw, emitted)),
+                output_oracle(completed(&raw, emitted))
+            );
+            let mut samples = [[0u128; 51]; 2];
+            let mut counts = [(0u64, 0u64); 2];
+            let [a, b] = &mut samples;
+            for (round, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                let pair = [a, b];
+                for arm in [round % 2, 1 - round % 2] {
+                    let before = snapshot();
+                    let t = Instant::now();
+                    for _ in 0..loops {
+                        let result = if arm == 0 {
+                            completed_baseline(black_box(&raw), black_box(emitted))
+                        } else {
+                            completed(black_box(&raw), black_box(emitted))
+                        };
+                        drop(black_box(result));
+                    }
+                    *pair[arm] = t.elapsed().as_nanos() / loops;
+                    let after = snapshot();
+                    counts[arm].0 += after.0 - before.0;
+                    counts[arm].1 += after.1 - before.1;
+                }
+            }
+            for arm in 0..2 {
+                samples[arm].sort_unstable();
+                println!(
+                    "S5 case={case} arm={arm} p50_ns={} p95_ns={} alloc={} bytes={} ops={}",
+                    samples[arm][25],
+                    samples[arm][48],
+                    counts[arm].0,
+                    counts[arm].1,
+                    51 * loops
+                );
+            }
         }
     }
 
