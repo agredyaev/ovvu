@@ -20,6 +20,7 @@ pub mod memory;
 pub mod process;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod provider;
+mod provider_history;
 #[cfg(all(
     unix,
     any(

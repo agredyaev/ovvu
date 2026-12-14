@@ -51,7 +51,7 @@ struct View {
     history: u64,
     cursor: ovvu::transcript::HistoryCursor,
     model: Option<std::sync::Arc<str>>,
-    effort: ovvu::runtime::Effort,
+    effort: Option<ovvu::runtime::Effort>,
 }
 // Operation-local lower bound, not a row index. A compact TurnStarted
 // resets parser state and begins a fresh row. Every later TurnStarted
@@ -431,21 +431,30 @@ impl View {
         self.screen.clear_row(h - 1);
         let room = w - 2 * pad;
         let label = self.model.as_deref().unwrap_or("Offline");
-        let effort = self.effort.label();
+        let effort = self.effort.map(ovvu::runtime::Effort::label).unwrap_or("");
         let wanted = label.len()
-            + if self.model.is_some() {
+            + if self.effort.is_some() {
                 3 + effort.len()
             } else {
                 0
             }
             + 2;
         let controls = if self.model.is_some() {
-            [
-                "Ctrl+K Model  Ctrl+E Effort  Ctrl+P Help",
-                "^K Model  ^E Effort  Ctrl+P Help",
-                "Ctrl+P Help",
-                "^P Help",
-            ]
+            (if self.effort.is_some() {
+                [
+                    "Ctrl+K Model  Ctrl+E Effort  Ctrl+P Help",
+                    "^K Model  ^E Effort  Ctrl+P Help",
+                    "Ctrl+P Help",
+                    "^P Help",
+                ]
+            } else {
+                [
+                    "Ctrl+K Model  Ctrl+P Help",
+                    "^K Model  Ctrl+P Help",
+                    "Ctrl+P Help",
+                    "^P Help",
+                ]
+            })
             .into_iter()
             .find(|s| s.len() + wanted <= room)
             .unwrap_or("^P")
@@ -471,7 +480,7 @@ impl View {
         let right = w - pad - status.len();
         self.screen.paint(h - 1, right, status, style);
         let left_room = right.saturating_sub(pad + 2);
-        let show_effort = self.model.is_some() && left_room > 3 + effort.len();
+        let show_effort = self.effort.is_some() && left_room > 3 + effort.len();
         let model_room = left_room.saturating_sub(if show_effort { 3 + effort.len() } else { 0 });
         let model = &label[..label.len().min(model_room)];
         self.screen.paint(h - 1, pad, model, Style::Heading);
@@ -534,7 +543,7 @@ impl Delta {
 
 #[cfg(unix)]
 enum Receipt {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "chatgpt-plan"))]
     Legacy,
     Measured(Option<ovvu::runtime::Usage>),
 }
@@ -697,7 +706,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
         let completed = worker.join().ok().and_then(Result::ok);
         if let Some(receipt) = completed.filter(|_| !stopped) {
             match receipt {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "chatgpt-plan"))]
                 Receipt::Legacy => {
                     runtime.receive(turn, stamp()?, ProviderEvent::Terminal(Outcome::Completed))?;
                     view.event(Kind::TurnCompleted, "");
@@ -824,9 +833,11 @@ fn prepare_admitted<'a, C: TextConnection>(
     view: &mut View,
     timestamp: impl FnOnce() -> io::Result<u64>,
 ) -> io::Result<Option<(TurnId, C::Prepared<'a>)>> {
-    let request = match connection.prepare(view.editor.text(), view.effort, |visitor| {
-        runtime.visit(session, visitor)
-    }) {
+    let request = match connection.prepare(
+        view.editor.text(),
+        view.effort.unwrap_or_default(),
+        |visitor| runtime.visit(session, visitor),
+    ) {
         Ok(request) => request,
         Err(_) => return Ok(None),
     };
@@ -875,7 +886,7 @@ pub(super) fn run<C: TextConnection>(
         history: 0,
         cursor: Default::default(),
         model,
-        effort: Default::default(),
+        effort: (selection.is_some() && C::SUPPORTS_EFFORT).then_some(Default::default()),
     };
     let session = if reopen {
         view.open_history(&mut runtime, path)?
@@ -931,7 +942,11 @@ pub(super) fn run<C: TextConnection>(
                 composer::divider(&mut view.screen, "Help");
                 for (i, line) in [
                     if selection.is_some() {
-                        "Ctrl+K model / Ctrl+E effort / Enter send"
+                        if C::SUPPORTS_EFFORT {
+                            "Ctrl+K model / Ctrl+E effort / Enter send"
+                        } else {
+                            "Ctrl+K model / Enter send"
+                        }
                     } else {
                         "No provider / Ctrl+J newline"
                     },
@@ -995,14 +1010,16 @@ pub(super) fn run<C: TextConnection>(
                 }
                 if let Some(c) = connection.as_ref() {
                     let model = c.model();
-                    if view.model.as_deref() != Some(model.as_ref()) {
-                        view.effort = Default::default();
+                    if view.model.as_deref() != Some(model.as_ref()) && C::SUPPORTS_EFFORT {
+                        view.effort = Some(Default::default());
                     }
                     view.model = Some(model);
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
-            Key::EffortPicker if selection.is_some() && phase == Phase::Idle => {
+            Key::EffortPicker
+                if selection.is_some() && C::SUPPORTS_EFFORT && phase == Phase::Idle =>
+            {
                 use ovvu::runtime::Effort;
                 let choices = Effort::ALL.map(Effort::label);
                 match pick(
@@ -1011,10 +1028,10 @@ pub(super) fn run<C: TextConnection>(
                     &mut scratch,
                     "Requested effort",
                     &choices,
-                    view.effort as usize,
+                    view.effort.unwrap_or_default() as usize,
                     Key::EffortPicker,
                 )? {
-                    Pick::Select(i) => view.effort = Effort::ALL[i],
+                    Pick::Select(i) => view.effort = Some(Effort::ALL[i]),
                     Pick::Back => {}
                     Pick::Quit => break,
                 }
@@ -1150,7 +1167,7 @@ mod tests {
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
-            effort: Default::default(),
+            effort: Some(Default::default()),
         };
         view.shell.path(session, path);
         view.replay(&mut runtime, session).unwrap();
@@ -1410,7 +1427,9 @@ mod tests {
         ts: u64,
     ) -> (TurnId, FixtureRequest<'a, true>) {
         let request = c
-            .prepare(v.editor.text(), v.effort, |visitor| r.visit(s, visitor))
+            .prepare(v.editor.text(), v.effort.unwrap_or_default(), |visitor| {
+                r.visit(s, visitor)
+            })
             .unwrap();
         let _ = std::hint::black_box(request.interrupt());
         if v.history != 0 {
@@ -1471,7 +1490,7 @@ mod tests {
         let (mut r, s, mut v) = navigation_view(&tmp.0, Detail::Compact, (120, 40));
         v.shell.path(s, Path::new("admission-fixture.bin"));
         v.model = Some("fixture-a".into());
-        v.effort = ovvu::runtime::Effort::High;
+        v.effort = Some(ovvu::runtime::Effort::High);
         v.replay(&mut r, s).unwrap();
         let mut connection: Option<AdmissionFixture<true>> = None;
         let mut ansi = Vec::with_capacity(256 * 1024);
@@ -1613,7 +1632,7 @@ mod tests {
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
-            effort: ovvu::runtime::Effort::High,
+            effort: Some(ovvu::runtime::Effort::High),
         };
         let session = if fused {
             view.open_history_mode::<false>(&mut runtime, path).unwrap()
@@ -1647,7 +1666,7 @@ mod tests {
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
-            effort: Default::default(),
+            effort: Some(Default::default()),
         };
         let session = view
             .open_history_mode::<SUFFIX>(&mut runtime, path)
@@ -2042,7 +2061,7 @@ mod tests {
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
-            effort: ovvu::runtime::Effort::High,
+            effort: Some(ovvu::runtime::Effort::High),
         };
         view.editor.insert(draft).unwrap();
         view.event(Kind::TurnStarted, "fixture");
@@ -2460,7 +2479,7 @@ mod tests {
             history: 0,
             cursor: Default::default(),
             model: Some("gpt-6-luna".into()),
-            effort: Default::default(),
+            effort: Some(Default::default()),
         };
         let id = v.open_history(&mut r, path).unwrap();
         (r, id, v)

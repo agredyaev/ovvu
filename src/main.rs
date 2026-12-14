@@ -1,9 +1,15 @@
 #[cfg(feature = "fixtures")]
 mod delegation;
 mod keys;
-#[cfg(any(not(feature = "fixtures"), all(unix, feature = "chatgpt-plan")))]
+#[cfg(any(
+    not(feature = "fixtures"),
+    all(unix, any(feature = "chatgpt-plan", feature = "claude-api"))
+))]
 mod live_provider;
-#[cfg(any(not(feature = "fixtures"), all(unix, feature = "chatgpt-plan")))]
+#[cfg(any(
+    not(feature = "fixtures"),
+    all(unix, any(feature = "chatgpt-plan", feature = "claude-api"))
+))]
 mod live_tui;
 #[cfg(feature = "fixtures")]
 mod mock_run;
@@ -46,7 +52,7 @@ fn usage() -> io::Error {
         #[cfg(feature = "fixtures")]
         "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note (text via stdin) | search <journal> <query> | mock <new-journal> allow|deny|cancel | chat <new-journal> [--skill <root> <name>] (offline mock only) | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui-mock <new-journal> allow|deny|cancel | tui-edit|tui-keys <journal> [width rows [--open]] | tui|tui-fixture <journal> [--open] | tui-keys-fixture <journal> [width rows [--open]]",
         #[cfg(not(feature = "fixtures"))]
-        "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] | chatgpt-memory <new-journal> <profile> <model> <memory-root> | chatgpt-transport-bench <profile> <model> <pairs-per-arm> (chatgpt-plan feature)",
+        "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] | tui-claude <journal> <profile> <model> [--open] (metered API) | chatgpt-memory <new-journal> <profile> <model> <memory-root> | chatgpt-transport-bench <profile> <model> <pairs-per-arm> (chatgpt-plan feature)",
     )
 }
 // A deterministic offline driver of the actual public core API.
@@ -2648,6 +2654,21 @@ fn run() -> io::Result<()> {
                 _ => return Err(usage()),
             };
             live_tui::run::<live_provider::SelectedConnection>(
+                path,
+                Some((Path::new(&profile), &model)),
+                reopen,
+            )?;
+        }
+        #[cfg(all(unix, feature = "claude-api"))]
+        "tui-claude" => {
+            let profile = args.next().ok_or_else(usage)?;
+            let model = args.next().ok_or_else(usage)?;
+            let reopen = match args.next().as_deref() {
+                None => false,
+                Some("--open") if args.next().is_none() => true,
+                _ => return Err(usage()),
+            };
+            live_tui::run::<ovvu::claude_api::Connection>(
                 path,
                 Some((Path::new(&profile), &model)),
                 reopen,

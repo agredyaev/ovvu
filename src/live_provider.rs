@@ -9,7 +9,10 @@ use ovvu::{
 use std::sync::Arc;
 use std::{io, path::Path};
 
+#[cfg(not(feature = "claude-api"))]
 pub(super) const OFFLINE_HINT: &str = "No provider selected; use tui-chatgpt";
+#[cfg(feature = "claude-api")]
+pub(super) const OFFLINE_HINT: &str = "No provider selected; use tui-chatgpt or tui-claude";
 
 #[cfg(unix)]
 pub(super) trait TextRequest: Send {
@@ -21,6 +24,7 @@ pub(super) trait TextRequest: Send {
 
 pub(super) trait TextConnection: Sized {
     const NOTICE: &'static str;
+    const SUPPORTS_EFFORT: bool = true;
     fn valid_model(model: &str) -> bool;
 
     #[cfg(unix)]
@@ -102,13 +106,62 @@ impl<'a> TextRequest for ovvu::chatgpt_plan::live::Prepared<'a> {
     }
 }
 
+#[cfg(all(unix, feature = "claude-api"))]
+impl TextConnection for ovvu::claude_api::Connection {
+    const NOTICE: &'static str = "Using Claude metered API (workspace credits). Completed turns from the selected journal are sent with each prompt; up to 4096 output tokens per turn.";
+    const SUPPORTS_EFFORT: bool = false;
+
+    fn valid_model(model: &str) -> bool {
+        ovvu::claude_api::valid_model(model)
+    }
+    type Prepared<'a> = ovvu::claude_api::Prepared<'a>;
+    fn open(profile: &Path, model: &str) -> io::Result<Self> {
+        Self::open(profile, model)
+    }
+    fn open_picker(
+        profile: &Path,
+        model: &str,
+        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<Self> {
+        Self::open_picker(profile, model, choose)
+    }
+    fn choose_model(
+        &mut self,
+        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<()> {
+        self.choose_model(choose)
+    }
+    fn model(&self) -> Arc<str> {
+        self.model()
+    }
+    fn prepare<'a>(
+        &'a mut self,
+        prompt: &str,
+        effort: Effort,
+        visit: impl FnMut(&mut dyn FnMut(Event<'_>) -> io::Result<()>) -> io::Result<u64>,
+    ) -> io::Result<Self::Prepared<'a>> {
+        self.prepare_history(prompt, effort, visit)
+    }
+}
+
+#[cfg(all(unix, feature = "claude-api"))]
+impl<'a> TextRequest for ovvu::claude_api::Prepared<'a> {
+    fn interrupt(&self) -> impl FnMut() + use<'a> {
+        self.interrupt()
+    }
+    fn generate(self, emit: &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Option<Usage>> {
+        self.generate_usage(emit)
+    }
+}
+
 // Offline builds have no possible connection or request instance. A selected
 // provider in such a build is rejected; no dummy transport or allocation.
-#[cfg(not(all(unix, feature = "chatgpt-plan")))]
+#[cfg(all(not(feature = "fixtures"), not(all(unix, feature = "chatgpt-plan"))))]
 pub(super) enum SelectedConnection {}
-#[cfg(not(all(unix, feature = "chatgpt-plan")))]
+#[cfg(all(not(feature = "fixtures"), not(all(unix, feature = "chatgpt-plan"))))]
 impl TextConnection for SelectedConnection {
     const NOTICE: &'static str = "";
+    const SUPPORTS_EFFORT: bool = false;
     fn valid_model(_: &str) -> bool {
         false
     }
@@ -148,7 +201,7 @@ impl TextConnection for SelectedConnection {
         match *self {}
     }
 }
-#[cfg(all(unix, not(feature = "chatgpt-plan")))]
+#[cfg(all(unix, not(feature = "fixtures"), not(feature = "chatgpt-plan")))]
 impl TextRequest for std::convert::Infallible {
     fn interrupt(&self) -> impl FnMut() + use<> {
         || {}

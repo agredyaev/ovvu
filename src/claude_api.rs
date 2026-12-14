@@ -1,12 +1,14 @@
 //! Explicit metered Claude Messages API. No Claude subscription OAuth,
-//! automatic credential import, fallback, tools, or history upload.
+//! automatic credential import, fallback or tools. Explicitly selected history only.
 use crate::provider_support::{Local, agent, body};
+use crate::runtime::{Effort, Usage};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     io::{self, BufRead, BufReader, Write},
     ops::ControlFlow,
     path::Path,
+    sync::Arc,
 };
 
 const MODELS: &str = "https://api.anthropic.com/v1/models?limit=1000";
@@ -14,6 +16,7 @@ const MESSAGES: &str = "https://api.anthropic.com/v1/messages";
 const VERSION: &str = "2023-06-01";
 const MAX: usize = crate::journal::MAX_PAYLOAD;
 const OUTPUT_TOKENS: u32 = 128;
+pub const TUI_OUTPUT_TOKENS: u32 = 4096;
 
 fn invalid(s: &'static str) -> io::Error {
     io::Error::other(s)
@@ -26,7 +29,7 @@ fn valid_key(key: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
-fn valid_model(model: &str) -> bool {
+pub fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 256
         && model
@@ -145,10 +148,70 @@ fn encode(model: &str, prompt: &str, out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
+/// Bounded, journal-backed Messages encoding. Same completed-pair selection,
+/// failed-turn rollback and physical validation as the Responses adapter.
+pub fn encode_history(
+    model: &str,
+    prompt: &str,
+    out: &mut Vec<u8>,
+    visit: impl FnMut(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
+) -> io::Result<()> {
+    out.clear();
+    if !valid_model(model) || prompt.trim().is_empty() {
+        return Err(invalid("invalid Claude input"));
+    }
+    crate::provider_history::encode_history(
+        model,
+        prompt,
+        crate::provider_history::Format::Claude(TUI_OUTPUT_TOKENS),
+        out,
+        visit,
+    )
+}
+
+// Input accounting includes cached input categories. Message-delta counts
+// are cumulative, not additions. Missing counts remain unknown.
+#[derive(Default, Deserialize)]
+struct Meter {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+}
+impl Meter {
+    fn update(&mut self, next: Self) {
+        self.input_tokens = next.input_tokens.or(self.input_tokens);
+        self.output_tokens = next.output_tokens.or(self.output_tokens);
+        self.cache_creation_input_tokens = next
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.cache_read_input_tokens = next
+            .cache_read_input_tokens
+            .or(self.cache_read_input_tokens);
+    }
+    fn finish(self) -> io::Result<Option<Usage>> {
+        let Some(input) = self.input_tokens else {
+            return Ok(None);
+        };
+        let Some(output_tokens) = self.output_tokens else {
+            return Ok(None);
+        };
+        let input_tokens = input
+            .checked_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .and_then(|n| n.checked_add(self.cache_read_input_tokens.unwrap_or(0)))
+            .ok_or_else(|| invalid("Claude usage overflow"))?;
+        Ok(Some(Usage {
+            input_tokens,
+            output_tokens,
+        }))
+    }
+}
+
 #[derive(Deserialize)]
 struct Start<'a> {
     role: &'a str,
     content: [serde::de::IgnoredAny; 0],
+    usage: Option<Meter>,
 }
 #[derive(Deserialize)]
 struct Block<'a> {
@@ -159,7 +222,7 @@ struct Block<'a> {
 }
 #[derive(Deserialize)]
 struct Terminal<'a> {
-    stop_reason: &'a str,
+    stop_reason: Option<&'a str>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -184,6 +247,7 @@ enum Event<'a> {
     MessageDelta {
         #[serde(borrow)]
         delta: Terminal<'a>,
+        usage: Option<Meter>,
     },
     MessageStop,
     Ping,
@@ -194,14 +258,19 @@ enum Phase {
     Start,
     Between(u32),
     Text(u32),
+    Ending,
     Terminal,
 }
 
 /// Text-only Messages streaming. Reject tools/thinking, unexpected sequence,
 /// truncated streams, and non-end_turn termination rather than claim success.
-fn stream(reader: impl BufRead, mut emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+fn stream(
+    reader: impl BufRead,
+    mut emit: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<Option<Usage>> {
     let mut phase = Phase::Start;
     let mut text = false;
+    let mut meter = Meter::default();
     crate::sse::read(reader, |frame| {
         let event: Event<'_> =
             serde_json::from_slice(frame).map_err(|_| invalid("invalid Claude stream event"))?;
@@ -211,6 +280,11 @@ fn stream(reader: impl BufRead, mut emit: impl FnMut(&str) -> io::Result<()>) ->
             (Phase::Start, Event::MessageStart { message })
                 if message.role == "assistant" && message.content.is_empty() =>
             {
+                if let Some(usage) = message.usage {
+                    meter.update(usage);
+                }
+                // Initial output is not the final cumulative output count.
+                meter.output_tokens = None;
                 phase = Phase::Between(0);
             }
             (
@@ -241,45 +315,154 @@ fn stream(reader: impl BufRead, mut emit: impl FnMut(&str) -> io::Result<()>) ->
                         .ok_or_else(|| invalid("invalid Claude content block index"))?,
                 );
             }
-            (Phase::Between(n), Event::MessageDelta { delta })
-                if n != 0 && text && delta.stop_reason == "end_turn" =>
+            (Phase::Between(1..), Event::MessageDelta { delta, usage })
+            | (Phase::Ending, Event::MessageDelta { delta, usage })
+                if text =>
             {
-                phase = Phase::Terminal;
+                if let Some(usage) = usage {
+                    meter.update(usage);
+                }
+                phase = match delta.stop_reason {
+                    None => Phase::Ending,
+                    Some("end_turn") => Phase::Terminal,
+                    _ => return Err(invalid("unsupported Claude stop reason")),
+                };
+            }
+            (Phase::Terminal, Event::MessageDelta { delta, usage })
+                if delta.stop_reason.is_none() =>
+            {
+                if let Some(usage) = usage {
+                    meter.update(usage);
+                }
             }
             (Phase::Terminal, Event::MessageStop) => return Ok(ControlFlow::Break(())),
             _ => return Err(invalid("unsupported or incomplete Claude text stream")),
         }
         Ok(ControlFlow::Continue(()))
-    })
+    })?;
+    meter.finish()
 }
 
-/// One explicit bounded smoke request. No API billing until this command.
-pub fn test(dir: &Path, model: &str) -> io::Result<()> {
-    if !valid_model(model) {
-        return Err(invalid("invalid Claude model ID"));
+/// One admitted workspace profile and selected model. Catalog data is
+/// transient; the HTTP agent and lock remain owned by this connection.
+pub struct Connection {
+    local: Local,
+    bytes: Vec<u8>,
+    agent: ureq::Agent,
+    model: Arc<str>,
+}
+
+impl Connection {
+    pub fn open(dir: &Path, model: &str) -> io::Result<Self> {
+        Self::open_with(dir, model, fetch_models, |models, model| {
+            member(models, model)?;
+            Ok(model.into())
+        })
     }
-    let (local, bytes) = open(dir)?;
-    let token = key(&bytes)?;
-    let a = agent();
-    let wire = fetch_models(&a, token)?;
-    if !catalog(&wire)?.data.iter().any(|m| m.id == model) {
-        return Err(invalid("Claude model not in workspace catalog"));
+
+    fn open_with(
+        dir: &Path,
+        model: &str,
+        fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
+        select: impl FnOnce(&Models<'_>, &str) -> io::Result<Arc<str>>,
+    ) -> io::Result<Self> {
+        if !valid_model(model) {
+            return Err(invalid("invalid Claude model ID"));
+        }
+        let (local, bytes) = open(dir)?;
+        let agent = agent();
+        let wire = fetch(&agent, key(&bytes)?)?;
+        let model = select(&catalog(&wire)?, model)?;
+        local.check()?;
+        Ok(Self {
+            local,
+            bytes,
+            agent,
+            model,
+        })
     }
-    drop(wire);
-    let mut request = Vec::new();
-    encode(model, "Say exactly: Hello, world!", &mut request)?;
-    local.check()?;
-    println!(
-        "Using Claude metered API. One explicit request, up to {OUTPUT_TOKENS} output tokens."
-    );
-    let mut r = a
-        .post(MESSAGES)
-        .header("x-api-key", token)
-        .header("anthropic-version", VERSION)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .send(&request)
-        .map_err(|_| invalid("Claude request failed; no automatic retry"))?;
+
+    pub fn open_picker(
+        dir: &Path,
+        model: &str,
+        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<Self> {
+        Self::open_with(dir, model, fetch_models, |models, model| {
+            let current = member(models, model)?;
+            Ok(pick_model(models, current, choose)?.unwrap_or_else(|| model.into()))
+        })
+    }
+
+    pub fn choose_model(
+        &mut self,
+        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<()> {
+        self.choose_with(fetch_models, choose)
+    }
+
+    fn choose_with(
+        &mut self,
+        fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
+        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+    ) -> io::Result<()> {
+        self.local.check()?;
+        let wire = fetch(&self.agent, key(&self.bytes)?)?;
+        let models = catalog(&wire)?;
+        let current = member(&models, &self.model)?;
+        if let Some(model) = pick_model(&models, current, choose)? {
+            self.local.check()?;
+            self.model = model;
+        }
+        Ok(())
+    }
+
+    pub fn model(&self) -> Arc<str> {
+        self.model.clone()
+    }
+
+    pub fn prepare_history(
+        &mut self,
+        prompt: &str,
+        effort: Effort,
+        visit: impl FnMut(
+            &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
+        ) -> io::Result<u64>,
+    ) -> io::Result<Prepared<'_>> {
+        if effort != Effort::Auto {
+            return Err(invalid("Claude explicit effort not qualified"));
+        }
+        self.local.check()?;
+        let mut wire = Vec::new();
+        encode_history(&self.model, prompt, &mut wire, visit)?;
+        Ok(Prepared {
+            connection: self,
+            wire,
+        })
+    }
+
+    fn send(
+        &self,
+        wire: &[u8],
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Option<Usage>> {
+        self.local.check()?;
+        let r = self
+            .agent
+            .post(MESSAGES)
+            .header("x-api-key", key(&self.bytes)?)
+            .header("anthropic-version", VERSION)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .send(wire)
+            .map_err(|_| invalid("Claude request failed; no automatic retry"))?;
+        consume_response(r, emit)
+    }
+}
+
+fn consume_response(
+    mut r: ureq::http::Response<ureq::Body>,
+    emit: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<Option<Usage>> {
     let status = r.status().as_u16();
     if status != 200 {
         return Err(io::Error::other(format!(
@@ -295,8 +478,60 @@ pub fn test(dir: &Path, model: &str) -> io::Result<()> {
     if media != Some("text/event-stream") {
         return Err(invalid("expected Claude SSE content type"));
     }
+    stream(BufReader::new(r.body_mut().as_reader()), emit)
+}
+
+fn member(models: &Models<'_>, model: &str) -> io::Result<usize> {
+    models
+        .data
+        .iter()
+        .position(|m| m.id == model)
+        .ok_or_else(|| invalid("Claude model not in workspace catalog"))
+}
+
+fn pick_model(
+    models: &Models<'_>,
+    current: usize,
+    choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+) -> io::Result<Option<Arc<str>>> {
+    let choices: Vec<Arc<str>> = models.data.iter().map(|m| m.id.into()).collect();
+    choose(&choices, current)?
+        .map(|i| {
+            choices
+                .get(i)
+                .cloned()
+                .ok_or_else(|| invalid("invalid Claude model selection"))
+        })
+        .transpose()
+}
+
+pub struct Prepared<'a> {
+    connection: &'a mut Connection,
+    wire: Vec<u8>,
+}
+impl Prepared<'_> {
+    pub fn interrupt(&self) -> impl FnMut() + use<> {
+        let agent = self.connection.agent.clone();
+        move || agent.clone().shutdown()
+    }
+    pub fn generate_usage(
+        self,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Option<Usage>> {
+        self.connection.send(&self.wire, emit)
+    }
+}
+
+/// One explicit bounded smoke request. No API billing until inference.
+pub fn test(dir: &Path, model: &str) -> io::Result<()> {
+    let connection = Connection::open(dir, model)?;
+    let mut request = Vec::new();
+    encode(model, "Say exactly: Hello, world!", &mut request)?;
+    println!(
+        "Using Claude metered API. One explicit request, up to {OUTPUT_TOKENS} output tokens."
+    );
     let mut out = io::stdout().lock();
-    stream(BufReader::new(r.body_mut().as_reader()), |s| {
+    connection.send(&request, |s| {
         write!(out, "{}", s.escape_debug())?;
         out.flush()
     })?;
@@ -325,6 +560,299 @@ mod tests {
     const DONE: &str = r#"data: {"type":"message_stop"}
 
 "#;
+    const FIXTURE_MODELS: &[u8] = br#"{"data":[{"id":"claude-a","display_name":"A"},{"id":"claude-b","display_name":"B"}],"has_more":false}"#;
+
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let name = format!(
+                "ovvu-claude18-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(name);
+            std::fs::DirBuilder::new().create(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_response(status: u16, media: &str, data: &str) -> ureq::http::Response<ureq::Body> {
+        ureq::http::Response::builder()
+            .status(status)
+            .header("content-type", media)
+            .body(ureq::Body::builder().data(data.as_bytes().to_vec()))
+            .unwrap()
+    }
+
+    fn usage_wire() -> String {
+        let start = START.replace(r#""content":[]"#, r#""content":[],"usage":{"input_tokens":11,"cache_read_input_tokens":7,"cache_creation_input_tokens":2,"output_tokens":1}"#);
+        let interim = concat!(
+            r#"data: {"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":3}}"#,
+            "\n\n"
+        );
+        let end = concat!(
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}"#,
+            "\n\n"
+        );
+        [start.as_str(), BLOCK, DELTA, STOP, interim, end, DONE].concat()
+    }
+
+    #[test]
+    fn native_claude_response_usage_and_terminal_gate() {
+        let wire = usage_wire();
+        let mut text = String::new();
+        let usage = consume_response(
+            fixture_response(200, "text/event-stream; charset=utf-8", &wire),
+            |s| {
+                text.push_str(s);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "Hello, 世界");
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: 20,
+                output_tokens: 8
+            })
+        );
+        let legacy = [START, BLOCK, DELTA, STOP, END, DONE].concat();
+        assert_eq!(stream(Cursor::new(legacy), |_| Ok(())).unwrap(), None);
+        for bad in [
+            wire.replace("end_turn", "tool_use"),
+            wire.replace("end_turn", "max_tokens"),
+            wire.replace(DONE, ""),
+            wire.replace(
+                r#""input_tokens":11"#,
+                r#""input_tokens":18446744073709551615"#,
+            ),
+            wire.replace(r#""output_tokens":8"#, r#""output_tokens":-1"#),
+            wire.replace("\"text_delta\"", "\"thinking_delta\""),
+        ] {
+            assert!(
+                consume_response(fixture_response(200, "text/event-stream", &bad), |_| Ok(()))
+                    .is_err()
+            );
+        }
+        for (status, media) in [
+            (401, "text/event-stream"),
+            (429, "text/event-stream"),
+            (529, "text/event-stream"),
+            (200, "application/json"),
+            (302, "text/event-stream"),
+        ] {
+            assert!(
+                consume_response(fixture_response(status, media, &wire), |_| panic!(
+                    "unexpected response must not emit"
+                ))
+                .is_err()
+            );
+        }
+        assert!(
+            consume_response(fixture_response(200, "text/event-stream", &wire), |_| Err(
+                invalid("local sink failed")
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn native_claude_connection_history_and_profile_lock() {
+        use crate::{
+            journal::Kind,
+            runtime::{Outcome, Phase, ProviderEvent, Runtime},
+        };
+        let tmp = Scratch::new();
+        let profile = tmp.0.join("profile");
+        let local = Local::open(&profile, true).unwrap();
+        local
+            .write(c"claude.key", b"sk-ant-api03-SYNTHETIC")
+            .unwrap();
+        drop(local);
+        let fetch = |_: &ureq::Agent, token: &str| {
+            assert_eq!(token, "sk-ant-api03-SYNTHETIC");
+            Ok(FIXTURE_MODELS.to_vec())
+        };
+        let select = |models: &Models<'_>, model: &str| {
+            member(models, model)?;
+            Ok(Arc::<str>::from(model))
+        };
+        assert!(Connection::open_with(&profile, "missing", fetch, select).is_err());
+        let mut c = Connection::open_with(&profile, "claude-a", fetch, select).unwrap();
+        assert!(
+            Connection::open_with(
+                &profile,
+                "claude-a",
+                |_, _| panic!("profile lock must precede catalog"),
+                select
+            )
+            .is_err()
+        );
+        assert!(c.choose_with(fetch, |_, _| Ok(Some(99))).is_err());
+        assert_eq!(c.model().as_ref(), "claude-a");
+        c.choose_with(fetch, |choices, current| {
+            assert_eq!(current, 0);
+            assert_eq!(choices.len(), 2);
+            Ok(Some(1))
+        })
+        .unwrap();
+        assert_eq!(c.model().as_ref(), "claude-b");
+        let path = tmp.0.join("journal");
+        let other_path = tmp.0.join("other");
+        let mut runtime = Runtime::default();
+        let s = runtime.create(&path).unwrap();
+        let other = runtime.create(&other_path).unwrap();
+        let t = runtime
+            .submit(other, 1, "other private journal", |_, _| Ok(()))
+            .unwrap();
+        runtime
+            .receive(t, 2, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        let t = runtime
+            .submit(s, 1, "first русский", |_, _| Ok(()))
+            .unwrap();
+        runtime
+            .receive(t, 2, ProviderEvent::Delta("réponse "))
+            .unwrap();
+        runtime.receive(t, 3, ProviderEvent::Delta("世界")).unwrap();
+        runtime
+            .receive(t, 4, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        let t = runtime.submit(s, 5, "discard me", |_, _| Ok(())).unwrap();
+        runtime
+            .receive(t, 6, ProviderEvent::Delta("discard this"))
+            .unwrap();
+        runtime
+            .receive(t, 7, ProviderEvent::Terminal(Outcome::Failed))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            c.prepare_history("next", Effort::High, |_| panic!("unsupported effort"))
+                .is_err()
+        );
+        let prepared = c
+            .prepare_history("next", Effort::Auto, |v| runtime.visit(s, v))
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(runtime.phase(s).unwrap(), Phase::Idle);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&prepared.wire).unwrap(),
+            serde_json::json!({
+                "model":"claude-b","max_tokens":4096,"messages":[
+                    {"role":"user","content":"first русский"},{"role":"assistant","content":"réponse 世界"},
+                    {"role":"user","content":"next"}
+                ],"stream":true
+            })
+        );
+        let turn = runtime.submit(s, 8, "next", |_, _| Ok(())).unwrap();
+        assert_eq!(runtime.phase(s).unwrap(), Phase::Running);
+        // No real HTTP request: the prepared wire and the actual response
+        // decoder are independently exercised around the durable boundary.
+        let usage = consume_response(
+            fixture_response(200, "text/event-stream", &usage_wire()),
+            |text| {
+                runtime
+                    .receive(turn, 9, ProviderEvent::Delta(text))
+                    .map(|_| ())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        drop(prepared);
+        runtime
+            .complete_with_stats(
+                turn,
+                10,
+                crate::journal::TurnStats {
+                    elapsed_ms: 1,
+                    tokens: Some((usage.input_tokens, usage.output_tokens)),
+                },
+            )
+            .unwrap();
+        assert_eq!(runtime.phase(s).unwrap(), Phase::Idle);
+        let mut completed = 0;
+        runtime
+            .visit(s, |event| {
+                if event.kind == Kind::TurnCompleted {
+                    completed += 1;
+                }
+                assert!(!event.text.contains("other private"));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(completed, 2);
+        // A replaced lock must fail before another preparation or send.
+        std::fs::rename(profile.join("lock"), profile.join("old-lock")).unwrap();
+        std::fs::write(profile.join("lock"), b"").unwrap();
+        assert!(
+            c.prepare_history("next", Effort::Auto, |_| panic!("changed profile"))
+                .is_err()
+        );
+        runtime.close(s).unwrap();
+        runtime.close(other).unwrap();
+    }
+
+    #[test]
+    fn claude_history_bounds_and_failed_turn_rollback() {
+        use crate::journal::{Event, Kind};
+        let huge = "\0".repeat(MAX / 2);
+        let events = [
+            (Kind::TurnStarted, "discard"),
+            (Kind::TextDelta, huge.as_str()),
+            (Kind::TurnFailed, ""),
+        ];
+        let mut out = Vec::new();
+        let visit = |v: &mut dyn FnMut(Event<'_>) -> io::Result<()>| {
+            for (i, (kind, text)) in events.into_iter().enumerate() {
+                v(Event {
+                    sequence: i as u64,
+                    timestamp_ms: i as u64,
+                    kind,
+                    text,
+                })?;
+            }
+            Ok(events.len() as u64)
+        };
+        encode_history("claude-a", "next", &mut out, visit).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({
+                "model":"claude-a","max_tokens":4096,"messages":[{"role":"user","content":"next"}],"stream":true
+            })
+        );
+        let error = encode_history("claude-a", "next", &mut out, |v| {
+            for (i, (kind, text)) in events.into_iter().enumerate() {
+                v(Event {
+                    sequence: i as u64,
+                    timestamp_ms: i as u64,
+                    kind: if kind == Kind::TurnFailed {
+                        Kind::TurnCompleted
+                    } else {
+                        kind
+                    },
+                    text,
+                })?;
+            }
+            Ok(3)
+        });
+        assert!(error.is_err());
+        assert!(out.is_empty());
+        assert!(
+            encode_history("claude-a", "next", &mut out, |_| Err(invalid(
+                "corrupt journal"
+            )))
+            .is_err()
+        );
+        assert!(out.is_empty());
+    }
+
     #[test]
     fn exact_request_and_budget() {
         let mut out = Vec::new();
