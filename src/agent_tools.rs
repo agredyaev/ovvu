@@ -218,6 +218,34 @@ impl LocalTools {
             http: None,
         }
     }
+    /// A child inherits only the explicitly configured endpoint and skill
+    /// root, not the parent's discovered catalog, receipts or permissions.
+    pub fn fork(&self) -> Self {
+        Self::new(self.skills.clone(), self.port)
+    }
+
+    pub fn role_root(&self) -> &std::path::Path {
+        &self.skills
+    }
+
+    pub fn role_skill(&self, name: &str) -> io::Result<String> {
+        let catalog = self.skill_catalog()?;
+        if catalog.find(EntryKind::Skill, name).is_none() {
+            return Err(invalid("unknown role skill"));
+        }
+        let mut content = String::new();
+        crate::skills::load_bounded(
+            &self.skills,
+            name,
+            &mut content,
+            crate::runtime::MAX_ROLE_SKILL,
+        )?;
+        if content.trim().is_empty() {
+            return Err(invalid("role skill is empty"));
+        }
+        Ok(content)
+    }
+
     pub fn target(&self, action: &str) -> io::Result<String> {
         match parse(action)? {
             Action::SkillsList | Action::Skill(_) => Ok(self

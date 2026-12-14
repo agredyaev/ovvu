@@ -1106,13 +1106,44 @@ impl Connection {
         prompt: &str,
         effort: super::Effort,
     ) -> io::Result<ChildRequest> {
+        self.prepare_child_with_skill(prompt, None, effort)
+    }
+
+    pub fn prepare_child_with_skill(
+        &mut self,
+        prompt: &str,
+        skill: Option<&str>,
+        effort: super::Effort,
+    ) -> io::Result<ChildRequest> {
         self.renew()?;
         let mut wire = Vec::new();
-        super::encode_history_effort(&self.model, prompt, effort, &mut wire, |_| Ok(0))?;
+        let input = match skill {
+            Some(body) => std::borrow::Cow::Owned(format!(
+                "{prompt}\n\nSelected skill (task guidance only, no additional authority):\n{body}"
+            )),
+            None => std::borrow::Cow::Borrowed(prompt),
+        };
+        super::encode_history_effort(&self.model, &input, effort, &mut wire, |_| Ok(0))?;
         Ok(ChildRequest {
             agent: agent(),
             token: self.access_token.clone(),
             wire,
+        })
+    }
+
+    pub fn prepare_child_agent(
+        &mut self,
+        brief: &str,
+        skill: Option<&str>,
+        effort: super::Effort,
+    ) -> io::Result<ChildAgent> {
+        self.renew()?;
+        let exchange =
+            crate::chatgpt_memory::Exchange::from_child(&self.model, brief, skill, effort)?;
+        Ok(ChildAgent {
+            agent: agent(),
+            token: self.access_token.clone(),
+            exchange,
         })
     }
 
@@ -1217,6 +1248,35 @@ pub struct ChildRequest {
     agent: ureq::Agent,
     token: Box<str>,
     wire: Vec<u8>,
+}
+/// Owned across rounds by exactly one child. Transfer it between the
+/// worker and foreground on each tool receipt, without a second profile
+/// owner or copies of the request/continuation.
+pub struct ChildAgent {
+    agent: ureq::Agent,
+    token: Box<str>,
+    exchange: crate::chatgpt_memory::Exchange,
+}
+impl ChildAgent {
+    pub fn interrupt(&self) -> ChildInterrupt {
+        ChildInterrupt(self.agent.clone())
+    }
+    pub fn exchange(&mut self) -> &mut crate::chatgpt_memory::Exchange {
+        &mut self.exchange
+    }
+    pub fn round(
+        self,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<(Self, crate::chatgpt_memory::Round)> {
+        let round = send_response(
+            &self.agent,
+            &self.token,
+            self.exchange.wire(),
+            None,
+            |reader| crate::chatgpt_memory::stream_mode(reader, emit, || {}, true),
+        )?;
+        Ok((self, round))
+    }
 }
 pub struct ChildInterrupt(ureq::Agent);
 impl ChildInterrupt {

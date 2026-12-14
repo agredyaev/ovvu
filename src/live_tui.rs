@@ -831,9 +831,20 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
     result
 }
 
-// Display the complete action, chosen scope and destination together.
-// Fail closed when exact ASCII bytes cannot fit; never approve clipped or
-// escaped content. A pasted or Enter key cannot authorize a read.
+// Display the complete action, scope and destination in ordered pages.
+// Escape non-ASCII/control characters reversibly; approve only on the final
+// page. A pasted or Enter key cannot authorize an operation.
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn approval_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        // Reversible ASCII projection; the matrix's ordinary paint()
+        // cannot faithfully display arbitrary Unicode/control characters.
+        std::borrow::Cow::Owned(s.chars().flat_map(char::escape_default).collect())
+    }
+}
+
 #[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
 fn memory_permission(
     view: &mut View,
@@ -846,50 +857,80 @@ fn memory_permission(
     let (w, h) = view.screen.size();
     let pad = composer::padding(w);
     let room = w.saturating_sub(2 * pad);
-    let root = target;
-    let profile = profile.to_str().unwrap_or("");
-    let exact = [action, root, profile]
-        .iter()
-        .all(|s| !s.is_empty() && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic()));
-    if !exact || room < 10 {
+    let Some(profile) = profile.to_str() else {
+        return Ok(Pick::Back);
+    };
+    if room < 32
+        || h < 6
+        || [action, target, profile]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 16 * 1024)
+    {
         return Ok(Pick::Back);
     }
-    let lines = 1
-        + 1
-        + root.len().div_ceil(room)
-        + 1
-        + profile.len().div_ceil(room)
-        + 1
-        + action.len().div_ceil(room);
-    if lines >= h || room < "Y allow / N deny".len() {
-        return Ok(Pick::Back);
-    }
-    view.screen.clear();
-    let mut row = 0;
-    for (text, style) in [
-        (
-            "Allow local operation and transfer of result?",
-            Style::Heading,
-        ),
-        ("Scope", Style::Muted),
-        (root, Style::Normal),
-        ("ChatGPT profile", Style::Muted),
-        (profile, Style::Normal),
-        ("Exact action", Style::Muted),
-        (action, Style::Normal),
-    ] {
-        for chunk in text.as_bytes().chunks(room) {
-            if row >= h - 1 {
-                return Ok(Pick::Back);
-            }
-            view.screen
-                .paint(row, pad, std::str::from_utf8(chunk).expect("ASCII"), style);
-            row += 1;
+    let action = approval_text(action);
+    let target = approval_text(target);
+    let profile = approval_text(profile);
+    let heading = "Exact operation and transfer";
+    let label = |value: &std::borrow::Cow<'_, str>, plain, escaped| {
+        if matches!(value, std::borrow::Cow::Owned(_)) {
+            escaped
+        } else {
+            plain
         }
-    }
-    editor_footer(&mut view.screen, "Y allow / N deny", Style::Muted);
-    view.screen.draw(out)?;
+    };
+    let fields = [
+        (label(&target, "Scope", "Scope (escaped)"), Style::Muted),
+        (target.as_ref(), Style::Normal),
+        (
+            label(&profile, "ChatGPT profile", "ChatGPT profile (escaped)"),
+            Style::Muted,
+        ),
+        (profile.as_ref(), Style::Normal),
+        (
+            label(&action, "Exact action", "Exact action (escaped)"),
+            Style::Muted,
+        ),
+        (action.as_ref(), Style::Normal),
+    ];
+    let lines = fields
+        .iter()
+        .flat_map(|(s, style)| {
+            s.as_bytes().chunks(room).map(move |chunk| {
+                (
+                    std::str::from_utf8(chunk).expect("ASCII projection"),
+                    *style,
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let per_page = h - 3;
+    let pages = lines.len().div_ceil(per_page);
+    let mut page = 0;
     loop {
+        view.screen.clear();
+        view.screen.paint(0, pad, heading, Style::Heading);
+        let title = format!("Approval {}/{}", page + 1, pages);
+        view.screen.paint(1, pad, &title, Style::Muted);
+        for (i, (line, style)) in lines
+            .iter()
+            .skip(page * per_page)
+            .take(per_page)
+            .enumerate()
+        {
+            view.screen.paint(i + 2, pad, line, *style);
+        }
+        let last = page + 1 == pages;
+        editor_footer(
+            &mut view.screen,
+            if last {
+                "Y allow / N deny / PgUp back"
+            } else {
+                "PgDn next / N deny"
+            },
+            Style::Muted,
+        );
+        view.screen.draw(out)?;
         if terminal::Terminal::size()? != (w, h) || !terminal::Terminal::wait_idle((w, h), None)? {
             return Ok(Pick::Back);
         }
@@ -898,7 +939,9 @@ fn memory_permission(
             return Ok(Pick::Back);
         }
         match key {
-            Some(Key::Text(b'y' | b'Y')) => return Ok(Pick::Select(1)),
+            Some(Key::Text(b'y' | b'Y')) if last => return Ok(Pick::Select(1)),
+            Some(Key::PageDown | Key::Down) if !last => page += 1,
+            Some(Key::PageUp | Key::Up) if page > 0 => page -= 1,
             Some(Key::Text(b'n' | b'N') | Key::Cancel) => return Ok(Pick::Back),
             None | Some(Key::Quit) => return Ok(Pick::Quit),
             _ => {}
@@ -960,6 +1003,11 @@ fn memory_turn(
     let result = (|| -> io::Result<bool> {
         view.replay(runtime, session)?;
         loop {
+            children.pulse(runtime)?;
+            if children.service_pending(runtime, session, view, out, profile)? {
+                runtime.receive(turn, 0, ProviderEvent::Lost)?;
+                return Ok(true);
+            }
             let interrupt = connection.memory_interrupt();
             let wire = &exchange;
             let worker = &mut *connection;
@@ -991,7 +1039,7 @@ fn memory_turn(
             )? {
                 DriveExit::Finished(quit) => {
                     if !quit && runtime.phase(session)? == Phase::Idle && children.any_active() {
-                        return children.wait(runtime, session, view, out, root, None);
+                        return children.wait(runtime, session, view, out, (root, profile), None);
                     }
                     return Ok(quit);
                 }
@@ -1001,7 +1049,31 @@ fn memory_turn(
                     let target = if call.is_memory() {
                         root.to_str().unwrap_or("").to_owned()
                     } else if call.child_action().is_some() {
-                        format!("Child journal; same account; text only; {}", root.display())
+                        if call.child_action() == Some("session.spawn") {
+                            let spec = ovvu::runtime::spawn_request(call.action())?;
+                            let mut target = format!(
+                                "Child journal; same account; {} ; {}",
+                                if spec.tools {
+                                    "local tools individually approved"
+                                } else {
+                                    "text only"
+                                },
+                                root.display()
+                            );
+                            if let Some(name) = spec.skill() {
+                                let skills = local.as_ref().expect("agent mode").role_root();
+                                use std::fmt::Write as _;
+                                write!(
+                                    &mut target,
+                                    "; load and send selected skill {}",
+                                    skills.join(name).join("SKILL.md").display()
+                                )
+                                .map_err(io::Error::other)?;
+                            }
+                            target
+                        } else {
+                            format!("Read linked child result; {}", root.display())
+                        }
                     } else {
                         local
                             .as_ref()
@@ -1038,14 +1110,24 @@ fn memory_turn(
                                 id,
                                 call.action(),
                                 root,
-                                connection,
-                                view.effort.unwrap_or_default(),
+                                (
+                                    connection,
+                                    view.effort.unwrap_or_default(),
+                                    local.as_ref().expect("agent mode"),
+                                ),
                             )?;
                             exchange.finish_child_call(runtime, id, stamp()?, &call, &receipt)?;
                         } else {
                             runtime.approve_tool(id, stamp()?, call.action(), |_, _| Ok(()))?;
                             let name = children::Runs::target(call.action())?;
-                            if children.wait(runtime, session, view, out, root, Some(name))? {
+                            if children.wait(
+                                runtime,
+                                session,
+                                view,
+                                out,
+                                (root, profile),
+                                Some(name),
+                            )? {
                                 runtime.receive(turn, 0, ProviderEvent::Lost)?;
                                 return Ok(true);
                             }

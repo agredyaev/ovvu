@@ -48,13 +48,23 @@ fn open_skill(root: &Path, name: &str) -> io::Result<File> {
 
 /// Load only when requested. No instruction cache or automatic execution.
 pub(crate) fn load(root: &Path, name: &str, scratch: &mut String) -> io::Result<()> {
+    load_bounded(root, name, scratch, MAX_SKILL_BYTES)
+}
+
+pub(crate) fn load_bounded(
+    root: &Path,
+    name: &str,
+    scratch: &mut String,
+    limit: usize,
+) -> io::Result<()> {
     scratch.clear();
+    let limit = limit.min(MAX_SKILL_BYTES);
     let result = (|| {
         let root = root.canonicalize()?;
         open_skill(&root, name)?
-            .take((MAX_SKILL_BYTES + 1) as u64)
+            .take((limit + 1) as u64)
             .read_to_string(scratch)?;
-        if scratch.len() > MAX_SKILL_BYTES {
+        if scratch.len() > limit {
             return Err(invalid("skill body exceeds budget"));
         }
         Ok(())

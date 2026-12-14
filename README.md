@@ -4,6 +4,8 @@ One binary. One memory. Many models.
 
 Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA session state, bounded MCP codecs and explicit feature-gated ChatGPT/Claude text adapters. The default executable contains no synthetic provider or mock command. Its single-session offline TUI supports draft editing and journal viewing, not inference. Provider TUI paths reuse the same editor, admission and journal; Claude live qualification, Quick authorized corporate chat, live tools and multi-session scheduling remain open. See [current C4 architecture and work-elimination review](ARCHITECTURE.md); earlier research entries below describe their original configurations.
 
+[Workflow methodology and current child-assignment contract](WORKFLOWS.md). The latest implementation supersedes the older text-only child description in historical C/D evidence below; the live acceptance gates remain open.
+
 ## Product completion — current TODO
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).
@@ -19,7 +21,7 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 - [x] C1: managed ChatGPT composer memory mode, shared tool admission/continuation, safe history replay; offline oracle and matched history A/B.
 - [ ] C2: explicit agent mode approved MCP/Skills implemented; real endpoint qualification and ordinary-turn tool support remain open.
 - [ ] C3: end-to-end memory/tool scenario on authorized provider after restart.
-- [ ] D: independent ChatGPT text child transport and durable spawn/read integrated; synthetic overlap/isolation A/B passes; real provider and general child tools qualification open.
+- [ ] D: task-specific generated roles or one lazy selected Skill snapshot, independent ChatGPT text/tool children, parent/child tool approval and durable result collection implemented; see [workflow methodology](WORKFLOWS.md). Authorized live E2E and physical tool/PTY qualification remain open.
 - [ ] E: no-fixtures release, offline regressions, authorized E2E and native performance; report blocked provider/platform gates.
 
 First vertical slice: existing authorized ChatGPT route → common shell → ordinary approved memory/tool turn → existing child delegation with independently active live turns. Claude/Copilot/Quick remain explicit directions; no entitlement or metered fallback assumptions.

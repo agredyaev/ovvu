@@ -1,7 +1,21 @@
-//! Operation-local owners for independently executing text children. Only
+//! Operation-local owners for independently executing children. Only
 //! the foreground Runtime commits events. No detached worker or new profile.
 use super::*;
-use ovvu::runtime::Usage;
+use ovvu::{
+    agent_tools::LocalTools,
+    chatgpt_memory::{Round, ToolCall},
+    chatgpt_plan::live::ChildAgent,
+    runtime::{ToolCallId, Usage},
+};
+enum Completion {
+    Text(Option<Usage>),
+    Agent(ChildAgent, Round),
+}
+struct Pending {
+    agent: ChildAgent,
+    call: ToolCall,
+    id: ToolCallId,
+}
 use std::thread::JoinHandle;
 
 const MAX_CHILDREN: usize = 3;
@@ -9,11 +23,25 @@ struct Run {
     name: String,
     turn: TurnId,
     rx: Option<mpsc::Receiver<Delta>>,
-    worker: Option<JoinHandle<io::Result<Option<Usage>>>>,
+    worker: Option<JoinHandle<io::Result<Completion>>>,
     interrupt: Option<Box<dyn FnOnce()>>,
+    pending: Option<Pending>,
+    local: Option<Box<LocalTools>>,
     started: std::time::Instant,
 }
 impl Run {
+    fn new(name: String, turn: TurnId) -> Self {
+        Self {
+            name,
+            turn,
+            rx: None,
+            worker: None,
+            interrupt: None,
+            pending: None,
+            local: None,
+            started: std::time::Instant::now(),
+        }
+    }
     fn launch(
         name: String,
         turn: TurnId,
@@ -22,6 +50,42 @@ impl Run {
         + 'static,
         interrupt: impl FnOnce() + 'static,
     ) -> io::Result<Self> {
+        let mut run = Self::new(name, turn);
+        run.start(move |emit| generate(emit).map(Completion::Text), interrupt)?;
+        Ok(run)
+    }
+    fn launch_agent(
+        name: String,
+        turn: TurnId,
+        agent: ChildAgent,
+        local: LocalTools,
+    ) -> io::Result<Self> {
+        let mut run = Self::new(name, turn);
+        run.local = Some(Box::new(local));
+        run.start_agent(agent)?;
+        Ok(run)
+    }
+    fn start_agent(&mut self, agent: ChildAgent) -> io::Result<()> {
+        let interrupt = agent.interrupt();
+        self.start(
+            move |emit| {
+                agent
+                    .round(emit)
+                    .map(|(agent, round)| Completion::Agent(agent, round))
+            },
+            move || interrupt.stop(),
+        )
+    }
+    fn start(
+        &mut self,
+        generate: impl FnOnce(&mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Completion>
+        + Send
+        + 'static,
+        interrupt: impl FnOnce() + 'static,
+    ) -> io::Result<()> {
+        if self.active() {
+            return Err(io::Error::other("child round already active"));
+        }
         let (tx, rx) = mpsc::sync_channel::<Delta>(1);
         let worker = std::thread::Builder::new()
             .name("ovvu-child".into())
@@ -34,28 +98,25 @@ impl Run {
                         .map_err(|_| io::Error::other("child handoff closed"))
                 })
             })?;
-        Ok(Self {
-            name,
-            turn,
-            rx: Some(rx),
-            worker: Some(worker),
-            interrupt: Some(Box::new(interrupt)),
-            started: std::time::Instant::now(),
-        })
+        self.rx = Some(rx);
+        self.worker = Some(worker);
+        self.interrupt = Some(Box::new(interrupt));
+        Ok(())
     }
     fn session(&self) -> SessionId {
         self.turn.session()
     }
     fn active(&self) -> bool {
-        self.worker.is_some()
+        self.worker.is_some() || self.pending.is_some()
     }
     fn stop_transport(&mut self) {
         self.rx.take();
+        self.pending.take();
         if let Some(interrupt) = self.interrupt.take() {
             interrupt();
         }
     }
-    fn join(&mut self) -> Option<Option<Usage>> {
+    fn join(&mut self) -> Option<Completion> {
         let worker = self.worker.take()?;
         self.rx.take();
         self.interrupt.take();
@@ -77,7 +138,7 @@ impl Run {
         Ok(())
     }
     fn pulse(&mut self, r: &mut Runtime) -> io::Result<bool> {
-        if !self.active() {
+        if self.worker.is_none() {
             return Ok(false);
         }
         let mut batch: [Delta; BATCH_SIZE] = std::array::from_fn(|_| Delta::EMPTY);
@@ -105,21 +166,67 @@ impl Run {
             r.receive_deltas(self.turn, &records[..n])?;
         }
         if terminal {
-            let completion = self.join();
-            if let Some(usage) = completion {
-                r.complete_with_stats(
-                    self.turn,
-                    stamp()?,
-                    journal::TurnStats {
-                        elapsed_ms: self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        tokens: usage.map(|u| (u.input_tokens, u.output_tokens)),
-                    },
-                )?;
-            } else {
-                r.receive(self.turn, 0, ProviderEvent::Lost)?;
+            match self.join() {
+                Some(Completion::Text(usage)) => self.complete(r, usage)?,
+                Some(Completion::Agent(_, Round::Answer)) => self.complete(r, None)?,
+                Some(Completion::Agent(mut agent, Round::Call(call))) => {
+                    // Only the foreground owner admits a tool request. A
+                    // worker cannot dispatch effects or mutate the journal.
+                    match agent.exchange().admit_call(r, self.turn, stamp()?, &call) {
+                        Ok(id) => self.pending = Some(Pending { agent, call, id }),
+                        Err(_) => r.receive(self.turn, 0, ProviderEvent::Lost).map(|_| ())?,
+                    }
+                }
+                None => {
+                    r.receive(self.turn, 0, ProviderEvent::Lost)?;
+                }
             }
         }
         Ok(n > 0 || terminal)
+    }
+    fn complete(&self, r: &mut Runtime, usage: Option<Usage>) -> io::Result<()> {
+        r.complete_with_stats(
+            self.turn,
+            stamp()?,
+            journal::TurnStats {
+                elapsed_ms: self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                tokens: usage.map(|u| (u.input_tokens, u.output_tokens)),
+            },
+        )
+    }
+
+    fn resolve(&mut self, r: &mut Runtime, allowed: bool) -> io::Result<()> {
+        let Some(Pending {
+            mut agent,
+            call,
+            id,
+        }) = self.pending.take()
+        else {
+            return Ok(());
+        };
+        let result = agent
+            .exchange()
+            .resolve_local(r, id, stamp()?, &call, allowed, |action| {
+                self.local
+                    .as_mut()
+                    .expect("child local tools")
+                    .execute(action)
+            });
+        if result.is_err() {
+            // No retry after an uncertain local dispatch. An individual
+            // child failure does not stop a sibling or release partial text.
+            if matches!(
+                r.phase(self.session())?,
+                Phase::Running | Phase::AwaitingApproval | Phase::ToolRunning
+            ) {
+                r.receive(self.turn, 0, ProviderEvent::Lost)?;
+            }
+            return Ok(());
+        }
+        if self.start_agent(agent).is_err() {
+            r.receive(self.turn, 0, ProviderEvent::Lost)?;
+        }
+        Ok(())
     }
 }
 impl Drop for Run {
@@ -177,25 +284,41 @@ impl Runs {
         call: ovvu::runtime::ToolCallId,
         action: &str,
         root: &Path,
-        connection: &mut ovvu::chatgpt_plan::live::Connection,
-        effort: ovvu::runtime::Effort,
+        (connection, effort, local): (
+            &mut ovvu::chatgpt_plan::live::Connection,
+            ovvu::runtime::Effort,
+            &LocalTools,
+        ),
     ) -> io::Result<String> {
         if !self.can_spawn(root, action)? {
             return Err(io::Error::other("child capacity or identity unavailable"));
         }
         let name = Self::name(action)?.to_owned();
         self.items.try_reserve(1).map_err(io::Error::other)?;
-        let (_, _, receipt) = r.spawn_child(call, stamp()?, action, root, |turn, prompt| {
-            let request = connection.prepare_child(prompt, effort)?;
-            let interrupt = request.interrupt();
-            self.items.push(Run::launch(
-                name,
-                turn,
-                move |emit| request.generate(emit),
-                move || interrupt.stop(),
-            )?);
-            Ok(())
-        })?;
+        let (_, _, receipt) = r.spawn_child_with_role(
+            call,
+            stamp()?,
+            action,
+            root,
+            |skill| local.role_skill(skill),
+            |turn, brief, skill, tools| {
+                let run = if tools {
+                    let agent = connection.prepare_child_agent(brief, skill, effort)?;
+                    Run::launch_agent(name, turn, agent, local.fork())?
+                } else {
+                    let request = connection.prepare_child_with_skill(brief, skill, effort)?;
+                    let interrupt = request.interrupt();
+                    Run::launch(
+                        name,
+                        turn,
+                        move |emit| request.generate(emit),
+                        move || interrupt.stop(),
+                    )?
+                };
+                self.items.push(run);
+                Ok(())
+            },
+        )?;
         Ok(receipt)
     }
     pub(super) fn cleanup(&mut self, r: &mut Runtime) -> io::Result<()> {
@@ -211,6 +334,49 @@ impl Runs {
         self.items.clear();
         result
     }
+    // One foreground approval surface for parent and children. Pending
+    // operations retain only their continuation and exact tool action.
+    pub(super) fn service_pending(
+        &mut self,
+        r: &mut Runtime,
+        displayed: SessionId,
+        view: &mut View,
+        out: &mut impl Write,
+        profile: &Path,
+    ) -> io::Result<bool> {
+        let mut redraw = false;
+        for child in &mut self.items {
+            let Some(pending) = &child.pending else {
+                continue;
+            };
+            let scope = child
+                .local
+                .as_ref()
+                .expect("child local tools")
+                .target(pending.call.action())?;
+            let target = format!("Child {} / {}", child.name, scope);
+            let mut scratch = String::new();
+            let decision = memory_permission(
+                view,
+                out,
+                &mut scratch,
+                pending.call.action(),
+                &target,
+                profile,
+            )?;
+            if matches!(decision, Pick::Quit) {
+                return Ok(true);
+            }
+            child.resolve(r, matches!(decision, Pick::Select(1)))?;
+            redraw = true;
+        }
+        if redraw {
+            view.replay(r, displayed)?;
+            view.screen.invalidate();
+            view.draw(r.phase(displayed)?, None, out)?;
+        }
+        Ok(false)
+    }
     // A snapshot inspector reuses the active view and keeps every child
     // progressing. No extra screen, no second Runtime.
     fn inspect(
@@ -219,7 +385,7 @@ impl Runs {
         parent: SessionId,
         view: &mut View,
         out: &mut impl Write,
-        root: &Path,
+        (root, profile): (&Path, &Path),
     ) -> io::Result<bool> {
         if self.items.is_empty() {
             return Ok(false);
@@ -264,7 +430,11 @@ impl Runs {
                 out,
             )?;
             loop {
-                if self.pulse(r)? {
+                let dirty = self.pulse(r)?;
+                if self.service_pending(r, child, view, out, profile)? {
+                    return Ok(true);
+                }
+                if dirty {
                     view.replay(r, child)?;
                     view.draw(
                         r.phase(child)?,
@@ -309,7 +479,7 @@ impl Runs {
         parent: SessionId,
         view: &mut View,
         out: &mut impl Write,
-        root: &Path,
+        (root, profile): (&Path, &Path),
         target: Option<&str>,
     ) -> io::Result<bool> {
         let index = target.and_then(|n| self.position(n));
@@ -324,6 +494,9 @@ impl Runs {
         )?;
         loop {
             self.pulse(r)?;
+            if self.service_pending(r, parent, view, out, profile)? {
+                return Ok(true);
+            }
             let pending = index.map_or_else(|| self.any_active(), |i| self.items[i].active());
             if !pending {
                 return Ok(false);
@@ -332,7 +505,7 @@ impl Runs {
             match key {
                 None | Some(Key::Quit) => return Ok(true),
                 Some(Key::Sessions) => {
-                    if self.inspect(r, parent, view, out, root)? {
+                    if self.inspect(r, parent, view, out, (root, profile))? {
                         return Ok(true);
                     }
                     view.draw(
@@ -367,8 +540,12 @@ impl Runs {
         root: &Path,
         name: &str,
     ) -> io::Result<String> {
-        let (child, temporary) = if let Some(i) = self.position(name) {
-            (self.items[i].session(), false)
+        let position = self.position(name);
+        let child = if let Some(i) = position {
+            if self.items[i].active() {
+                return Err(io::Error::other("child still active"));
+            }
+            self.items[i].session()
         } else {
             use std::os::unix::fs::MetadataExt;
             let path = Self::path(root, name);
@@ -380,12 +557,13 @@ impl Runs {
             {
                 return Err(io::Error::other("unsafe child journal"));
             }
-            (r.open(&path)?, true)
+            r.open(&path)?
         };
         let mut scratch = String::new();
         let result = r.read_child(parent, child, name, &mut scratch);
-        if temporary {
-            r.close(child)?;
+        r.close(child)?;
+        if let Some(i) = position {
+            self.items.swap_remove(i);
         }
         let terminal = result?;
         let status = match terminal {
@@ -407,6 +585,63 @@ mod tests {
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn collecting_completed_child_frees_slot_and_reopen_uses_durable_link() {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!("ovvu-child-collect-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let mut r = Runtime::default();
+        let parent = r.create(&root.join("parent.bin")).unwrap();
+        let pt = r.submit(parent, 1, "workflow", |_, _| Ok(())).unwrap();
+        let action = r#"session.spawn: {"journal":"review","role":"Reviewer","prompt":"Check evidence","skill":"","tools":false}"#;
+        let id = r
+            .receive(pt, 2, ProviderEvent::ToolRequest(action))
+            .unwrap()
+            .unwrap();
+        let (child, ct, receipt) = r
+            .spawn_child_with_role(
+                id,
+                3,
+                action,
+                &root,
+                |_| panic!("generated role"),
+                |_, _, _, _| Ok(()),
+            )
+            .unwrap();
+        r.tool_result(id, 4, &receipt, |_, _| Ok(())).unwrap();
+        r.receive(ct, 5, ProviderEvent::Delta("compact result"))
+            .unwrap();
+        r.receive(
+            ct,
+            6,
+            ProviderEvent::Terminal(ovvu::runtime::Outcome::Completed),
+        )
+        .unwrap();
+        let mut runs = Runs::default();
+        runs.items.push(Run::new("review".into(), ct));
+        let result = runs.read(&mut r, parent, &root, "review").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()["output"],
+            "compact result"
+        );
+        assert!(runs.items.is_empty());
+        assert!(r.phase(child).is_err());
+        assert_eq!(runs.read(&mut r, parent, &root, "review").unwrap(), result);
+        assert!(runs.items.is_empty());
+        r.receive(
+            pt,
+            7,
+            ProviderEvent::Terminal(ovvu::runtime::Outcome::Completed),
+        )
+        .unwrap();
+        r.close(parent).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn independent_children_overlap_and_cancel_without_stopping_sibling() {
         use std::os::unix::fs::DirBuilderExt;

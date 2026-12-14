@@ -5,13 +5,33 @@ use std::{borrow::Cow, io, num::NonZeroU64, path::Path};
 pub const MAX_OPEN_SESSIONS: usize = 128;
 const MAX_CHILD_TEXT: usize = 64 * 1024;
 
-// A transient wire view, never retained in Runtime.
+// A transient assignment, never retained in Runtime. Existing journals
+// and fixture callers may omit the new fields.
+pub(crate) const MAX_ROLE_SKILL: usize = 16 * 1024;
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Spawn<'a> {
-    journal: &'a str,
+pub struct ChildSpec<'a> {
+    pub journal: &'a str,
     #[serde(borrow)]
-    prompt: Cow<'a, str>,
+    pub prompt: Cow<'a, str>,
+    #[serde(default, borrow)]
+    pub role: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub skill: Option<&'a str>,
+    #[serde(default)]
+    pub tools: bool,
+}
+impl ChildSpec<'_> {
+    pub fn skill(&self) -> Option<&str> {
+        self.skill.filter(|s| !s.is_empty())
+    }
+    fn brief(&self) -> Cow<'_, str> {
+        match self.role.as_deref() {
+            Some(role) => Cow::Owned(format!("Role: {role}\nAssignment: {}", self.prompt)),
+            None => Cow::Borrowed(&self.prompt),
+        }
+    }
 }
 
 /// Validate the portable local child journal name, not a path.
@@ -23,15 +43,22 @@ pub fn valid_child_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn spawn_request(action: &str) -> io::Result<Spawn<'_>> {
+pub fn spawn_request(action: &str) -> io::Result<ChildSpec<'_>> {
     let json = action
         .strip_prefix("session.spawn: ")
         .ok_or_else(|| invalid("not a session.spawn request"))?;
-    let request: Spawn<'_> =
+    let request: ChildSpec<'_> =
         serde_json::from_str(json).map_err(|_| invalid("invalid spawn request"))?;
     if !valid_child_name(request.journal)
         || request.prompt.trim().is_empty()
         || request.prompt.len() > MAX_CHILD_TEXT
+        || request
+            .role
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 96 || s.chars().any(char::is_control))
+        || request
+            .skill()
+            .is_some_and(|s| !crate::skills::valid_name(s))
     {
         return Err(invalid("invalid child identity or prompt budget"));
     }
@@ -586,6 +613,36 @@ impl Runtime {
         send: impl FnOnce(TurnId, &str) -> io::Result<()>,
     ) -> io::Result<(SessionId, TurnId, String)> {
         let request = spawn_request(shown)?;
+        if request.skill().is_some() || request.tools {
+            return Err(invalid("child capability requires a qualified adapter"));
+        }
+        self.spawn_child_with_role(
+            call,
+            timestamp_ms,
+            shown,
+            root,
+            |_| Err(invalid("role skill not supported")),
+            |turn, brief, _, _| send(turn, brief),
+        )
+    }
+
+    /// The caller loads exactly the approved skill reference after the
+    /// durable approval. Snapshot its instructions in the child journal
+    /// before dispatch. Role/skill never grants tool authority by itself.
+    pub fn spawn_child_with_role(
+        &mut self,
+        call: ToolCallId,
+        timestamp_ms: u64,
+        shown: &str,
+        root: &Path,
+        load_skill: impl FnOnce(&str) -> io::Result<String>,
+        send: impl FnOnce(TurnId, &str, Option<&str>, bool) -> io::Result<()>,
+    ) -> io::Result<(SessionId, TurnId, String)> {
+        let request = spawn_request(shown)?;
+        let brief = request.brief();
+        if brief.len() > MAX_CHILD_TEXT {
+            return Err(invalid("child brief exceeds budget"));
+        }
         self.tool_slot(call, Phase::AwaitingApproval)?;
         let root = root.canonicalize()?;
         if !root.is_dir() {
@@ -596,13 +653,32 @@ impl Runtime {
         // Capacity failure is a pre-admission rejection, never a queued job.
         let slot = self.available_slot()?;
         let parent = self.admit_approval(call, timestamp_ms, shown)?;
+        let skill = if let Some(name) = request.skill() {
+            let body = load_skill(name)?;
+            if body.trim().is_empty() || body.len() > MAX_ROLE_SKILL {
+                return Err(invalid("role skill exceeds budget or is empty"));
+            }
+            Some(body)
+        } else {
+            None
+        };
         // Parent intent and approval are durable before child creation/submission.
         let journal = Journal::create(&path)?;
         let child = self.install(slot, journal, Phase::Idle, 0);
         let result = (|| {
             // Stable child identity is independent of the runtime-local slot.
             self.commit(slot, Kind::Note, timestamp_ms, &receipt)?;
-            self.submit(child, timestamp_ms, &request.prompt, send)
+            if let Some(body) = &skill {
+                let snapshot = format!(
+                    "skill.snapshot: {}\n{}",
+                    request.skill().expect("selected skill"),
+                    body
+                );
+                self.commit(slot, Kind::Note, timestamp_ms, &snapshot)?;
+            }
+            self.submit(child, timestamp_ms, &brief, |turn, prompt| {
+                send(turn, prompt, skill.as_deref(), request.tools)
+            })
         })();
         match result {
             Ok(turn) => {
@@ -655,6 +731,7 @@ impl Runtime {
         let mut approved = false;
         let mut linked = false;
         let mut ambiguous = false;
+        let mut expected_skill = String::new();
         let parent_scan = self.visit(parent, |event| {
             match event.kind {
                 Kind::ToolRequested => {
@@ -666,7 +743,11 @@ impl Runtime {
                         requested = true;
                         if !linked {
                             brief.clear();
-                            brief.push_str(&request.prompt);
+                            brief.push_str(&request.brief());
+                            expected_skill.clear();
+                            if let Some(name) = request.skill() {
+                                expected_skill.push_str(name);
+                            }
                         }
                     }
                     approved = false;
@@ -700,6 +781,8 @@ impl Runtime {
             return Err(invalid("missing or ambiguous committed child link"));
         }
         let mut identity = false;
+        let mut snapshot = expected_skill.is_empty();
+        let start = if snapshot { 1 } else { 2 };
         let mut started = false;
         let mut terminal = None;
         let mut oversized = false;
@@ -707,8 +790,22 @@ impl Runtime {
             if event.sequence == 0 {
                 identity = event.kind == Kind::Note && matches_receipt(event.text);
             } else if identity && terminal.is_none() {
+                if start == 2 && event.sequence == 1 {
+                    snapshot = event.kind == Kind::Note
+                        && event
+                            .text
+                            .strip_prefix("skill.snapshot: ")
+                            .and_then(|s| s.split_once('\n'))
+                            .is_some_and(|(name, body)| {
+                                name == expected_skill
+                                    && !body.trim().is_empty()
+                                    && body.len() <= MAX_ROLE_SKILL
+                            });
+                }
                 match event.kind {
-                    Kind::TurnStarted if event.sequence == 1 => started = event.text == brief,
+                    Kind::TurnStarted if event.sequence == start => {
+                        started = snapshot && event.text == brief
+                    }
                     Kind::TextDelta if started && !oversized => {
                         if event.text.len() > MAX_CHILD_TEXT - scratch.len() {
                             oversized = true;
@@ -1716,6 +1813,139 @@ mod tests {
             }
             assert_eq!(r.phase(parent).unwrap(), Phase::AwaitingApproval);
         }
+    }
+
+    #[test]
+    #[ignore = "matched compact role reference versus inline selected skill action"]
+    fn role_reference_ab() {
+        use crate::process::probe::snapshot;
+        use std::{hint::black_box, time::Instant};
+        let role = "Evidence reviewer";
+        let brief = "Check candidate abc123. Read-only. Return findings and evidence.";
+        for size in [256, 1024, 8192] {
+            let body = "x".repeat(size);
+            let inline = format!(
+                "Role: {role}\nAssignment: {brief}\n\nSelected skill (task guidance only, no additional authority):\n{body}"
+            );
+            let a = format!(
+                "session.spawn: {}",
+                serde_json::json!({"journal":"review-1","prompt":inline})
+            );
+            let b = format!(
+                "session.spawn: {}",
+                serde_json::json!({"journal":"review-1","role":role,"prompt":brief,"skill":"evidence-review","tools":false})
+            );
+            let spec = spawn_request(&b).unwrap();
+            assert_eq!(spec.skill(), Some("evidence-review"));
+            let derived = format!(
+                "{}\n\nSelected skill (task guidance only, no additional authority):\n{body}",
+                spec.brief()
+            );
+            assert_eq!(spawn_request(&a).unwrap().brief(), derived);
+            let mut rows = [[0u128; 51]; 2];
+            let mut counts = [(0u64, 0u64); 2];
+            let [x, y] = &mut rows;
+            for (round, (x, y)) in x.iter_mut().zip(y).enumerate() {
+                let pair = [x, y];
+                for arm in [round % 2, 1 - round % 2] {
+                    let action = if arm == 0 { &a } else { &b };
+                    let before = snapshot();
+                    let t = Instant::now();
+                    for _ in 0..256 {
+                        let spec = spawn_request(black_box(action)).unwrap();
+                        let brief = spec.brief();
+                        black_box(brief.as_ref());
+                        black_box(spec.skill());
+                    }
+                    *pair[arm] = t.elapsed().as_nanos() / 256;
+                    let after = snapshot();
+                    counts[arm].0 += after.0 - before.0;
+                    counts[arm].1 += after.1 - before.1;
+                }
+            }
+            for (arm, samples) in rows.iter_mut().enumerate() {
+                samples.sort_unstable();
+                println!(
+                    "role-reference skill_bytes={size} arm={arm} action_bytes={} p50_ns={} p95_ns={} alloc={} requested_bytes={} ops=13056",
+                    if arm == 0 { a.len() } else { b.len() },
+                    samples[25],
+                    samples[48],
+                    counts[arm].0,
+                    counts[arm].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selected_role_snapshot_must_match_parent_reference() {
+        let root = Temp::new();
+        fs::create_dir(&root.0).unwrap();
+        let parent_path = root.0.join("parent.bin");
+        let mut r = Runtime::default();
+        let p = r.create(&parent_path).unwrap();
+        let turn = r.submit(p, 1, "review", |_, _| Ok(())).unwrap();
+        let action = r#"session.spawn: {"journal":"review","role":"Reviewer","prompt":"Check evidence","skill":"review","tools":true}"#;
+        let call = r
+            .receive(turn, 2, ProviderEvent::ToolRequest(action))
+            .unwrap()
+            .unwrap();
+        let (child, ct, receipt) = r
+            .spawn_child_with_role(
+                call,
+                3,
+                action,
+                &root.0,
+                |name| {
+                    assert_eq!(name, "review");
+                    Ok("selected instructions".into())
+                },
+                |_, brief, snapshot, tools| {
+                    assert_eq!(brief, "Role: Reviewer\nAssignment: Check evidence");
+                    assert_eq!(snapshot, Some("selected instructions"));
+                    assert!(tools);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        r.tool_result(call, 4, &receipt, |_, _| Ok(())).unwrap();
+        r.receive(ct, 5, ProviderEvent::Delta("real result"))
+            .unwrap();
+        r.receive(ct, 6, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        let mut scratch = String::new();
+        assert_eq!(
+            r.read_child(p, child, "review", &mut scratch).unwrap(),
+            Some(Kind::TurnCompleted)
+        );
+        assert_eq!(scratch, "real result");
+        let fake_path = root.0.join("fake.bin");
+        let mut fake = Journal::create(&fake_path).unwrap();
+        fake.append(Kind::Note, 1, &receipt).unwrap();
+        fake.append(
+            Kind::Note,
+            2,
+            "skill.snapshot: unrelated\nwrong instructions",
+        )
+        .unwrap();
+        fake.append(
+            Kind::TurnStarted,
+            3,
+            "Role: Reviewer\nAssignment: Check evidence",
+        )
+        .unwrap();
+        fake.append(Kind::TextDelta, 4, "fake result").unwrap();
+        fake.append(Kind::TurnCompleted, 5, "").unwrap();
+        drop(fake);
+        let fake = r.open(&fake_path).unwrap();
+        assert!(r.read_child(p, fake, "review", &mut scratch).is_err());
+        assert!(scratch.is_empty());
+        r.close(fake).unwrap();
+        r.close(child).unwrap();
+        r.receive(turn, 7, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        r.close(p).unwrap();
+        fs::remove_dir_all(&root.0).unwrap();
     }
 
     #[test]
