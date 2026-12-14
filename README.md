@@ -20,6 +20,10 @@ Production offline verification: 35 TUI/bin tests and 3 CLI tests passed; explic
 
 See [WORKFLOWS.md](WORKFLOWS.md) for current limits: 32 outstanding jobs, four active child transports, 80 parent tool rounds, 256 KiB continuation cap. Queued and approval-paused jobs do not own an active HTTP agent. A workflow-local explicit `A` grant covers internal spawn/read and selected Skills; arbitrary MCP/history reads remain individual approvals. Native Unicode approval projection and bounded short strong Markdown spans replace the previous escaped-role screen. Offline synthetic queue A/B: peak workers 32/4, process median peak RSS 3588096/3096576 B, elapsed 196300/289244 us; tradeoff in favor of bounded resources. 298 production-feature tests pass, actual provider/tool resource qualification remains open. Missing local MCP is diagnosed explicitly; no built-in project filesystem tools yet.
 
+### Read-only operation inspector
+
+Ctrl+T in the live TUI opens a recent-operation list (up to 80 records), rather than changing the whole conversation to the legacy raw Journal projection. Enter opens selected action/result fields with native Unicode, Esc returns; large payloads are explicit 16 KiB previews. No persistent index, tool dispatch, or changes to the Journal. Recorded result is not proof of success. Raw CLI projection is unchanged. Offline production checks: 38 binary + 3 CLI tests passed; the new 84-operation fixture verifies bounded list, status, Cyrillic fields and unchanged Journal. Strict Clippy passed. Matched CLI auth-list A/B, 51 pairs, p50 111.148/111.228 ms, p95 120.316/121.552 ms (process/launcher overhead, not native startup). Binary 2576688/2593216 B (+0.64%). Raw evidence target/gen186-inspector/. Physical PTY interaction remains unqualified.
+
 ## Product completion — current TODO
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).

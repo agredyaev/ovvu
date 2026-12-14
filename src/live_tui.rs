@@ -909,7 +909,6 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
 // Display the complete action, scope and destination in ordered pages.
 // Escape non-ASCII/control characters reversibly; approve only on the final
 // page. A pasted or Enter key cannot authorize an operation.
-#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
 fn approval_text(s: &str) -> String {
     // Preserve visible native Unicode. Escape invisible characters and
     // literal backslashes so the projection cannot hide extra content.
@@ -924,7 +923,6 @@ fn approval_text(s: &str) -> String {
     out
 }
 
-#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
 fn approval_lines<'a>(text: &'a str, room: usize, style: Style, out: &mut Vec<(&'a str, Style)>) {
     let mut start = 0;
     let mut used = 0;
@@ -941,7 +939,6 @@ fn approval_lines<'a>(text: &'a str, room: usize, style: Style, out: &mut Vec<(&
     out.push((&text[start..], style));
 }
 
-#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
 fn approval_action(action: &str) -> Vec<(String, String)> {
     // Display parsed role fields rather than a JSON string full of quotes.
     // The original immutable action, not the presentation, is admitted.
@@ -1324,6 +1321,228 @@ enum Pick {
     Quit,
 }
 
+// An on-demand, bounded view of the existing Journal. Nothing is indexed
+// or allocated during ordinary conversation rendering.
+const RECENT_OPERATIONS: usize = 80;
+struct Operation {
+    sequence: u64,
+    label: String,
+    status: &'static str,
+}
+
+fn recent_operations(
+    runtime: &mut Runtime,
+    session: SessionId,
+) -> io::Result<std::collections::VecDeque<Operation>> {
+    let mut rows = std::collections::VecDeque::<Operation>::new();
+    runtime.visit(session, |event| {
+        match event.kind {
+            Kind::ToolRequested => {
+                if rows.len() == RECENT_OPERATIONS {
+                    rows.pop_front();
+                }
+                let name = event.text.split_once(": ").map_or("", |(name, _)| name);
+                let name = if !name.is_empty()
+                    && name.len() <= 48
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    name
+                } else {
+                    "Tool"
+                };
+                let label = match ovvu::runtime::spawn_request(event.text) {
+                    Ok(spec) => format!("Agent {}", spec.journal),
+                    Err(_) => name.to_owned(),
+                };
+                rows.push_back(Operation {
+                    sequence: event.sequence,
+                    label,
+                    status: "Requested",
+                });
+            }
+            Kind::ToolApproved => {
+                if let Some(row) = rows.back_mut() {
+                    row.status = "Approved";
+                }
+            }
+            Kind::ToolDenied => {
+                if let Some(row) = rows.back_mut() {
+                    row.status = "Denied";
+                }
+            }
+            Kind::ToolResult => {
+                if let Some(row) = rows.back_mut() {
+                    row.status = "Result recorded";
+                }
+            }
+            Kind::TurnAbandoned | Kind::TurnFailed | Kind::TurnCancelled | Kind::TurnCompleted => {
+                if let Some(row) = rows.back_mut()
+                    && matches!(row.status, "Requested" | "Approved")
+                {
+                    row.status = "Unresolved";
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+fn operation_preview(text: &str) -> String {
+    const LIMIT: usize = 16 * 1024;
+    if text.len() <= LIMIT {
+        return text.to_owned();
+    }
+    let mut end = LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[Preview truncated; full record in Journal]",
+        &text[..end]
+    )
+}
+
+fn operation_fields(
+    runtime: &mut Runtime,
+    session: SessionId,
+    op: &Operation,
+) -> io::Result<Vec<(String, String)>> {
+    let mut fields = vec![("Status".into(), op.status.into())];
+    let mut selected = false;
+    runtime.visit(session, |event| {
+        if event.kind == Kind::ToolRequested {
+            selected = event.sequence == op.sequence;
+            if selected {
+                if event.text.len() <= 16 * 1024 {
+                    fields.extend(approval_action(event.text));
+                } else {
+                    fields.push(("Action preview".into(), operation_preview(event.text)));
+                }
+            }
+        } else if selected && event.kind == Kind::ToolResult {
+            fields.push(("Recorded result".into(), operation_preview(event.text)));
+            selected = false;
+        } else if selected
+            && matches!(
+                event.kind,
+                Kind::ToolDenied
+                    | Kind::TurnAbandoned
+                    | Kind::TurnFailed
+                    | Kind::TurnCancelled
+                    | Kind::TurnCompleted
+            )
+        {
+            selected = false;
+        }
+        Ok(())
+    })?;
+    Ok(fields)
+}
+
+fn inspect_operation(
+    screen: &mut Screen,
+    out: &mut impl Write,
+    scratch: &mut String,
+    fields: &[(String, String)],
+) -> io::Result<Pick> {
+    let (w, h) = screen.size();
+    let pad = composer::padding(w);
+    let room = w.saturating_sub(2 * pad);
+    if room < 8 || h < 5 {
+        return Ok(Pick::Back);
+    }
+    let values = fields
+        .iter()
+        .map(|(_, value)| value.split('\n').map(approval_text).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    for ((label, _), value) in fields.iter().zip(&values) {
+        approval_lines(label, room, Style::Muted, &mut lines);
+        for part in value {
+            approval_lines(part, room, Style::Normal, &mut lines);
+        }
+    }
+    let per_page = h - 3;
+    let pages = lines.len().div_ceil(per_page);
+    let mut page = 0;
+    loop {
+        screen.clear();
+        screen.paint(0, pad, "Operation details (read only)", Style::Heading);
+        screen.paint(1, pad, &format!("{}/{}", page + 1, pages), Style::Muted);
+        for (i, (line, style)) in lines
+            .iter()
+            .skip(page * per_page)
+            .take(per_page)
+            .enumerate()
+        {
+            screen.paint_exact(i + 2, pad, line, *style)?;
+        }
+        editor_footer(screen, "PgUp/PgDn pages / Esc back", Style::Muted);
+        screen.draw(out)?;
+        if !terminal::Terminal::wait_idle((w, h), None)? {
+            return Ok(Pick::Back);
+        }
+        match keys::read_with(&mut terminal::Terminal::read_byte, scratch)? {
+            None | Some(Key::Quit) => return Ok(Pick::Quit),
+            Some(Key::Cancel | Key::Details) => return Ok(Pick::Back),
+            Some(Key::PageDown | Key::Down) if page + 1 < pages => page += 1,
+            Some(Key::PageUp | Key::Up) if page > 0 => page -= 1,
+            _ if terminal::Terminal::size()? != (w, h) => return Ok(Pick::Back),
+            _ => {}
+        }
+    }
+}
+
+fn inspect_operations(
+    runtime: &mut Runtime,
+    session: SessionId,
+    screen: &mut Screen,
+    out: &mut impl Write,
+    scratch: &mut String,
+) -> io::Result<Pick> {
+    let rows = recent_operations(runtime, session)?;
+    if rows.is_empty() {
+        return Ok(Pick::Select(0));
+    }
+    let labels = rows
+        .iter()
+        .rev()
+        .map(|row| format!("{}  -  {}", row.label, row.status))
+        .collect::<Vec<_>>();
+    let mut selected = 0;
+    loop {
+        screen.clear();
+        match pick(
+            screen,
+            out,
+            scratch,
+            "Recent operations (read only)",
+            (labels.len(), |i| labels[i].as_str()),
+            selected,
+            Key::Details,
+        )? {
+            Pick::Select(i) => {
+                selected = i;
+                let fields = operation_fields(runtime, session, &rows[rows.len() - 1 - i])?;
+                if matches!(
+                    inspect_operation(screen, out, scratch, &fields)?,
+                    Pick::Quit
+                ) {
+                    return Ok(Pick::Quit);
+                }
+                if terminal::Terminal::size()? != screen.size() {
+                    return Ok(Pick::Back);
+                }
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
 fn pick<'a>(
     screen: &mut Screen,
     out: &mut impl Write,
@@ -1613,14 +1832,22 @@ fn run_inner<C: TextConnection>(
             Key::Idle | Key::Ignore if !resized => continue,
             Key::Idle | Key::Ignore => {}
             Key::Details => {
-                view.shell.detail = if view.shell.detail == Detail::Compact {
-                    Detail::Full
-                } else {
-                    Detail::Compact
-                };
-                view.cursor = Default::default();
-                view.history = 0;
-                view.replay(&mut runtime, session)?;
+                match inspect_operations(
+                    &mut runtime,
+                    session,
+                    &mut view.screen,
+                    &mut out,
+                    &mut scratch,
+                )? {
+                    Pick::Quit => break,
+                    Pick::Select(_) => notice = Some("No recorded tool operations"),
+                    Pick::Back => {
+                        view.screen.invalidate();
+                        if !view.resize(&mut runtime, session, terminal::Terminal::size()?)? {
+                            view.replay(&mut runtime, session)?;
+                        }
+                    }
+                }
             }
             k @ (Key::PageUp | Key::PageDown | Key::WheelUp | Key::WheelDown | Key::Latest) => {
                 if !view.scroll(&mut runtime, session, k)? && !resized {
@@ -1651,7 +1878,7 @@ fn run_inner<C: TextConnection>(
                     } else {
                         "Wheel/PgUp/PgDn history / Ctrl+End latest"
                     },
-                    "Ctrl+J newline / Ctrl+T details / Esc stop / Ctrl+Q quit",
+                    "Ctrl+J newline / Ctrl+T operations / Esc stop / Ctrl+Q quit",
                 ]
                 .iter()
                 .enumerate()
@@ -2552,6 +2779,85 @@ mod tests {
                 rows[25], rows[48], sizes[arm]
             );
         }
+    }
+
+    #[test]
+    fn operation_inspector_is_bounded_and_read_only() {
+        let tmp = Temp::new();
+        let (mut r, id, mut v) = setup(&tmp.0);
+        let turn = r.submit(id, 1, "Русский вопрос", |_, _| Ok(())).unwrap();
+        for n in 0..84 {
+            let action = if n == 83 {
+                r#"session.spawn: {"journal":"review","role":"Аналитик","prompt":"Проверь код","skill":"","tools":true}"#.into()
+            } else {
+                format!("mcp_tools_list: {{\"fixture\":{n}}}")
+            };
+            let call = r
+                .receive(turn, 2, ProviderEvent::ToolRequest(&action))
+                .unwrap()
+                .unwrap();
+            if n == 82 {
+                r.deny_tool(call, 3, |_| Ok(())).unwrap();
+            } else {
+                r.approve_tool(call, 3, &action, |_, _| Ok(())).unwrap();
+                r.tool_result(
+                    call,
+                    4,
+                    if n == 83 {
+                        "Результат проверки"
+                    } else {
+                        "fixture"
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            }
+        }
+        r.receive(
+            turn,
+            5,
+            ProviderEvent::Terminal(ovvu::runtime::Outcome::Completed),
+        )
+        .unwrap();
+        let before = fs::read(&tmp.0).unwrap();
+        let rows = recent_operations(&mut r, id).unwrap();
+        assert_eq!(rows.len(), 80);
+        let op = rows.back().unwrap();
+        assert_eq!(op.label, "Agent review");
+        assert_eq!(op.status, "Result recorded");
+        assert_eq!(rows[78].status, "Denied");
+        let fields = operation_fields(&mut r, id, op).unwrap();
+        assert!(
+            fields
+                .iter()
+                .any(|(label, value)| label == "Role" && value == "Аналитик")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(label, value)| label == "Assignment" && value == "Проверь код")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(label, value)| label == "Recorded result" && value == "Результат проверки")
+        );
+        assert!(!fields.iter().any(|(_, value)| value == "fixture"));
+        assert_eq!(fs::read(&tmp.0).unwrap(), before);
+        v.replay(&mut r, id).unwrap();
+        assert!(v.shell.detail == Detail::Compact);
+        let mut out = Vec::new();
+        v.draw(Phase::Idle, None, &mut out).unwrap();
+        assert!(!String::from_utf8_lossy(&out).contains("\\u{"));
+        assert_eq!(
+            operation_preview(&"Я".repeat(9000)).chars().next(),
+            Some('Я')
+        );
+        assert!(
+            operation_preview(&"Я".repeat(9000))
+                .ends_with("[Preview truncated; full record in Journal]")
+        );
+        r.close(id).unwrap();
     }
 
     #[test]
