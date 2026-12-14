@@ -217,12 +217,12 @@ impl Terminal {
         Self::read_with_initial(wait, 100)
     }
 
-    #[cfg(feature = "chatgpt-plan")]
+    #[cfg(any(not(feature = "fixtures"), feature = "chatgpt-plan"))]
     pub fn read_stream_byte(wait: Wait) -> io::Result<Byte> {
         Self::read_with_initial(wait, 10)
     }
 
-    #[cfg(feature = "chatgpt-plan")]
+    #[cfg(any(not(feature = "fixtures"), feature = "chatgpt-plan"))]
     pub fn read_ready_stream_byte(wait: Wait) -> io::Result<Byte> {
         Self::read_with_initial(wait, 0)
     }

@@ -2,6 +2,8 @@
 mod delegation;
 mod keys;
 #[cfg(any(not(feature = "fixtures"), all(unix, feature = "chatgpt-plan")))]
+mod live_provider;
+#[cfg(any(not(feature = "fixtures"), all(unix, feature = "chatgpt-plan")))]
 mod live_tui;
 #[cfg(feature = "fixtures")]
 mod mock_run;
@@ -28,7 +30,7 @@ use std::{
 
 #[cfg(any(feature = "fixtures", all(test, unix, feature = "chatgpt-plan")))]
 use ovvu::runtime::Outcome;
-#[cfg(any(feature = "fixtures", all(unix, feature = "chatgpt-plan")))]
+#[cfg(feature = "fixtures")]
 use ovvu::runtime::ProviderEvent;
 #[cfg(feature = "fixtures")]
 use ovvu::{
@@ -2645,7 +2647,11 @@ fn run() -> io::Result<()> {
                 Some("--open") if args.next().is_none() => true,
                 _ => return Err(usage()),
             };
-            live_tui::run(path, Some((Path::new(&profile), &model)), reopen)?;
+            live_tui::run::<live_provider::SelectedConnection>(
+                path,
+                Some((Path::new(&profile), &model)),
+                reopen,
+            )?;
         }
         "init" if args.next().is_none() => {
             Journal::create(path)?;
@@ -2683,7 +2689,7 @@ fn run() -> io::Result<()> {
             if args.next().is_some() {
                 return Err(usage());
             }
-            live_tui::run(path, None, reopen)?;
+            live_tui::run::<live_provider::SelectedConnection>(path, None, reopen)?;
         }
         #[cfg(feature = "fixtures")]
         "tui" | "tui-fixture" => {

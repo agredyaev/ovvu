@@ -1,20 +1,24 @@
-//! Explicit single-session live ChatGPT text TUI. The core owns the journal;
+//! Explicit single-session live text TUI. The core owns the journal;
 //! the scoped transport worker owns one request and cannot mutate UI or core.
 //! No tools, implicit history import, fallback, detached inference or retries.
+use super::live_provider::TextConnection;
+#[cfg(unix)]
+use super::live_provider::TextRequest;
 use super::*;
 use keys::Key;
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use ovvu::chatgpt_plan::Role;
-#[cfg(all(unix, feature = "chatgpt-plan"))]
-use ovvu::chatgpt_plan::live::Connection;
-#[cfg(all(unix, feature = "chatgpt-plan"))]
-use ovvu::{journal::MAX_DELTA_BATCH, runtime::TurnId};
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
+use ovvu::{
+    journal::MAX_DELTA_BATCH,
+    runtime::{ProviderEvent, TurnId},
+};
+#[cfg(unix)]
 use std::sync::mpsc::{self, TryRecvError};
 
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
 const BATCH_WAIT_MS: u64 = 2;
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
 const BATCH_SIZE: usize = MAX_DELTA_BATCH;
 
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
@@ -22,7 +26,7 @@ std::thread_local! {
     static COMMIT_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
 fn stamp() -> io::Result<u64> {
     u64::try_from(
         SystemTime::now()
@@ -393,7 +397,7 @@ impl View {
         }
         Ok(true)
     }
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    #[cfg(unix)]
     fn event(&mut self, kind: Kind, text: &str) {
         // Historical rows are anchored to their absolute logical row, not
         // their distance from a growing tail. Commits continue independently.
@@ -490,12 +494,12 @@ impl View {
 
 // Keep short UTF-8 fragments in the existing one-slot handoff. No
 // returned-buffer queue, retained pool, or change to durable frame boundaries.
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
 enum Delta {
     Inline { len: u8, bytes: [u8; 22] },
     Heap(Box<str>),
 }
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
 impl Delta {
     const EMPTY: Self = Self::Inline {
         len: 0,
@@ -528,7 +532,7 @@ impl Delta {
     }
 }
 
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
 enum Receipt {
     #[cfg(test)]
     Legacy,
@@ -537,7 +541,7 @@ enum Receipt {
 
 // One scoped worker and one bounded handoff. No detached work. The UI
 // alone commits deltas, and never claims cancellation from dropping a stream.
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(unix)]
 fn drive<const BATCH: usize, const WAIT_MS: u64>(
     runtime: &mut Runtime,
     (session, turn): (SessionId, TurnId),
@@ -776,22 +780,87 @@ fn pick(
     }
 }
 
-pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -> io::Result<()> {
-    let (w, h) = terminal::Terminal::size()?;
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
-    let mut connection: Option<Connection> = None;
-    #[cfg(not(all(unix, feature = "chatgpt-plan")))]
-    if selection.is_some() {
-        return Err(io::Error::other("ChatGPT provider is not compiled in"));
+// Cold connection acquisition is independent of request admission; a failed
+// open leaves both the selected model and the optional owner unchanged.
+#[cfg(unix)]
+fn ensure_connection<'a, C: TextConnection>(
+    connection: &'a mut Option<C>,
+    profile: &Path,
+    view: &mut View,
+) -> io::Result<&'a mut C> {
+    if connection.is_none() {
+        let c = C::open(profile, view.model.as_deref().expect("selected model"))?;
+        view.model = Some(c.model());
+        *connection = Some(c);
     }
-    if selection.is_some_and(|(_, model)| !ovvu::chatgpt_plan::valid_model_id(model)) {
+    Ok(connection.as_mut().expect("opened connection"))
+}
+
+#[cfg(unix)]
+fn choose_connection<C: TextConnection>(
+    connection: &mut Option<C>,
+    profile: &Path,
+    model: &str,
+    choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+) -> io::Result<()> {
+    if let Some(c) = connection.as_mut() {
+        c.choose_model(choose)
+    } else {
+        C::open_picker(profile, model, choose).map(|c| {
+            *connection = Some(c);
+        })
+    }
+}
+
+// Called only for a selected provider, nonblank draft and idle session.
+// Provider preparation cannot submit inference. Preserve the existing
+// ordering: prepare scoped history -> replay pinned view -> durable submit
+// -> project -> clear draft; only the caller may launch the scoped worker.
+#[cfg(unix)]
+fn prepare_admitted<'a, C: TextConnection>(
+    connection: &'a mut C,
+    runtime: &mut Runtime,
+    session: SessionId,
+    view: &mut View,
+    timestamp: impl FnOnce() -> io::Result<u64>,
+) -> io::Result<Option<(TurnId, C::Prepared<'a>)>> {
+    let request = match connection.prepare(view.editor.text(), view.effort, |visitor| {
+        runtime.visit(session, visitor)
+    }) {
+        Ok(request) => request,
+        Err(_) => return Ok(None),
+    };
+    if view.history != 0 {
+        view.history = 0;
+        view.replay(runtime, session)?;
+    }
+    let turn = runtime.submit(session, timestamp()?, view.editor.text(), |_, _| Ok(()))?;
+    let region = conversation_region(&view.screen, view.shell.detail);
+    view.transcript.push_offset(
+        &mut view.screen,
+        region,
+        Kind::TurnStarted,
+        view.editor.text(),
+        view.shell.detail,
+    );
+    view.editor.clear();
+    Ok(Some((turn, request)))
+}
+
+pub(super) fn run<C: TextConnection>(
+    path: &Path,
+    selection: Option<(&Path, &str)>,
+    reopen: bool,
+) -> io::Result<()> {
+    let (w, h) = terminal::Terminal::size()?;
+    #[cfg(unix)]
+    let mut connection: Option<C> = None;
+    if selection.is_some_and(|(_, model)| !C::valid_model(model)) {
         return Err(io::Error::other("invalid model identifier"));
     }
     let model = selection.map(|(_, model)| model.into());
     if selection.is_some() {
-        eprintln!(
-            "Using ChatGPT plan. Completed turns from the selected journal are sent with each prompt. Manage usage: https://chatgpt.com/settings/usage"
-        );
+        eprintln!("{}", C::NOTICE);
     }
     let _terminal = terminal::Terminal::enter()?;
     let mut runtime = Runtime::default();
@@ -816,7 +885,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
         view.replay(&mut runtime, session)?;
         session
     };
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    #[cfg(unix)]
     if reopen && runtime.phase(session)? != Phase::Idle {
         connection.take();
     }
@@ -891,7 +960,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
-            #[cfg(all(unix, feature = "chatgpt-plan"))]
+            #[cfg(unix)]
             Key::ModelPicker if selection.is_some() && phase == Phase::Idle => {
                 let (profile, _) = selection.expect("selected provider");
                 view.draw(phase, Some("Loading models..."), &mut out)?;
@@ -912,18 +981,12 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                         Ok(None)
                     }
                 };
-                let result = if let Some(c) = connection.as_mut() {
-                    c.choose_model(choose)
-                } else {
-                    Connection::open_picker(
-                        profile,
-                        view.model.as_deref().expect("selected model"),
-                        choose,
-                    )
-                    .map(|c| {
-                        connection = Some(c);
-                    })
-                };
+                let result = choose_connection(
+                    &mut connection,
+                    profile,
+                    view.model.as_deref().expect("selected model"),
+                    choose,
+                );
                 if quit {
                     break;
                 }
@@ -958,62 +1021,29 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
             Key::Enter if selection.is_none() => {
-                notice = Some("No provider selected; use tui-chatgpt");
+                notice = Some(super::live_provider::OFFLINE_HINT);
             }
-            #[cfg(all(unix, feature = "chatgpt-plan"))]
+            #[cfg(unix)]
             Key::Enter if phase == Phase::Idle && !view.editor.text().trim().is_empty() => {
                 let (profile, _) = selection.expect("selected provider");
-                if connection.is_none() {
-                    match Connection::open(profile, view.model.as_deref().expect("selected model"))
-                    {
-                        Ok(c) => {
-                            view.model = Some(c.model());
-                            connection = Some(c);
-                        }
-                        Err(_) => {
-                            view.draw(
-                                phase,
-                                Some("Cannot connect; check profile/model"),
-                                &mut out,
-                            )?;
-                            continue;
-                        }
+                let selected = match ensure_connection(&mut connection, profile, &mut view) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        view.draw(phase, Some("Cannot connect; check profile/model"), &mut out)?;
+                        continue;
                     }
-                }
-                let selected = connection.as_mut().expect("opened connection");
-                let prepared =
-                    selected.prepare_history_effort(view.editor.text(), view.effort, |visitor| {
-                        runtime.visit(session, visitor)
-                    });
-                match prepared {
-                    Err(_) => notice = Some("Cannot prepare request; check profile/budget"),
-                    Ok(request) => {
+                };
+                match prepare_admitted(selected, &mut runtime, session, &mut view, stamp)? {
+                    None => notice = Some("Cannot prepare request; check profile/budget"),
+                    Some((turn, request)) => {
                         let interrupt = request.interrupt();
-                        // The live projection is already current unless
-                        // the user is browsing a historical page.
-                        if view.history != 0 {
-                            view.history = 0;
-                            view.replay(&mut runtime, session)?;
-                        }
-                        // Durable submit precedes thread creation and network send.
-                        let turn =
-                            runtime.submit(session, stamp()?, view.editor.text(), |_, _| Ok(()))?;
-                        let region = conversation_region(&view.screen, view.shell.detail);
-                        view.transcript.push_offset(
-                            &mut view.screen,
-                            region,
-                            Kind::TurnStarted,
-                            view.editor.text(),
-                            view.shell.detail,
-                        );
-                        view.editor.clear();
                         if drive::<BATCH_SIZE, BATCH_WAIT_MS>(
                             &mut runtime,
                             (session, turn),
                             &mut view,
                             &mut out,
                             (
-                                move |emit| request.generate_usage(emit).map(Receipt::Measured),
+                                move |emit| request.generate(emit).map(Receipt::Measured),
                                 interrupt,
                             ),
                             |scratch, saturated| {
@@ -1071,7 +1101,7 @@ pub(super) fn run(path: &Path, selection: Option<(&Path, &str)>, reopen: bool) -
             _ => {}
         }
         let phase = runtime.phase(session)?;
-        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        #[cfg(unix)]
         if phase == Phase::Unresolved {
             // No further turn is admitted. Worker has joined, so release the
             // scoped Agent, token and profile lock; keep the local journal/UI.
@@ -1130,6 +1160,441 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1));
         Ok(Some(Key::Idle))
     }
+    // An independent prompt-only fixture exercises the production admission
+    // boundary without credentials, network, or a ChatGPT-specific request.
+    // RESPONSES is used only for the matched old/new wire-codec experiment.
+    struct AdmissionFixture<const RESPONSES: bool> {
+        model: std::sync::Arc<str>,
+        reject: bool,
+        lose: bool,
+        prepared: usize,
+        sent: usize,
+        visited: u64,
+    }
+
+    struct FixtureRequest<'a, const RESPONSES: bool> {
+        owner: &'a mut AdmissionFixture<RESPONSES>,
+        wire: Vec<u8>,
+    }
+
+    impl<'a, const RESPONSES: bool> TextRequest for FixtureRequest<'a, RESPONSES> {
+        fn interrupt(&self) -> impl FnMut() + use<'a, RESPONSES> {
+            || {}
+        }
+
+        fn generate(
+            self,
+            emit: &mut dyn FnMut(&str) -> io::Result<()>,
+        ) -> io::Result<Option<ovvu::runtime::Usage>> {
+            self.owner.sent += 1;
+            emit("offline answer Ж")?;
+            if self.owner.lose {
+                return Err(io::Error::other("fixture lost"));
+            }
+            Ok(Some(ovvu::runtime::Usage {
+                input_tokens: 17,
+                output_tokens: 4,
+            }))
+        }
+    }
+
+    impl<const RESPONSES: bool> TextConnection for AdmissionFixture<RESPONSES> {
+        const NOTICE: &'static str = "offline fixture";
+        fn valid_model(model: &str) -> bool {
+            matches!(model, "fixture-a" | "fixture-b")
+        }
+        type Prepared<'a> = FixtureRequest<'a, RESPONSES>;
+        fn open(profile: &Path, model: &str) -> io::Result<Self> {
+            if profile == Path::new("fail") || !Self::valid_model(model) {
+                return Err(io::Error::other("fixture open rejected"));
+            }
+            Ok(Self {
+                model: model.into(),
+                reject: false,
+                lose: false,
+                prepared: 0,
+                sent: 0,
+                visited: 0,
+            })
+        }
+        fn open_picker(
+            profile: &Path,
+            model: &str,
+            choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+        ) -> io::Result<Self> {
+            let mut c = Self::open(profile, model)?;
+            c.choose_model(choose)?;
+            Ok(c)
+        }
+        fn choose_model(
+            &mut self,
+            choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+        ) -> io::Result<()> {
+            let choices: [std::sync::Arc<str>; 2] = ["fixture-a".into(), "fixture-b".into()];
+            let current = usize::from(self.model.as_ref() == "fixture-b");
+            if let Some(i) = choose(&choices, current)? {
+                self.model = choices
+                    .get(i)
+                    .ok_or_else(|| io::Error::other("fixture choice rejected"))?
+                    .clone();
+            }
+            Ok(())
+        }
+        fn model(&self) -> std::sync::Arc<str> {
+            self.model.clone()
+        }
+        fn prepare<'a>(
+            &'a mut self,
+            prompt: &str,
+            effort: ovvu::runtime::Effort,
+            mut visit: impl FnMut(
+                &mut dyn FnMut(journal::Event<'_>) -> io::Result<()>,
+            ) -> io::Result<u64>,
+        ) -> io::Result<Self::Prepared<'a>> {
+            self.prepared += 1;
+            if self.reject {
+                return Err(io::Error::other("fixture preparation rejected"));
+            }
+            let mut wire = Vec::new();
+            if RESPONSES {
+                ovvu::chatgpt_plan::encode_history_effort(
+                    &self.model,
+                    prompt,
+                    effort,
+                    &mut wire,
+                    visit,
+                )?;
+            } else {
+                // Validate the selected local history, but this fixture sends
+                // only the explicit prompt. Do not invent a remote protocol.
+                self.visited = visit(&mut |event| {
+                    assert!(!event.text.contains("other-session-private"));
+                    Ok(())
+                })?;
+                wire.extend_from_slice(prompt.as_bytes());
+            }
+            Ok(FixtureRequest { owner: self, wire })
+        }
+    }
+
+    #[test]
+    fn common_admission_independent_adapter_and_rejections() {
+        let tmp = Temp::new();
+        let other = Temp::new();
+        let (mut runtime, session, mut view) = setup(&tmp.0);
+        let other_id = runtime.create(&other.0).unwrap();
+        let other_turn = runtime
+            .submit(other_id, 1, "other-session-private", |_, _| Ok(()))
+            .unwrap();
+        runtime
+            .receive(other_turn, 2, ProviderEvent::Terminal(Outcome::Completed))
+            .unwrap();
+        view.model = Some("fixture-a".into());
+        view.editor.insert("prompt русский").unwrap();
+        let before = fs::read(&tmp.0).unwrap();
+        let mut connection: Option<AdmissionFixture<false>> = None;
+        assert!(ensure_connection(&mut connection, Path::new("fail"), &mut view).is_err());
+        assert!(connection.is_none());
+        assert_eq!(view.model.as_deref(), Some("fixture-a"));
+        assert!(
+            choose_connection(&mut connection, Path::new("ok"), "fixture-a", |_, _| Ok(
+                Some(99)
+            ))
+            .is_err()
+        );
+        assert!(connection.is_none());
+        choose_connection(
+            &mut connection,
+            Path::new("ok"),
+            "fixture-a",
+            |_, current| {
+                assert_eq!(current, 0);
+                Ok(Some(1))
+            },
+        )
+        .unwrap();
+        let c = ensure_connection(&mut connection, Path::new("fail"), &mut view).unwrap();
+        assert_eq!(c.model.as_ref(), "fixture-b"); // warm owner reused, no open
+        c.reject = true;
+        assert!(
+            prepare_admitted(c, &mut runtime, session, &mut view, || panic!("no commit"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read(&tmp.0).unwrap(), before);
+        assert_eq!(view.editor.text(), "prompt русский");
+        assert_eq!(runtime.phase(session).unwrap(), Phase::Idle);
+        c.reject = false;
+        assert!(
+            prepare_admitted(c, &mut runtime, session, &mut view, || Err(
+                io::Error::other("clock")
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&tmp.0).unwrap(), before);
+        assert_eq!(view.editor.text(), "prompt русский");
+        assert_eq!(c.sent, 0);
+        let (turn, request) = prepare_admitted(c, &mut runtime, session, &mut view, || Ok(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(runtime.phase(session).unwrap(), Phase::Running);
+        assert_eq!(request.wire, "prompt русский".as_bytes());
+        assert!(view.editor.text().is_empty());
+        assert!(
+            fs::read(&tmp.0)
+                .unwrap()
+                .windows("prompt русский".len())
+                .any(|x| x == "prompt русский".as_bytes())
+        );
+        let mut ansi = Vec::new();
+        let interrupt = request.interrupt();
+        drive::<BATCH_SIZE, BATCH_WAIT_MS>(
+            &mut runtime,
+            (session, turn),
+            &mut view,
+            &mut ansi,
+            (
+                move |emit| request.generate(emit).map(Receipt::Measured),
+                interrupt,
+            ),
+            idle,
+            || Ok((100, 24)),
+        )
+        .unwrap();
+        assert_eq!(runtime.phase(session).unwrap(), Phase::Idle);
+        assert_eq!(c.sent, 1);
+        assert_eq!(c.visited, 0);
+        let mut terminal = None;
+        runtime
+            .visit(session, |event| {
+                if event.kind == Kind::TurnCompleted {
+                    terminal = journal::TurnStats::decode(event.text)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(terminal.unwrap().tokens, Some((17, 4)));
+        c.lose = true;
+        view.editor.insert("second prompt").unwrap();
+        let (turn, request) = prepare_admitted(c, &mut runtime, session, &mut view, || Ok(4))
+            .unwrap()
+            .unwrap();
+        assert!(request.owner.visited >= 3);
+        let interrupt = request.interrupt();
+        drive::<BATCH_SIZE, BATCH_WAIT_MS>(
+            &mut runtime,
+            (session, turn),
+            &mut view,
+            &mut ansi,
+            (
+                move |emit| request.generate(emit).map(Receipt::Measured),
+                interrupt,
+            ),
+            idle,
+            || Ok((100, 24)),
+        )
+        .unwrap();
+        assert_eq!(runtime.phase(session).unwrap(), Phase::Unresolved);
+        assert_eq!(c.sent, 2);
+        runtime.close(session).unwrap();
+        runtime.close(other_id).unwrap();
+    }
+
+    // Exact frozen ordering from the old inline Enter arm. Both benchmark
+    // branches use the same real Responses history encoder via the fixture.
+    fn admission_reference<'a>(
+        c: &'a mut AdmissionFixture<true>,
+        r: &mut Runtime,
+        s: SessionId,
+        v: &mut View,
+        ts: u64,
+    ) -> (TurnId, FixtureRequest<'a, true>) {
+        let request = c
+            .prepare(v.editor.text(), v.effort, |visitor| r.visit(s, visitor))
+            .unwrap();
+        let _ = std::hint::black_box(request.interrupt());
+        if v.history != 0 {
+            v.history = 0;
+            v.replay(r, s).unwrap();
+        }
+        let turn = r.submit(s, ts, v.editor.text(), |_, _| Ok(())).unwrap();
+        let region = conversation_region(&v.screen, v.shell.detail);
+        v.transcript.push_offset(
+            &mut v.screen,
+            region,
+            Kind::TurnStarted,
+            v.editor.text(),
+            v.shell.detail,
+        );
+        v.editor.clear();
+        (turn, request)
+    }
+
+    fn admission_seed(path: &Path, case: usize) {
+        let mut r = Runtime::default();
+        let s = r.create(path).unwrap();
+        let (n, text) = match case {
+            0 => (0, String::new()),
+            1 => (4, "short answer".into()),
+            2 => (24, "ordinary English response.\n".repeat(300)),
+            3 => (24, "ответ русский café —.\n".repeat(300)),
+            _ => (16, "\\ \" x \n".repeat(400)),
+        };
+        for i in 0..n {
+            let turn = r
+                .submit(s, i * 4, "previous prompt", |_, _| Ok(()))
+                .unwrap();
+            r.receive(turn, i * 4 + 1, ProviderEvent::Delta(&text))
+                .unwrap();
+            r.receive(
+                turn,
+                i * 4 + 2,
+                ProviderEvent::Terminal(if case == 4 && i % 4 == 0 {
+                    Outcome::Failed
+                } else {
+                    Outcome::Completed
+                }),
+            )
+            .unwrap();
+        }
+        r.close(s).unwrap();
+    }
+
+    type AdmissionEvidence = (Vec<Vec<u8>>, Vec<u8>, Vec<u8>);
+    fn admission_arm<const COMMON: bool>(
+        seed: &Path,
+        case: usize,
+        n: usize,
+    ) -> (u128, u64, AdmissionEvidence) {
+        let tmp = Temp::new();
+        fs::copy(seed, &tmp.0).unwrap();
+        let (mut r, s, mut v) = navigation_view(&tmp.0, Detail::Compact, (120, 40));
+        v.shell.path(s, Path::new("admission-fixture.bin"));
+        v.model = Some("fixture-a".into());
+        v.effort = ovvu::runtime::Effort::High;
+        v.replay(&mut r, s).unwrap();
+        let mut connection: Option<AdmissionFixture<true>> = None;
+        let mut ansi = Vec::with_capacity(256 * 1024);
+        let mut requests = Vec::with_capacity(n);
+        let mut wall = 0;
+        let mut cpu = 0;
+        fn cpu_ns() -> u64 {
+            let mut r = std::mem::MaybeUninit::<libc::rusage>::uninit();
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_SELF, r.as_mut_ptr()) },
+                0
+            );
+            let r = unsafe { r.assume_init() };
+            let ns = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1000;
+            ns(r.ru_utime) + ns(r.ru_stime)
+        }
+        for i in 0..n {
+            v.editor.insert("new draft русский").unwrap();
+            if case >= 2 {
+                v.scroll(&mut r, s, Key::PageUp).unwrap();
+                assert_ne!(v.history, 0);
+            }
+            v.draw(Phase::Idle, None, &mut ansi).unwrap();
+            let ts = 1000 + i as u64 * 4;
+            let c0 = cpu_ns();
+            let t0 = std::time::Instant::now();
+            let (turn, request) = if COMMON {
+                let c = ensure_connection(&mut connection, Path::new("ok"), &mut v).unwrap();
+                let (turn, request) = prepare_admitted(c, &mut r, s, &mut v, || Ok(ts))
+                    .unwrap()
+                    .unwrap();
+                let _ = std::hint::black_box(request.interrupt());
+                (turn, request)
+            } else {
+                if connection.is_none() {
+                    let c = AdmissionFixture::<true>::open(
+                        Path::new("ok"),
+                        v.model.as_deref().unwrap(),
+                    )
+                    .unwrap();
+                    v.model = Some(c.model());
+                    connection = Some(c);
+                }
+                admission_reference(connection.as_mut().unwrap(), &mut r, s, &mut v, ts)
+            };
+            v.draw(Phase::Running, None, &mut ansi).unwrap();
+            wall += t0.elapsed().as_nanos();
+            cpu += cpu_ns() - c0;
+            assert_eq!(v.history, 0);
+            assert!(v.editor.text().is_empty());
+            requests.push(request.wire);
+            assert_eq!(r.phase(s).unwrap(), Phase::Running);
+            r.receive(turn, ts + 1, ProviderEvent::Delta("fixture response"))
+                .unwrap();
+            v.event(Kind::TextDelta, "fixture response");
+            r.complete_with_stats_projected(
+                turn,
+                ts + 2,
+                journal::TurnStats {
+                    elapsed_ms: 1320,
+                    tokens: Some((17, 4)),
+                },
+                |text| v.event(Kind::TurnCompleted, text),
+            )
+            .unwrap();
+            v.draw(Phase::Idle, None, &mut ansi).unwrap();
+        }
+        assert_eq!(connection.unwrap().sent, 0);
+        r.close(s).unwrap();
+        (wall, cpu, (requests, fs::read(&tmp.0).unwrap(), ansi))
+    }
+
+    fn assert_admission_evidence(a: &AdmissionEvidence, b: &AdmissionEvidence) {
+        assert!(a.0 == b.0, "wire request mismatch");
+        assert!(a.1 == b.1, "journal mismatch");
+        assert!(
+            a.2 == b.2,
+            "ANSI mismatch at {:?}, lengths {} {}",
+            a.2.iter().zip(&b.2).position(|(x, y)| x != y),
+            a.2.len(),
+            b.2.len()
+        );
+    }
+
+    #[test]
+    fn common_admission_exact_wire_journal_and_ansi() {
+        for case in 0..5 {
+            let seed = Temp::new();
+            admission_seed(&seed.0, case);
+            assert_admission_evidence(
+                &admission_arm::<false>(&seed.0, case, 2).2,
+                &admission_arm::<true>(&seed.0, case, 2).2,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "matched offline admission with real Responses encoder and durable submit"]
+    fn common_admission_ab() {
+        for case in 0..5 {
+            let seed = Temp::new();
+            admission_seed(&seed.0, case);
+            for round in 0..13 {
+                let mut reference = None;
+                for arm in [round % 2, 1 - round % 2] {
+                    let (wall, cpu, evidence) = if arm == 0 {
+                        admission_arm::<false>(&seed.0, case, 8)
+                    } else {
+                        admission_arm::<true>(&seed.0, case, 8)
+                    };
+                    if let Some(expected) = reference.take() {
+                        assert_admission_evidence(&expected, &evidence);
+                    } else {
+                        reference = Some(evidence);
+                    }
+                    println!(
+                        "admission-ab case={case} round={round} arm={arm} count=8 wall_ns={wall} cpu_ns={cpu}"
+                    );
+                }
+            }
+        }
+    }
+
     fn reopen_projection(
         path: &Path,
         fused: bool,
