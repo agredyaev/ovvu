@@ -44,12 +44,12 @@ pub(crate) fn read(
             }
             frame.clear();
         } else if let Some(data) = line.strip_prefix(b"data:") {
-            crate::mcp::append_wire(
+            crate::wire::append_wire(
                 &mut frame,
                 data.strip_prefix(b" ").unwrap_or(data),
                 MAX_EVENT,
             )?;
-            crate::mcp::append_wire(&mut frame, b"\n", MAX_EVENT)?;
+            crate::wire::append_wire(&mut frame, b"\n", MAX_EVENT)?;
         }
     }
 }

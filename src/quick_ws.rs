@@ -162,8 +162,8 @@ impl<S: Read + Write> TextSocket<S> {
 mod tests {
     use super::*;
     use crate::{
-        journal::crc32,
         quick_codec::{Mode, encode_text},
+        wire::crc32,
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::json;

@@ -52,14 +52,14 @@ pub fn encode(model: &str, input: &[Message<'_>], out: &mut Vec<u8>) -> io::Resu
     Ok(())
 }
 
-// Shared bounded writer for both ordinary and journal-backed requests.
+// Shared bounded writer for ordinary and journal-backed requests.
 pub(crate) struct Writer<'a>(pub(crate) &'a mut Vec<u8>, pub(crate) usize);
 impl io::Write for Writer<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.1 < MAX_EVENT && bytes.len() > self.1.saturating_sub(self.0.len()) {
             return Err(invalid("speculative request budget"));
         }
-        crate::mcp::append_wire(self.0, bytes, MAX_EVENT)?;
+        crate::wire::append_wire(self.0, bytes, MAX_EVENT)?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {

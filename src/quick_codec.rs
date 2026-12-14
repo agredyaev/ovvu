@@ -2,7 +2,7 @@
 //! identity, credentials or WebSocket transport. The chat envelope is an
 //! unofficial observation, not a supported AWS API. Fail closed.
 //! AWS binary framing: https://smithy.io/2.0/aws/amazon-eventstream.html
-use crate::journal::{MAX_PAYLOAD, crc32};
+use crate::{journal::MAX_PAYLOAD, wire::crc32};
 use base64::{Engine as _, engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;

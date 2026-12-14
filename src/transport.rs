@@ -1,7 +1,8 @@
 //! Bounded incremental stdio transport for an already admitted tool call.
 //! Only caller-owned, nonblocking, unbuffered streams. No process launch,
 //! automatic retry, implicit permission, or claim of physical delivery.
-use crate::mcp::{MAX_MESSAGE, MAX_WIRE_CAPACITY, PreparedCall, append_wire};
+use crate::mcp::{MAX_MESSAGE, MAX_WIRE_CAPACITY, PreparedCall};
+use crate::wire::append_wire;
 use std::{
     io::{self, Read, Write},
     time::Instant,

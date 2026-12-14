@@ -3,6 +3,7 @@
 use crate::{
     catalog::{Catalog, EntryKind},
     journal::MAX_PAYLOAD,
+    wire::append_wire,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
@@ -18,32 +19,6 @@ const MAX_CURSOR: usize = 4096;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-/// Geometric growth, capped before allocating. Vec's reported capacity
-/// is checked too; allocation failure is returned instead of aborting.
-pub(crate) fn append_wire(wire: &mut Vec<u8>, bytes: &[u8], limit: usize) -> io::Result<()> {
-    let needed = wire
-        .len()
-        .checked_add(bytes.len())
-        .filter(|&n| n <= limit)
-        .ok_or_else(|| invalid("wire budget exhausted"))?;
-    if wire.capacity() > limit {
-        return Err(invalid("wire capacity exceeds budget"));
-    }
-    if needed > wire.capacity() {
-        let target = needed
-            .max(wire.capacity().saturating_mul(2))
-            .max(256)
-            .min(limit);
-        wire.try_reserve_exact(target - wire.len())
-            .map_err(io::Error::other)?;
-        if wire.capacity() > limit {
-            *wire = Vec::new();
-            return Err(invalid("allocator exceeded wire budget"));
-        }
-    }
-    wire.extend_from_slice(bytes);
-    Ok(())
 }
 struct CappedWriter<'a>(&'a mut Vec<u8>);
 impl io::Write for CappedWriter<'_> {

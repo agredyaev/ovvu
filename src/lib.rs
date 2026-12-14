@@ -41,3 +41,4 @@ mod sse;
 pub mod transcript;
 pub mod transport;
 pub mod viewport;
+mod wire;

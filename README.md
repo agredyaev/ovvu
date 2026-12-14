@@ -11,7 +11,8 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 - [x] A/S3: eliminate success-path request-ID allocation; matched response/diagnostic A/B.
 - [x] A/S4: avoid repeated Journal scan on approved memory action; preserve full pre-effect validation and denial safety; matched journal/continuation A/B.
 - [x] A/S5: bound terminal output index and fold answer parts; exact decoder/continuation A/B (B2 selected).
-- [ ] A/S6–S7: material shared leaf/picker work elimination only.
+- [x] A/S6: neutral byte growth/IEEE CRC ownership; retain protocol-specific writer wrappers after rejected shared-writer A/B.
+- [ ] A/S7: reduce transient model picker allocation and duplicate selection/CLI parsing; matched catalog A/B.
 - [ ] B: native launch, authorized provider/model/effort picker, safe session navigation and transfer consent (S14).
 - [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
 - [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
@@ -87,6 +88,22 @@ B2 bounds the borrowed item index at 32 entries with a fixed local 512-byte scra
 | 8192 output items (reject) | 824229 / 394239 | 864927 / 419864 | 16 / 8 | 262179 / 254 |
 
 13,056 operations/arm for call/reasoning/answer, 1,632 for 128 parts/32/33 items, 204 for 8192 items. B2 selected for bounded item storage and lower heap traffic, not a universal latency improvement: reasoning+call p50 +0.5%, call p95 +8.1%, remaining valid p95 changes small. Requested bytes are aggregate allocator traffic divided by operations, not retained/peak heap, RSS, or process tree memory. Local raw log target/s5-terminal-bounded-ab.log. No CPU/physical footprint/startup/binary-size or live transport claim. Continue to S6/S7 and product vertical slice; do not broaden parsing or remove continuation copy without evidence and ownership proof.
+
+### S6 — neutral byte primitives; shared writer rejected
+
+Move the existing capped Vec growth and IEEE CRC-32 (including architecture-specific implementation and polynomial oracle) unchanged into neutral wire.rs; MCP, provider SSE/encoding, journal and Quick use the same leaf implementation without routing the primitives through another domain. Preserve existing per-protocol caps, logical vs retained capacity semantics, errors and V1 bytes. This is source dependency cleanup, not a measured runtime improvement. The numeric 1 MiB cap aliases remain unchanged to avoid changing resource policy. No dependency or runtime state added.
+
+A candidate common const-generic writer replaced the two thin wrappers. Exact bytes/errors/capacity oracle passed. Matched 51 alternating batches, reused buffer, local synthetic fragments; same allocator counts and requested bytes:
+
+| Workload | A/B p50 ns | A/B p95 ns |
+| --- | ---: | ---: |
+| MCP 256 B, 8 B fragments | 281 / 336 | 300 / 345 |
+| MCP 16 KiB | 232 / 241 | 282 / 287 |
+| Provider 256 B, 8 B fragments | 176 / 223 | 240 / 241 |
+| Provider 1 MiB | 13700 / 20898 | 14817 / 22958 |
+| Provider speculative overflow | 92 / 97 | 140 / 141 |
+
+Rejected candidate (no allocation gain, observed substantial latency regressions). The microbenchmark is not whole request encoding or a proof of regression mechanism; retained original specialized wrapper bodies. Raw evidence target/s6-shared-writer-ab.log and target/s6-shared-writer-rejected.rs (rejected module excerpt). Do not broaden low-level abstractions without representative workload evidence.
 
 ## Build and test
 
