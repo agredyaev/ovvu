@@ -166,7 +166,7 @@ fn failure_label(stage: &str, error: &io::Error) -> String {
     let reason = match raw.as_str() {
         "profile is already in use" => "profile in use; close other OVVU",
         "profile not configured" | "profile credentials missing" => {
-            "not configured; ovvu auth list"
+            "sign-in required; Ctrl+O Providers"
         }
         "unsafe credential file"
         | "credential file must be owner-only"
@@ -1440,6 +1440,16 @@ pub(super) fn run_managed(workspace: super::launcher::Workspace) -> io::Result<(
     run_inner::<Connection>(&path, None, reopen, true, Some(workspace))
 }
 
+// Exact local commands are handled before admission. A normal prompt
+// containing these words, or a command with additional text, stays a prompt.
+fn local_command(text: &str) -> Option<Key> {
+    match text {
+        "/login" | "/auth" => Some(Key::Open),
+        "/model" => Some(Key::ModelPicker),
+        _ => None,
+    }
+}
+
 fn run_inner<C: TextConnection>(
     path: &Path,
     selection: Option<(&Path, &str)>,
@@ -1457,7 +1467,8 @@ fn run_inner<C: TextConnection>(
     if selection.is_some() {
         eprintln!("{}", C::NOTICE);
     }
-    let _terminal = terminal::Terminal::enter()?;
+    #[allow(unused_mut)]
+    let mut _terminal_guard = terminal::Terminal::enter()?;
     let mut runtime = Runtime::default();
     let mut view = View {
         screen: Screen::new(w, h)?,
@@ -1502,7 +1513,7 @@ fn run_inner<C: TextConnection>(
     let mut scratch = String::new();
     view.draw(
         runtime.phase(session)?,
-        managed.then_some("Ctrl+S Sessions / Ctrl+O Provider"),
+        managed.then_some("Ctrl+O Providers / Ctrl+P Help"),
         &mut out,
     )?;
     loop {
@@ -1516,6 +1527,16 @@ fn run_inner<C: TextConnection>(
         }
         let resized = view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
         let phase = runtime.phase(session)?;
+        let key = if managed
+            && phase == Phase::Idle
+            && key == Some(Key::Enter)
+            && let Some(local) = local_command(view.editor.text())
+        {
+            view.editor.clear();
+            Some(local)
+        } else {
+            key
+        };
         let mut notice = None;
         if matches!(key, Some(Key::Open | Key::ModelPicker | Key::Enter)) && phase == Phase::Idle {
             view.failure = None;
@@ -1553,12 +1574,12 @@ fn run_inner<C: TextConnection>(
                             "Ctrl+K model / Enter send"
                         }
                     } else if managed {
-                        "Ctrl+O provider / Ctrl+K model"
+                        "Ctrl+O or /login sign in / Ctrl+K model"
                     } else {
                         "No provider / Ctrl+J newline"
                     },
                     if managed {
-                        "Ctrl+S sessions / Ctrl+N new / Ctrl+O provider"
+                        "Ctrl+S sessions / Ctrl+N new / /login /model"
                     } else {
                         "Wheel/PgUp/PgDn history / Ctrl+End latest"
                     },
@@ -1647,23 +1668,15 @@ fn run_inner<C: TextConnection>(
                     && phase == Phase::Idle
                     && (key == Some(Key::Open) || view.model.is_none()) =>
             {
-                use super::launcher::{Provider, Selection, selected_profile};
+                use super::launcher::{self, Provider, Selection, selected_profile};
                 let ws = workspace.as_mut().expect("managed workspace");
-                let labels = [
-                    "Offline",
-                    if Provider::ChatGpt.blocked().is_none() {
-                        "ChatGPT plan"
-                    } else {
-                        "ChatGPT (not compiled in)"
-                    },
-                    if Provider::Claude.blocked().is_none() {
-                        "Claude (metered API)"
-                    } else {
-                        "Claude (not compiled in)"
-                    },
-                    "GitHub Copilot (blocked)",
-                    "Amazon Quick (blocked)",
-                ];
+                let labels = std::iter::once("Offline".to_owned())
+                    .chain(
+                        Provider::ALL
+                            .into_iter()
+                            .map(|p| format!("{}  -  {}", p.label(), launcher::provider_status(p))),
+                    )
+                    .collect::<Vec<_>>();
                 let current = ws
                     .selection()
                     .and_then(|s| Provider::ALL.iter().position(|&x| x == s.provider))
@@ -1672,8 +1685,8 @@ fn run_inner<C: TextConnection>(
                     &mut view.screen,
                     &mut out,
                     &mut scratch,
-                    "Provider",
-                    (labels.len(), |i| labels[i]),
+                    "Providers",
+                    (labels.len(), |i| labels[i].as_str()),
                     current,
                     Key::Open,
                 )? {
@@ -1688,103 +1701,198 @@ fn run_inner<C: TextConnection>(
                     }
                     Pick::Select(i) => {
                         let provider = Provider::ALL[i - 1];
-                        let profile_result = selected_profile(provider);
-                        if provider.blocked().is_some() {
-                            view.failure = Some("Provider unavailable".into());
-                        } else if current == i
-                            && connection.is_some()
-                            && ws.selection().is_some_and(Selection::profile_current)
-                        {
-                            notice = Some("Already selected / Ctrl+K Model");
-                        } else if let Ok(profile) = &profile_result {
-                            // Even within a fresh shell, any existing record has
-                            // unknown durable provenance. Require explicit consent
-                            // before changing the destination of completed context.
-                            let existing = runtime.visit(session, |_| Ok(()))? != 0;
-                            let confirmed = if existing || provider == Provider::Claude {
-                                let prompt = if existing {
-                                    format!("Send history to {} / {:?}?", provider.label(), profile)
+                        let mut profile_result = selected_profile(provider);
+                        if let Some(reason) = provider.blocked() {
+                            view.failure = Some(format!("{}: {}", provider.label(), reason));
+                        } else {
+                            // No auth side effects until the user selects an explicit action.
+                            let saved = profile_result.is_ok();
+                            let previous = !saved && launcher::previous_sign_in(provider);
+                            let action_labels = if saved {
+                                if provider == Provider::ChatGpt {
+                                    ["Use saved sign-in", "Sign in again", "Back"]
                                 } else {
-                                    "Claude uses metered API credits".to_owned()
-                                };
-                                let options = [
-                                    "Cancel",
-                                    if existing && provider == Provider::Claude {
-                                        "Authorize history transfer and metered API"
-                                    } else if existing {
-                                        "Authorize history transfer"
-                                    } else {
-                                        "Authorize metered API"
-                                    },
-                                ];
-                                match pick(
-                                    &mut view.screen,
-                                    &mut out,
-                                    &mut scratch,
-                                    &prompt,
-                                    (options.len(), |i| options[i]),
-                                    0,
-                                    Key::Open,
-                                )? {
-                                    Pick::Select(1) => true,
-                                    Pick::Quit => break,
-                                    _ => false,
+                                    ["Use saved sign-in", "Back", ""]
                                 }
+                            } else if previous {
+                                [
+                                    "Use previous sign-in (~/.logvyr-chatgpt-test)",
+                                    "Sign in with browser",
+                                    "Back",
+                                ]
+                            } else if provider == Provider::Claude {
+                                ["Enter workspace API key (metered API)", "Back", ""]
                             } else {
-                                true
+                                ["Sign in with browser", "Back", ""]
                             };
-                            if confirmed {
-                                view.draw(phase, Some("Loading models..."), &mut out)?;
-                                let mut quit = false;
-                                let result = C::open_managed(provider, profile, |choices| {
-                                    match pick(
-                                        &mut view.screen,
-                                        &mut out,
-                                        &mut scratch,
-                                        "Model",
-                                        (choices.len(), |i| choices.get(i).expect("catalog index")),
-                                        0,
-                                        Key::ModelPicker,
-                                    )? {
-                                        Pick::Select(i) => Ok(Some(i)),
-                                        Pick::Back => Ok(None),
-                                        Pick::Quit => {
-                                            quit = true;
-                                            Ok(None)
+                            let count = if previous || (saved && provider == Provider::ChatGpt) {
+                                3
+                            } else {
+                                2
+                            };
+                            let choice = pick(
+                                &mut view.screen,
+                                &mut out,
+                                &mut scratch,
+                                provider.label(),
+                                (count, |i| action_labels[i]),
+                                0,
+                                Key::Open,
+                            )?;
+                            match choice {
+                                Pick::Quit => break,
+                                Pick::Back => {}
+                                Pick::Select(n) if n == count - 1 => {}
+                                Pick::Select(n) => {
+                                    let login = if saved { n == 1 } else { !previous || n == 1 };
+                                    let reuse = previous && n == 0;
+                                    let mut proceed = true;
+                                    if login {
+                                        // Browser/API key setup runs in normal terminal mode,
+                                        // without closing the session or losing the draft.
+                                        // Reauthentication must release the same profile lock.
+                                        if current == i {
+                                            connection.take();
+                                            history_allowed = false;
                                         }
+                                        drop(_terminal_guard);
+                                        let result = launcher::sign_in(provider, None);
+                                        _terminal_guard = terminal::Terminal::enter()?;
+                                        view.screen.invalidate();
+                                        view.resize(
+                                            &mut runtime,
+                                            session,
+                                            terminal::Terminal::size()?,
+                                        )?;
+                                        if let Err(error) = result {
+                                            view.failure = Some(failure_label("Sign in", &error));
+                                            proceed = false;
+                                        }
+                                    } else if reuse
+                                        && let Err(error) = launcher::reuse_previous(provider)
+                                    {
+                                        view.failure = Some(failure_label("Sign in", &error));
+                                        proceed = false;
                                     }
-                                });
-                                if quit {
-                                    break;
-                                }
-                                match result {
-                                    Ok(Some(c)) => {
-                                        let model = c.model();
-                                        let effort = c
-                                            .supports_effort()
-                                            .then_some(ovvu::runtime::Effort::Auto);
-                                        ws.select(Some(Selection {
-                                            provider,
-                                            profile: profile.clone(),
-                                            model: model.to_string(),
-                                            effort: effort.map(|e| e.label().to_owned()),
-                                        }))?;
-                                        view.model = Some(model);
-                                        view.effort = effort;
-                                        connection = Some(c);
-                                        history_allowed = true;
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        view.failure = Some(failure_label("Connect", &error))
+                                    if proceed {
+                                        profile_result = selected_profile(provider);
+                                        if current == i
+                                            && connection.is_some()
+                                            && ws
+                                                .selection()
+                                                .is_some_and(Selection::profile_current)
+                                        {
+                                            notice = Some("Already selected / Ctrl+K Model");
+                                        } else if let Ok(profile) = &profile_result {
+                                            // Even within a fresh shell, any existing record has
+                                            // unknown durable provenance. Require explicit consent
+                                            // before changing the destination of completed context.
+                                            let existing = runtime.visit(session, |_| Ok(()))? != 0;
+                                            let confirmed = if existing
+                                                || provider == Provider::Claude
+                                            {
+                                                let prompt = if existing {
+                                                    format!(
+                                                        "Send history to {} / {:?}?",
+                                                        provider.label(),
+                                                        profile
+                                                    )
+                                                } else {
+                                                    "Claude uses metered API credits".to_owned()
+                                                };
+                                                let options = [
+                                                    "Cancel",
+                                                    if existing && provider == Provider::Claude {
+                                                        "Authorize history transfer and metered API"
+                                                    } else if existing {
+                                                        "Authorize history transfer"
+                                                    } else {
+                                                        "Authorize metered API"
+                                                    },
+                                                ];
+                                                match pick(
+                                                    &mut view.screen,
+                                                    &mut out,
+                                                    &mut scratch,
+                                                    &prompt,
+                                                    (options.len(), |i| options[i]),
+                                                    0,
+                                                    Key::Open,
+                                                )? {
+                                                    Pick::Select(1) => true,
+                                                    Pick::Quit => break,
+                                                    _ => false,
+                                                }
+                                            } else {
+                                                true
+                                            };
+                                            if confirmed {
+                                                view.draw(
+                                                    phase,
+                                                    Some("Loading models..."),
+                                                    &mut out,
+                                                )?;
+                                                let mut quit = false;
+                                                let result =
+                                                    C::open_managed(provider, profile, |choices| {
+                                                        match pick(
+                                                            &mut view.screen,
+                                                            &mut out,
+                                                            &mut scratch,
+                                                            "Model",
+                                                            (choices.len(), |i| {
+                                                                choices
+                                                                    .get(i)
+                                                                    .expect("catalog index")
+                                                            }),
+                                                            0,
+                                                            Key::ModelPicker,
+                                                        )? {
+                                                            Pick::Select(i) => Ok(Some(i)),
+                                                            Pick::Back => Ok(None),
+                                                            Pick::Quit => {
+                                                                quit = true;
+                                                                Ok(None)
+                                                            }
+                                                        }
+                                                    });
+                                                if quit {
+                                                    break;
+                                                }
+                                                match result {
+                                                    Ok(Some(c)) => {
+                                                        let model = c.model();
+                                                        let effort = c
+                                                            .supports_effort()
+                                                            .then_some(ovvu::runtime::Effort::Auto);
+                                                        ws.select(Some(Selection {
+                                                            provider,
+                                                            profile: profile.clone(),
+                                                            model: model.to_string(),
+                                                            effort: effort
+                                                                .map(|e| e.label().to_owned()),
+                                                        }))?;
+                                                        view.model = Some(model);
+                                                        view.effort = effort;
+                                                        connection = Some(c);
+                                                        history_allowed = true;
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(error) => {
+                                                        view.failure =
+                                                            Some(failure_label("Connect", &error))
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            view.failure = Some(failure_label(
+                                                "Profile",
+                                                profile_result.as_ref().unwrap_err(),
+                                            ));
+                                        }
                                     }
                                 }
                             }
-                        } else {
-                            view.failure = Some(failure_label(
-                                "Profile",
-                                profile_result.as_ref().unwrap_err(),
-                            ));
                         }
                     }
                 }
@@ -2290,6 +2398,21 @@ mod tests {
                 wire.extend_from_slice(prompt.as_bytes());
             }
             Ok(FixtureRequest { owner: self, wire })
+        }
+    }
+
+    #[test]
+    fn exact_local_login_and_model_commands_never_require_a_remote_turn() {
+        assert_eq!(local_command("/login"), Some(Key::Open));
+        assert_eq!(local_command("/auth"), Some(Key::Open));
+        assert_eq!(local_command("/model"), Some(Key::ModelPicker));
+        for text in [
+            "Explain /login",
+            "/login now",
+            "/agent /login",
+            "/memory /model",
+        ] {
+            assert_eq!(local_command(text), None);
         }
     }
 

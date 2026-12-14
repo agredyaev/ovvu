@@ -10,6 +10,12 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 
 Neutral help/progress notices use muted footer styling; explicit connection/catalog/preparation/response failures use warning styling and bounded redacted diagnostics. An unresolved turn stays unresolved; Ctrl+N creates a new session without retrying an ambiguous request. No automatic reauthentication or inference retry. Production TUI regression: 33 passed, 19 ignored. Matched footer projection (51 batches of 256): p50 10226 / 10295 ns, p95 12616 / 12324 ns; no performance improvement claim. Actual user profile and native terminal are inaccessible in Rivet, so the reported provider failure is not reproduced. Raw A/B: target/gen184-footer-ab.log.
 
+### In-session provider setup
+
+Open `/login` (or Ctrl+O) from the idle managed composer. Provider choices show local sign-in state or unavailability. Choose a saved sign-in, explicitly reuse the known previous ChatGPT profile if present, or start a new browser sign-in. Claude initial sign-in accepts a hidden workspace API key or the explicitly set ANTHROPIC_API_KEY; it is metered API access, not Claude subscription OAuth. The raw terminal guard is restored before interactive authentication and reentered afterward, keeping the session and draft in memory. Choose a model after admission; saved account/model preferences are reused. `/model` or Ctrl+K selects models. `ovvu auth` and `ovvu auth list [provider]` report local status without profile paths or secret reads. `ovvu auth login <provider>` performs setup and persists it; `auth import` is advanced only, with legacy `auth use` retained as a compatibility alias. Previous-profile discovery is limited to the known private ~/.logvyr-chatgpt-test path in the normal HOME workspace, never silently bound. Copilot and Quick remain unavailable. Existing history transfer remains separately authorized.
+
+Production offline verification: 35 TUI/bin tests and 3 CLI tests passed; explicit local command and previous-profile checks present. Strict Clippy passed. Matched auth-list CLI process A/B 51 pairs (includes launcher/process overhead): p50 111.403/111.428 ms, p95 116.393/117.034 ms; binary 2560128/2560160 bytes. No native startup or live sign-in claim. Raw evidence target/auth-ux/. Real browser/API-key input and native terminal reentry remain unqualified in Rivet.
+
 ## Product completion — current TODO
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).
@@ -19,7 +25,7 @@ Neutral help/progress notices use muted footer styling; explicit connection/cata
 - [x] A/S5: bound terminal output index and fold answer parts; exact decoder/continuation A/B (B2 selected).
 - [x] A/S6: neutral byte growth/IEEE CRC ownership; retain protocol-specific writer wrappers after rejected shared-writer A/B.
 - [x] A/S7: compact transient picker IDs, common selection and CLI parsing; matched catalog A/B.
-- [x] B1 correction: direct composer TUI, managed auth list/login/use, in-TUI provider/model selection and explicit transfer consent. Native PTY A/B blocked.
+- [x] B1 correction: direct composer TUI, in-session /login and /model, saved sign-in and explicit previous-profile reuse, simplified auth status/login CLI, explicit transfer consent. Native PTY and real sign-in acceptance blocked.
 - [x] B2: persist last session and selected provider/model/effort; lazy re-admission, explicit history consent on reopen; bounded session switching with in-process draft ownership; matched switch A/B.
 - [ ] B3: durable provider/account provenance (S14), persistent unsent drafts if required and native shell acceptance. Existing reopen/switch uses explicit history-transfer consent instead of implicit identity trust.
 - [x] C1: managed ChatGPT composer memory mode, shared tool admission/continuation, safe history replay; offline oracle and matched history A/B.

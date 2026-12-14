@@ -92,20 +92,34 @@ fn auth_list_and_use_existing_profile_without_reading_credentials() {
     };
     let out = run(&["auth", "list"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("chatgpt\tnot configured"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("chatgpt\tSign-in required"));
+    assert!(!root.exists());
+    let short = run(&["auth"]);
+    assert!(short.status.success());
+    assert_eq!(short.stdout, out.stdout);
+    let filtered = run(&["auth", "list", "chatgpt"]);
+    assert!(filtered.status.success());
+    let filtered = String::from_utf8(filtered.stdout).unwrap();
+    assert!(filtered.contains("ovvu auth login chatgpt"));
+    assert_eq!(filtered.lines().count(), 1);
     assert!(!root.exists());
     assert!(
-        run(&["auth", "use", "chatgpt", profile.to_str().unwrap()])
+        run(&["auth", "import", "chatgpt", profile.to_str().unwrap()])
             .status
             .success()
     );
     let out = run(&["auth", "list"]);
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("chatgpt\tconfigured (not verified)"));
-    assert!(text.contains("copilot\tblocked"));
-    assert!(text.contains("quick\tblocked"));
+    assert!(text.contains("chatgpt\tSigned in locally (not verified)"));
+    assert!(text.contains("copilot\tUnavailable"));
+    assert!(text.contains("quick\tUnavailable"));
     assert!(!text.contains("synthetic-not-a-token"));
+    assert!(!text.contains(profile.to_str().unwrap()));
+    assert_eq!(
+        run(&["auth", "list", "chatgpt"]).stdout,
+        b"chatgpt\tSigned in locally (not verified)\n"
+    );
     assert_eq!(
         fs::read(profile.join("connection.json")).unwrap(),
         b"synthetic-not-a-token"

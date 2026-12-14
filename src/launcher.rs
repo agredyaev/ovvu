@@ -204,68 +204,226 @@ fn bind(root: &Path, provider: Provider, path: &Path) -> io::Result<()> {
     )
 }
 
-fn list(root: &Path, out: &mut impl Write) -> io::Result<()> {
-    for provider in Provider::ALL {
-        if let Some(reason) = provider.blocked() {
-            writeln!(out, "{}\tblocked: {}", provider.name(), reason)?;
+// Only the known earlier OVVU profile in the normal HOME workspace.
+// Never scan arbitrary directories or silently select a different account.
+fn legacy_candidate(root: &Path, provider: Provider) -> Option<PathBuf> {
+    if provider != Provider::ChatGpt || provider.blocked().is_some() {
+        return None;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    legacy_at(root, &home, provider)
+}
+fn legacy_at(root: &Path, home: &Path, provider: Provider) -> Option<PathBuf> {
+    if root != home.join(".ovvu") || provider != Provider::ChatGpt || provider.blocked().is_some() {
+        return None;
+    }
+    // An explicit binding always wins, even when it needs repair.
+    if !matches!(fs::symlink_metadata(binding(root,provider)),Err(e) if e.kind()==io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let candidate = home.join(".logvyr-chatgpt-test");
+    let current = profile(root, provider).ok()?;
+    if configured(provider, &current).ok()? || !configured(provider, &candidate).ok()? {
+        return None;
+    }
+    Some(candidate)
+}
+pub(super) fn previous_sign_in(provider: Provider) -> bool {
+    root()
+        .ok()
+        .and_then(|r| legacy_candidate(&r, provider))
+        .is_some()
+}
+pub(super) fn reuse_previous(provider: Provider) -> io::Result<()> {
+    let root = root()?;
+    let path = legacy_candidate(&root, provider)
+        .ok_or_else(|| io::Error::other("previous sign-in unavailable"))?;
+    bind(&root, provider, &path)
+}
+
+fn sign_in_state(root: &Path, p: Provider) -> io::Result<bool> {
+    profile(root, p).and_then(|path| configured(p, &path))
+}
+pub(super) fn provider_status(p: Provider) -> &'static str {
+    if p.blocked().is_some() {
+        return "Unavailable";
+    }
+    match root().and_then(|r| sign_in_state(&r, p)) {
+        Ok(true) => "Saved sign-in",
+        Ok(false) if previous_sign_in(p) => "Previous sign-in available",
+        Ok(false) => "Sign in",
+        Err(_) => "Configuration error",
+    }
+}
+
+fn list(root: &Path, provider: Option<Provider>, out: &mut impl Write) -> io::Result<()> {
+    for p in Provider::ALL {
+        if provider.is_some_and(|selected| selected != p) {
             continue;
         }
-        let path = profile(root, provider)?;
-        let state = if configured(provider, &path)? {
-            "configured (not verified)"
-        } else {
-            "not configured"
-        };
-        writeln!(out, "{}\t{}\t{:?}", provider.name(), state, path)?;
+        if let Some(reason) = p.blocked() {
+            writeln!(out, "{}\tUnavailable: {}", p.name(), reason)?;
+            continue;
+        }
+        match sign_in_state(root, p) {
+            Ok(true) => writeln!(out, "{}\tSigned in locally (not verified)", p.name())?,
+            Ok(false) => writeln!(
+                out,
+                "{}\tSign-in required | {}ovvu auth login {}",
+                p.name(),
+                if legacy_candidate(root, p).is_some() {
+                    "previous sign-in available; "
+                } else {
+                    ""
+                },
+                p.name()
+            )?,
+            Err(_) => writeln!(
+                out,
+                "{}\tConfiguration error | check profile permissions",
+                p.name()
+            )?,
+        }
     }
     Ok(())
 }
+
+// The terminal is in its normal (cooked) mode here, never inside the raw
+// renderer. Read at most one bounded line without echoing the API key.
+#[cfg(feature = "claude-api")]
+fn claude_sign_in(path: &Path) -> io::Result<()> {
+    if std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+        return ovvu::claude_api::login(path);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other(
+            "Claude sign-in requires a terminal or ANTHROPIC_API_KEY",
+        ));
+    }
+    struct Echo(libc::termios);
+    impl Drop for Echo {
+        fn drop(&mut self) {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.0);
+            }
+        }
+    }
+    let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let saved = unsafe { saved.assume_init() };
+    let mut hidden = saved;
+    hidden.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ISIG);
+    print!("Claude workspace API key (hidden; Ctrl+D cancels): ");
+    io::stdout().flush()?;
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &hidden) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = Echo(saved);
+    let mut key = Vec::new();
+    use std::io::BufRead;
+    let read = io::BufReader::new(io::stdin().lock().take(8194)).read_until(b'\n', &mut key);
+    drop(guard);
+    println!();
+    let result = (|| {
+        read?;
+        if key.last() != Some(&b'\n') {
+            return Err(io::Error::other("Claude sign-in cancelled or key too long"));
+        }
+        key.pop();
+        if key.last() == Some(&b'\r') {
+            key.pop();
+        }
+        ovvu::claude_api::login_key(path, &key)
+    })();
+    key.fill(0);
+    result
+}
+
+pub(super) fn sign_in(provider: Provider, custom: Option<PathBuf>) -> io::Result<()> {
+    if provider.blocked().is_some() {
+        return Err(io::Error::other("provider unavailable"));
+    }
+    let root = root()?;
+    create_dir(&root)?;
+    let path = if let Some(path) = custom {
+        path
+    } else {
+        create_dir(&root.join("profiles"))?;
+        profile(&root, provider)?
+    };
+    #[cfg(any(feature = "chatgpt-plan", feature = "claude-api"))]
+    {
+        match provider {
+            #[cfg(feature = "chatgpt-plan")]
+            Provider::ChatGpt => ovvu::chatgpt_plan::live::login(&path)?,
+            #[cfg(feature = "claude-api")]
+            Provider::Claude => claude_sign_in(&path)?,
+            _ => return Err(io::Error::other("provider unavailable")),
+        }
+        bind(&root, provider, &path)
+    }
+    #[cfg(not(any(feature = "chatgpt-plan", feature = "claude-api")))]
+    {
+        let _ = path;
+        Err(io::Error::other("provider unavailable"))
+    }
+}
+
 pub(super) fn auth(mut args: impl Iterator<Item = String>) -> io::Result<()> {
     let root = root()?;
     match args.next().as_deref() {
-        Some("list") if args.next().is_none() => list(&root, &mut io::stdout().lock()),
-        Some("use") => {
+        None => list(&root, None, &mut io::stdout().lock()),
+        Some("list") => {
+            let p = args.next().as_deref().map(Provider::parse).transpose()?;
+            if args.next().is_some() {
+                return Err(super::usage());
+            }
+            list(&root, p, &mut io::stdout().lock())
+        }
+        Some("import" | "use") => {
             let p = Provider::parse(&args.next().ok_or_else(super::usage)?)?;
             let path = PathBuf::from(args.next().ok_or_else(super::usage)?);
             if args.next().is_some() || p.blocked().is_some() {
                 return Err(super::usage());
             }
             bind(&root, p, &path)?;
-            println!("{} profile configured (verified on connection)", p.name());
+            println!("{} sign-in saved; verified on connection", p.name());
             Ok(())
         }
         Some("login") => {
             let p = Provider::parse(&args.next().ok_or_else(super::usage)?)?;
             let custom = args.next().map(PathBuf::from);
-            if args.next().is_some() || p.blocked().is_some() {
+            if args.next().is_some() {
                 return Err(super::usage());
             }
-            create_dir(&root)?;
-            let path = if let Some(path) = custom {
-                path
-            } else {
-                create_dir(&root.join("profiles"))?;
-                profile(&root, p)?
-            };
-            #[cfg(any(feature = "chatgpt-plan", feature = "claude-api"))]
+            if custom.is_none()
+                && legacy_candidate(&root, p).is_some()
+                && io::stdin().is_terminal()
+                && io::stdout().is_terminal()
             {
-                match p {
-                    #[cfg(feature = "chatgpt-plan")]
-                    Provider::ChatGpt => ovvu::chatgpt_plan::live::login(&path)?,
-                    #[cfg(feature = "claude-api")]
-                    Provider::Claude => ovvu::claude_api::login(&path)?,
-                    _ => return Err(io::Error::other("provider unavailable")),
+                print!("Reuse previous ChatGPT sign-in (~/.logvyr-chatgpt-test)? [y/N] ");
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+                    reuse_previous(p)?;
+                    println!("Previous sign-in saved; verified on connection");
+                    return Ok(());
                 }
-                bind(&root, p, &path)
             }
-            #[cfg(not(any(feature = "chatgpt-plan", feature = "claude-api")))]
-            {
-                let _ = path;
-                Err(io::Error::other("provider unavailable"))
-            }
+            sign_in(p, custom)
+        }
+        Some("help" | "--help" | "-h") if args.next().is_none() => {
+            println!(
+                "ovvu auth                     Sign-in status\novvu auth list [provider]      Provider status\novvu auth login <chatgpt|claude> Sign in\novvu auth import <provider> <path> Advanced: import existing profile"
+            );
+            Ok(())
         }
         _ => Err(io::Error::other(
-            "usage: ovvu auth list | auth login <chatgpt|claude> [profile] | auth use <chatgpt|claude> <profile>",
+            "usage: ovvu auth [list [provider] | login <chatgpt|claude> | help]",
         )),
     }
 }
@@ -625,6 +783,44 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(feature = "chatgpt-plan")]
+    #[test]
+    fn known_previous_profile_requires_explicit_binding() {
+        let home = std::env::temp_dir().join(format!("ovvu-legacy-{}", nonce().unwrap()));
+        create_dir(&home).unwrap();
+        let root = home.join(".ovvu");
+        let old = home.join(".logvyr-chatgpt-test");
+        create_dir(&old).unwrap();
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(old.join("connection.json"))
+            .unwrap()
+            .write_all(b"synthetic-not-a-token")
+            .unwrap();
+        assert_eq!(
+            legacy_at(&root, &home, Provider::ChatGpt),
+            Some(old.clone())
+        );
+        assert!(!root.exists());
+        assert_eq!(
+            profile(&root, Provider::ChatGpt).unwrap(),
+            default_profile(&root, Provider::ChatGpt)
+        );
+        assert!(legacy_at(&home.join("other-workspace"), &home, Provider::ChatGpt).is_none());
+        bind(&root, Provider::ChatGpt, &old).unwrap();
+        assert_eq!(
+            profile(&root, Provider::ChatGpt).unwrap(),
+            fs::canonicalize(&old).unwrap()
+        );
+        assert!(legacy_at(&root, &home, Provider::ChatGpt).is_none());
+        assert_eq!(
+            fs::read(old.join("connection.json")).unwrap(),
+            b"synthetic-not-a-token"
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
     #[test]
     fn path_bindings_are_private_and_no_secret_is_read_by_list() {
         let root = std::env::temp_dir().join(format!("ovvu-auth-{}", nonce().unwrap()));
@@ -645,7 +841,7 @@ mod tests {
         );
         assert!(configured(Provider::ChatGpt, &profile).unwrap());
         let mut out = Vec::new();
-        list(&root, &mut out).unwrap();
+        list(&root, None, &mut out).unwrap();
         assert!(!String::from_utf8_lossy(&out).contains("synthetic-not-a-token"));
         fs::remove_dir_all(&root).unwrap();
     }

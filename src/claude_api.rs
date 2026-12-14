@@ -148,7 +148,12 @@ fn open(dir: &Path) -> io::Result<(Local, Vec<u8>)> {
 pub fn login(dir: &Path) -> io::Result<()> {
     let value = std::env::var("ANTHROPIC_API_KEY")
         .map_err(|_| invalid("set ANTHROPIC_API_KEY explicitly before claude-login"))?;
-    let token = key(value.as_bytes())?;
+    login_key(dir, value.as_bytes())
+}
+
+/// Explicit interactive or environment-supplied workspace key.
+pub fn login_key(dir: &Path, value: &[u8]) -> io::Result<()> {
+    let token = key(value)?;
     let local = Local::open(dir, true)?;
     if local.read(c"claude.key")?.is_some() {
         return Err(invalid(
