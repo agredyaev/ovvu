@@ -7,7 +7,7 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 ## Product completion — current TODO
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).
-- [ ] A/S2: common bounded SSE framing; preserve protocol-specific caps, bare-data policy and exact consumption; matched A/B.
+- [ ] A/S2: common bounded SSE framing deferred; three measured candidates rejected, retain existing framers. Revisit only with representative evidence after product vertical slice.
 - [ ] A/S3–S7: material diagnostics/memory/picker work elimination; retain full approval verification.
 - [ ] B: native launch, authorized provider/model/effort picker, safe session navigation and transfer consent (S14).
 - [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
@@ -18,7 +18,28 @@ First vertical slice: existing authorized ChatGPT route → common shell → ord
 
 ### S1 lifecycle correctness
 
-Fatal local streaming pump errors/unwind now drop the bounded handoff and invoke the existing independent transport interruption before scoped join. No synthetic CancelRequested/terminal record for an internal fault; preserve original error or resume the panic, mark a still-live turn Unresolved (writer poison also projects Unresolved). A final redraw failure after known durable completion does not reverse completion. No new worker, state column, queue or dependency. The controlled regression covers input error, input panic, ANSI error, oversized journal delta rejection and geometry error while a worker waits on an independent release channel; each checks one interrupt, worker release before return, no terminal record and Unresolved on reopen. This is not a physical disk-write failure or live-network cancellation test. Existing cancel/stream/journal tests and all-features serial release suite: 336 passed, 58 ignored, 0 failed. Targeted regression 70 ms total (five cases); not an A/B throughput metric. fmt and diff checks pass. Rivet sandbox emits nonfatal xcrun cache permission warnings. Native PTY, remote cancellation and actual disk fault injection remain separate gates.
+Fatal local streaming pump errors/unwind now drop the bounded handoff and invoke the existing independent transport interruption before scoped join. No synthetic CancelRequested/terminal record for an internal fault; preserve original error or resume the panic, mark a still-live turn Unresolved (writer poison also projects Unresolved). A final redraw failure after known durable completion does not reverse completion. No new worker, state column, queue or dependency. The controlled regression covers input error, input panic, ANSI error, oversized journal delta rejection and geometry error while a worker waits on an independent release channel; each checks one interrupt, worker release before return, no terminal record and Unresolved on reopen. This is not a physical disk-write failure or live-network cancellation test. Existing cancel/stream/journal tests and all-features serial release suite: 336 passed, 58 ignored, 0 failed. Targeted regression 70 ms total (five cases); not an A/B throughput metric. fmt, diff checks and strict all-target/all-feature Clippy pass. Rivet sandbox emits nonfatal xcrun cache permission warnings. Native PTY, remote cancellation and actual disk fault injection remain separate gates.
+
+### S2 shared framing — rejected candidates, baseline retained
+
+Independent provider/MCP framing oracles passed (12 tests, 4 ignored). Preserve the provider 1 MiB line/frame and 16 MiB stream budgets, MCP's existing policy, and their different bare-data semantics. First direct chunk-assembly candidate regressed provider 128-line 64 KiB p50 from 9,203 to 23,085 ns. Second bounded direct read_until candidate regressed provider 4 KiB p50 from 576 to 818 ns. Third candidate reserved from a bounded reader window; matched same-binary wall-clock A/B:
+
+| Case | Provider old/new p50 ns | MCP old/new p50 ns |
+| --- | ---: | ---: |
+| 32 B | 119 / 111 | 91 / 101 |
+| 4 KiB | 568 / 690 | 711 / 728 |
+| 64 KiB | 9289 / 8848 | 4765 / 4583 |
+| 512 KiB | 54781 / 46562 | 41885 / 41666 |
+| 64 KiB, 128 lines | 9981 / 10239 | 7005 / 7307 |
+| 128 B, fragmented | 761 / 624 | 539 / 542 |
+| 512 KiB comment | 44541 / 33333 | 33104 / 32906 |
+| 128 short/empty lines | 2455 / 2082 | 1057 / 1675 |
+
+Provider 4 KiB allocations 4 → 2 per operation; requested allocation bytes over 6,528 operations 160,484,352 → 80,229,120. Warm MCP allocations unchanged at zero. Output hashes match. These are isolated wall-clock and allocation measurements, not live inference, CPU or RSS. Despite allocation benefits, provider 4 KiB latency +21.5% and MCP short multiline latency +58.5% reject the third candidate. No production framing changes retained. Raw evidence in ignored local target/s2-shared-framing-ab.log and target/s2-shared-framing-rejected.patch (experimental patch, not a release). Final candidate's lint-only edits were not requalified. No live TCP claims.
+
+### Product path after A
+
+Next: S3 borrow diagnostic header from split response parts; S4 reuse the exact admitted memory action for display, retaining complete durable approval revalidation before dispatch; S5–S7 only demonstrated material work. Move to B–D instead of repeated SSE microbenchmarks. The live text connection currently borrows mutable connection state, owns an exclusive profile lock, and interrupts its HTTP agent. Independent children therefore need independently interruptible operations under one authorized account/profile owner; opening duplicate same-profile locks or sharing a shutdown boundary between siblings is not a valid solution. Preserve one Runtime and existing durable spawn/read receipts, bounded handoffs, and provider tool continuation. Reuse existing memory exchange and scope rather than a second memory pipeline. Qualify actual concurrent overlap and cancellation isolation; do not treat sequential mocks as live qualification. Provider/session transfer and restored history require explicit consent; V1 does not currently bind all provider provenance.
 
 ## Build and test
 
