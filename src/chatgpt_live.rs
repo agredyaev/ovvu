@@ -656,9 +656,8 @@ pub fn list(dir: &Path) -> io::Result<()> {
         Ok(())
     })
 }
-fn responses_media_type(r: &ureq::http::Response<ureq::Body>) -> &'static str {
-    let value = r
-        .headers()
+fn responses_media_type(headers: &ureq::http::HeaderMap) -> &'static str {
+    let value = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
@@ -669,7 +668,7 @@ fn responses_media_type(r: &ureq::http::Response<ureq::Body>) -> &'static str {
         Some(v) if v.eq_ignore_ascii_case("text/html") => "text/html",
         Some(v) if v.eq_ignore_ascii_case("text/plain") => "text/plain",
         Some(_) => "other",
-        None if !r.headers().contains_key("content-type") => "missing",
+        None if !headers.contains_key("content-type") => "missing",
         None => "invalid",
     }
 }
@@ -808,6 +807,60 @@ fn consume_response<T>(
         timing.tail_bytes.set(drained?);
     }
     Ok(result)
+}
+fn diagnostic_id(headers: &ureq::http::HeaderMap) -> Option<&str> {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= 100)
+}
+
+// The old eager copy is retained only as a compile-time A/B arm. Production
+// borrows the header on the exceptional paths; ordinary SSE does not inspect it.
+fn consume_http<const EAGER: bool, T>(
+    status: u16,
+    headers: &ureq::http::HeaderMap,
+    mut reader: impl BufRead,
+    timing: Option<&RoundIo>,
+    consume: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+) -> io::Result<T> {
+    let media = responses_media_type(headers);
+    let id = if EAGER {
+        diagnostic_id(headers).map(str::to_owned)
+    } else {
+        None
+    };
+    let diagnostic = |bytes: &[u8]| {
+        response_diagnostic(
+            status,
+            media,
+            if EAGER {
+                id.as_deref()
+            } else {
+                diagnostic_id(headers)
+            },
+            bytes,
+        )
+    };
+    if status == 200 && media == "text/event-stream" {
+        consume_response(&mut reader, timing, consume)
+    } else if status == 200 && media == "missing" {
+        let mut prefix = Vec::new();
+        std::io::Read::take(&mut reader, 256).read_until(b'\n', &mut prefix)?;
+        if !sse_prefix(&prefix) {
+            return Err(diagnostic(&prefix));
+        }
+        let prefix = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
+        consume_response(
+            &mut std::io::Cursor::new(prefix).chain(reader),
+            timing,
+            consume,
+        )
+    } else {
+        let mut bytes = Vec::new();
+        let _ = reader.take(16384).read_to_end(&mut bytes);
+        Err(diagnostic(&bytes))
+    }
 }
 fn drain_tail(reader: &mut dyn BufRead) -> io::Result<u64> {
     const LIMIT: u64 = 64 * 1024;
@@ -1021,47 +1074,20 @@ impl Connection {
         if let (Some(timing), Some(started)) = (timing, started) {
             timing.headers.set(started.elapsed());
         }
-        let mut response =
+        let response =
             response.map_err(|_| error("Responses request failed; no automatic retry"))?;
-        let status = response.status().as_u16();
-        let media = responses_media_type(&response);
-        let id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| v.len() <= 100)
-            .map(str::to_owned);
-        let mut reader = BufReader::new(ObservedRead {
-            inner: response.body_mut().as_reader(),
+        let (parts, mut body) = response.into_parts();
+        let reader = BufReader::new(ObservedRead {
+            inner: body.as_reader(),
             timing,
         });
-        if status == 200 && media == "text/event-stream" {
-            consume_response(&mut reader, timing, consume)
-        } else if status == 200 && media == "missing" {
-            // Some direct-route responses may omit the media header. Only accept
-            // a recognized SSE prefix; use the same bounded parser and completion
-            // gate. Explicit incompatible Content-Type is still rejected.
-            let mut prefix = Vec::new();
-            std::io::Read::take(&mut reader, 256).read_until(b'\n', &mut prefix)?;
-            if !sse_prefix(&prefix) {
-                return Err(response_diagnostic(status, media, id.as_deref(), &prefix));
-            }
-            let prefix = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
-            consume_response(
-                &mut std::io::Cursor::new(prefix).chain(reader),
-                timing,
-                consume,
-            )
-        } else {
-            let mut diagnostic = Vec::new();
-            let _ = reader.take(16384).read_to_end(&mut diagnostic);
-            Err(response_diagnostic(
-                status,
-                media,
-                id.as_deref(),
-                &diagnostic,
-            ))
-        }
+        consume_http::<false, _>(
+            parts.status.as_u16(),
+            &parts.headers,
+            reader,
+            timing,
+            consume,
+        )
     }
 
     fn renew(&mut self) -> io::Result<()> {
@@ -1705,6 +1731,132 @@ mod tests {
         assert!(consume_response(&mut reader, None, |_| Ok(())).is_ok());
         assert_eq!(reader.position(), 0);
     }
+    const RESPONSE_FIXTURE: &[u8] = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";
+
+    fn response_case<const EAGER: bool>(
+        status: u16,
+        headers: &ureq::http::HeaderMap,
+        wire: &[u8],
+    ) -> (io::Result<()>, u64, usize) {
+        let mut reader = std::io::Cursor::new(wire);
+        let mut bytes = 0usize;
+        let result = consume_http::<EAGER, _>(status, headers, &mut reader, None, |r| {
+            consume_smoke(r, |text| {
+                bytes += text.len();
+                std::hint::black_box(text);
+                Ok(())
+            })
+        });
+        (result, reader.position(), bytes)
+    }
+
+    #[test]
+    fn diagnostic_header_lazy_matches_eager() {
+        use ureq::http::{HeaderMap, HeaderValue};
+        for id in ["", "req_fixture", "unsafe id", &"x".repeat(101)] {
+            for (status, media, body) in [
+                (200, Some("text/event-stream"), RESPONSE_FIXTURE),
+                (200, None, RESPONSE_FIXTURE),
+                (200, None, b"<html>not SSE".as_slice()),
+                (
+                    403,
+                    Some("application/json"),
+                    br#"{"error":{"code":"denied","param":"model","message":"secret"}}"#.as_slice(),
+                ),
+                (503, Some("text/plain"), b"secret".as_slice()),
+                (200, Some("text/event-stream"), b"data: {}\n\n".as_slice()),
+                (200, Some("text/html"), b"<html>secret".as_slice()),
+            ] {
+                let mut h = HeaderMap::new();
+                h.insert("x-request-id", HeaderValue::from_str(id).unwrap());
+                if let Some(media) = media {
+                    h.insert("content-type", HeaderValue::from_str(media).unwrap());
+                }
+                let normalize = |(r, pos, n): (io::Result<()>, u64, usize)| {
+                    (r.map_err(|e| (e.kind(), e.to_string())), pos, n)
+                };
+                assert_eq!(
+                    normalize(response_case::<true>(status, &h, body)),
+                    normalize(response_case::<false>(status, &h, body))
+                );
+            }
+        }
+        let mut h = HeaderMap::new();
+        h.insert("x-request-id", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert_eq!(
+            response_case::<true>(403, &h, b"{}")
+                .0
+                .unwrap_err()
+                .to_string(),
+            response_case::<false>(403, &h, b"{}")
+                .0
+                .unwrap_err()
+                .to_string()
+        );
+    }
+
+    #[test]
+    #[ignore = "matched isolated response diagnostic A/B"]
+    fn diagnostic_header_ab() {
+        use crate::process::probe::snapshot;
+        use std::hint::black_box;
+        use ureq::http::{HeaderMap, HeaderValue};
+        for (case, status, media, wire) in [
+            ("sse", 200, Some("text/event-stream"), RESPONSE_FIXTURE),
+            ("missing", 200, None, RESPONSE_FIXTURE),
+            (
+                "error",
+                403,
+                Some("application/json"),
+                br#"{"error":{"code":"denied","param":"model","message":"secret"}}"#.as_slice(),
+            ),
+            ("missing-error", 200, None, b"<html>invalid".as_slice()),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-request-id",
+                HeaderValue::from_static("req_0123456789abcdef0123456789abcdef"),
+            );
+            if let Some(media) = media {
+                headers.insert("content-type", HeaderValue::from_static(media));
+            }
+            let mut samples = [[0u128; 51]; 2];
+            let mut counts = [(0u64, 0u64); 2];
+            let [a, b] = &mut samples;
+            for (round, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                let pair = [a, b];
+                for arm in [round % 2, 1 - round % 2] {
+                    let before = snapshot();
+                    let t = Instant::now();
+                    for _ in 0..256 {
+                        let result = if arm == 0 {
+                            response_case::<true>(status, black_box(&headers), black_box(wire))
+                        } else {
+                            response_case::<false>(status, black_box(&headers), black_box(wire))
+                        };
+                        assert_eq!(result.0.is_ok(), case == "sse" || case == "missing");
+                        drop(black_box(result));
+                    }
+                    *pair[arm] = t.elapsed().as_nanos() / 256;
+                    let after = snapshot();
+                    counts[arm].0 += after.0 - before.0;
+                    counts[arm].1 += after.1 - before.1;
+                }
+            }
+            for arm in 0..2 {
+                samples[arm].sort_unstable();
+                println!(
+                    "S3 case={case} arm={arm} p50_ns={} p95_ns={} alloc={} bytes={} ops={}",
+                    samples[arm][25],
+                    samples[arm][48],
+                    counts[arm].0,
+                    counts[arm].1,
+                    51 * 256
+                );
+            }
+        }
+    }
+
     #[test]
     fn response_errors_are_bounded_and_do_not_echo_messages() {
         let diagnostic = response_diagnostic(403, "application/json", Some("req_fixture"), br#"{"error":{"code":"subscription_sharing_user_not_eligible","param":"model","message":"secret text"}}"#).to_string();
