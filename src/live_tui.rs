@@ -145,10 +145,15 @@ impl View {
                 tail.observe(&event, height);
                 Ok(())
             })?;
-            self.transcript
-                .replay(&mut self.screen, region, self.shell.detail, |visitor| {
-                    tail.visit(runtime, session, visitor)
-                })?;
+            if let Err(e) =
+                self.transcript
+                    .replay(&mut self.screen, region, self.shell.detail, |visitor| {
+                        tail.visit(runtime, session, visitor)
+                    })
+            {
+                runtime.close(session)?;
+                return Err(e);
+            }
             session
         } else {
             self.transcript
@@ -894,21 +899,68 @@ fn prepare_admitted<'a, C: TextConnection>(
     Ok(Some((turn, request)))
 }
 
+#[cfg(all(unix, not(feature = "fixtures")))]
+fn switch_journal(
+    runtime: &mut Runtime,
+    old: SessionId,
+    view: &mut View,
+    path: &Path,
+    reopen: bool,
+) -> io::Result<SessionId> {
+    view.history = 0;
+    view.cursor = Default::default();
+    let next = if reopen {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(io::Error::other("unsafe session journal"));
+        }
+        view.open_history(runtime, path)?
+    } else {
+        let next = runtime.create_draft(path)?;
+        if let Err(e) = view.replay(runtime, next) {
+            runtime.close(next)?;
+            return Err(e);
+        }
+        next
+    };
+    if let Err(e) = runtime.close(old) {
+        runtime.close(next)?;
+        return Err(e);
+    }
+    view.shell.path(next, path);
+    editor_header(&mut view.screen, runtime, next, &view.shell);
+    Ok(next)
+}
+
 pub(super) fn run<C: TextConnection>(
     path: &Path,
     selection: Option<(&Path, &str)>,
     reopen: bool,
 ) -> io::Result<()> {
-    run_inner::<C>(path, selection, reopen, false)
+    run_inner::<C>(
+        path,
+        selection,
+        reopen,
+        false,
+        #[cfg(all(unix, not(feature = "fixtures")))]
+        None,
+    )
 }
 
 #[cfg(all(unix, not(feature = "fixtures")))]
-pub(super) fn run_managed(path: &Path) -> io::Result<()> {
+pub(super) fn run_managed(workspace: super::launcher::Workspace) -> io::Result<()> {
     #[cfg(any(feature = "chatgpt-plan", feature = "claude-api"))]
     type Connection = super::live_provider::ManagedConnection;
     #[cfg(not(any(feature = "chatgpt-plan", feature = "claude-api")))]
     type Connection = super::live_provider::SelectedConnection;
-    run_inner::<Connection>(path, None, false, true)
+    let path = workspace.path();
+    let reopen = workspace.reopen()?;
+    run_inner::<Connection>(&path, None, reopen, true, Some(workspace))
 }
 
 fn run_inner<C: TextConnection>(
@@ -916,6 +968,7 @@ fn run_inner<C: TextConnection>(
     selection: Option<(&Path, &str)>,
     reopen: bool,
     managed: bool,
+    #[cfg(all(unix, not(feature = "fixtures")))] mut workspace: Option<super::launcher::Workspace>,
 ) -> io::Result<()> {
     #[cfg(unix)]
     let mut connection: Option<C> = None;
@@ -942,7 +995,8 @@ fn run_inner<C: TextConnection>(
         model,
         effort: (selection.is_some() && C::SUPPORTS_EFFORT).then_some(Default::default()),
     };
-    let session = if reopen {
+    #[allow(unused_mut)]
+    let mut session = if reopen {
         view.open_history(&mut runtime, path)?
     } else {
         let session = runtime.create_draft(path)?;
@@ -954,11 +1008,23 @@ fn run_inner<C: TextConnection>(
     if reopen && runtime.phase(session)? != Phase::Idle {
         connection.take();
     }
+    #[cfg(all(unix, not(feature = "fixtures")))]
+    let mut history_allowed = !reopen;
+    #[cfg(all(unix, not(feature = "fixtures")))]
+    if let Some(ws) = &workspace {
+        if let Some(saved) = ws.selection() {
+            view.model = Some(saved.model.as_str().into());
+            view.effort = saved.requested_effort();
+        }
+        if !reopen {
+            ws.save()?;
+        }
+    }
     let mut out = terminal::output();
     let mut scratch = String::new();
     view.draw(
         runtime.phase(session)?,
-        managed.then_some("Ctrl+O Provider / Ctrl+P Help"),
+        managed.then_some("Ctrl+S Sessions / Ctrl+O Provider"),
         &mut out,
     )?;
     loop {
@@ -1011,7 +1077,7 @@ fn run_inner<C: TextConnection>(
                         "No provider / Ctrl+J newline"
                     },
                     if managed {
-                        "Ctrl+O provider / ovvu auth list"
+                        "Ctrl+S sessions / Ctrl+N new / Ctrl+O provider"
                     } else {
                         "Wheel/PgUp/PgDn history / Ctrl+End latest"
                     },
@@ -1040,12 +1106,67 @@ fn run_inner<C: TextConnection>(
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
             #[cfg(all(unix, not(feature = "fixtures")))]
+            Key::Sessions | Key::New
+                if managed && matches!(phase, Phase::Idle | Phase::Unresolved) =>
+            {
+                let ws = workspace.as_mut().expect("managed workspace");
+                let target = if key == Some(Key::New) {
+                    Some((ws.new_name()?, false))
+                } else {
+                    let names = ws.sessions()?;
+                    match pick(
+                        &mut view.screen,
+                        &mut out,
+                        &mut scratch,
+                        "Sessions",
+                        (names.len() + 2, |i| match i {
+                            0 => ws.name(),
+                            1 => "New session",
+                            _ => &names[i - 2],
+                        }),
+                        0,
+                        Key::Sessions,
+                    )? {
+                        Pick::Quit => break,
+                        Pick::Back | Pick::Select(0) => None,
+                        Pick::Select(1) => Some((ws.new_name()?, false)),
+                        Pick::Select(i) => Some((names[i - 2].clone(), true)),
+                    }
+                };
+                if let Some((name, existing)) = target {
+                    if !ws.can_switch(&view.editor, &name) {
+                        notice = Some("Draft capacity reached; finish or clear a draft");
+                    } else {
+                        let target = ws.path_for(&name);
+                        let previous_history = view.history;
+                        let previous_cursor = view.cursor;
+                        match switch_journal(&mut runtime, session, &mut view, &target, existing) {
+                            Ok(next) => {
+                                session = next;
+                                ws.switched(name, &mut view.editor)?;
+                                history_allowed = !existing;
+                            }
+                            Err(_) => {
+                                view.history = previous_history;
+                                view.cursor = previous_cursor;
+                                view.shell.path(session, &ws.path());
+                                view.replay(&mut runtime, session)?;
+                                notice =
+                                    Some("Cannot open session; check lock or journal integrity");
+                            }
+                        }
+                    }
+                }
+                view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
+            }
+            #[cfg(all(unix, not(feature = "fixtures")))]
             Key::Open | Key::ModelPicker
                 if managed
                     && phase == Phase::Idle
-                    && (key == Some(Key::Open) || connection.is_none()) =>
+                    && (key == Some(Key::Open) || view.model.is_none()) =>
             {
-                use super::launcher::{Provider, selected_profile};
+                use super::launcher::{Provider, Selection, selected_profile};
+                let ws = workspace.as_mut().expect("managed workspace");
                 let labels = [
                     "Offline",
                     if Provider::ChatGpt.blocked().is_none() {
@@ -1061,10 +1182,9 @@ fn run_inner<C: TextConnection>(
                     "GitHub Copilot (blocked)",
                     "Amazon Quick (blocked)",
                 ];
-                let current = connection
-                    .as_ref()
-                    .and_then(TextConnection::provider)
-                    .and_then(|p| Provider::ALL.iter().position(|&x| x == p))
+                let current = ws
+                    .selection()
+                    .and_then(|s| Provider::ALL.iter().position(|&x| x == s.provider))
                     .map_or(0, |i| i + 1);
                 match pick(
                     &mut view.screen,
@@ -1078,6 +1198,8 @@ fn run_inner<C: TextConnection>(
                     Pick::Quit => break,
                     Pick::Back => {}
                     Pick::Select(0) => {
+                        ws.select(None)?;
+                        history_allowed = false;
                         connection.take();
                         view.model = None;
                         view.effort = None;
@@ -1086,7 +1208,10 @@ fn run_inner<C: TextConnection>(
                         let provider = Provider::ALL[i - 1];
                         if provider.blocked().is_some() {
                             notice = Some("Provider unavailable");
-                        } else if current == i {
+                        } else if current == i
+                            && connection.is_some()
+                            && ws.selection().is_some_and(Selection::profile_current)
+                        {
                             notice = Some("Already selected / Ctrl+K Model");
                         } else if let Ok(profile) = selected_profile(provider) {
                             // Even within a fresh shell, any existing record has
@@ -1151,10 +1276,20 @@ fn run_inner<C: TextConnection>(
                                 }
                                 match result {
                                     Ok(Some(c)) => {
-                                        view.model = Some(c.model());
-                                        view.effort =
-                                            c.supports_effort().then_some(Default::default());
+                                        let model = c.model();
+                                        let effort = c
+                                            .supports_effort()
+                                            .then_some(ovvu::runtime::Effort::Auto);
+                                        ws.select(Some(Selection {
+                                            provider,
+                                            profile,
+                                            model: model.to_string(),
+                                            effort: effort.map(|e| e.label().to_owned()),
+                                        }))?;
+                                        view.model = Some(model);
+                                        view.effort = effort;
                                         connection = Some(c);
+                                        history_allowed = true;
                                     }
                                     Ok(None) => {}
                                     Err(_) => notice = Some("Cannot connect; check ovvu auth list"),
@@ -1175,7 +1310,8 @@ fn run_inner<C: TextConnection>(
             Key::ModelPicker if view.model.is_some() && phase == Phase::Idle => {
                 view.draw(phase, Some("Loading models..."), &mut out)?;
                 let mut quit = false;
-                let choose = |choices: &ovvu::provider_wire::ModelChoices, current| match pick(
+                #[allow(unused_mut)]
+                let mut choose = |choices: &ovvu::provider_wire::ModelChoices, current| match pick(
                     &mut view.screen,
                     &mut out,
                     &mut scratch,
@@ -1194,13 +1330,42 @@ fn run_inner<C: TextConnection>(
                 let result = if let Some(c) = connection.as_mut() {
                     c.choose_model(choose)
                 } else {
-                    let (profile, _) = selection.expect("explicit selected provider");
-                    choose_connection(
-                        &mut connection,
-                        profile,
-                        view.model.as_deref().expect("selected model"),
-                        choose,
-                    )
+                    #[cfg(all(unix, not(feature = "fixtures")))]
+                    if let Some(ws) = &workspace {
+                        let saved = ws.selection().expect("saved selection");
+                        if !saved.profile_current() {
+                            Err(io::Error::other("profile binding changed"))
+                        } else {
+                            C::open_managed(saved.provider, &saved.profile, |choices| {
+                                let current =
+                                    choices.iter().position(|m| m == saved.model).unwrap_or(0);
+                                choose(choices, current)
+                            })
+                            .map(|selected| {
+                                if let Some(c) = selected {
+                                    connection = Some(c);
+                                }
+                            })
+                        }
+                    } else {
+                        let (profile, _) = selection.expect("explicit selected provider");
+                        choose_connection(
+                            &mut connection,
+                            profile,
+                            view.model.as_deref().expect("selected model"),
+                            choose,
+                        )
+                    }
+                    #[cfg(not(all(unix, not(feature = "fixtures"))))]
+                    {
+                        let (profile, _) = selection.expect("explicit selected provider");
+                        choose_connection(
+                            &mut connection,
+                            profile,
+                            view.model.as_deref().expect("selected model"),
+                            choose,
+                        )
+                    }
                 };
                 if quit {
                     break;
@@ -1214,6 +1379,13 @@ fn run_inner<C: TextConnection>(
                         view.effort = Some(Default::default());
                     }
                     view.model = Some(model);
+                    #[cfg(all(unix, not(feature = "fixtures")))]
+                    if let Some(ws) = &mut workspace {
+                        let mut saved = ws.selection().expect("selected provider").clone();
+                        saved.model = view.model.as_deref().expect("selected model").to_owned();
+                        saved.effort = view.effort.map(|e| e.label().to_owned());
+                        ws.select(Some(saved))?;
+                    }
                 }
                 view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
             }
@@ -1229,7 +1401,15 @@ fn run_inner<C: TextConnection>(
                     view.effort.unwrap_or_default() as usize,
                     Key::EffortPicker,
                 )? {
-                    Pick::Select(i) => view.effort = Some(Effort::ALL[i]),
+                    Pick::Select(i) => {
+                        view.effort = Some(Effort::ALL[i]);
+                        #[cfg(all(unix, not(feature = "fixtures")))]
+                        if let Some(ws) = &mut workspace {
+                            let mut saved = ws.selection().expect("selected provider").clone();
+                            saved.effort = Some(Effort::ALL[i].label().to_owned());
+                            ws.select(Some(saved))?;
+                        }
+                    }
                     Pick::Back => {}
                     Pick::Quit => break,
                 }
@@ -1244,6 +1424,68 @@ fn run_inner<C: TextConnection>(
             }
             #[cfg(unix)]
             Key::Enter if phase == Phase::Idle && !view.editor.text().trim().is_empty() => {
+                #[cfg(all(unix, not(feature = "fixtures")))]
+                if let Some(ws) = &workspace {
+                    let saved = ws.selection().expect("selected provider");
+                    if connection.is_none() {
+                        if !saved.profile_current() {
+                            view.draw(
+                                phase,
+                                Some("Profile binding changed; Ctrl+O reselect"),
+                                &mut out,
+                            )?;
+                            continue;
+                        }
+                        view.draw(phase, Some("Connecting..."), &mut out)?;
+                        match C::restore_managed(saved.provider, &saved.profile, &saved.model) {
+                            Ok(c) => connection = Some(c),
+                            Err(_) => {
+                                view.draw(
+                                    phase,
+                                    Some("Cannot connect; Ctrl+K choose model / Ctrl+O provider"),
+                                    &mut out,
+                                )?;
+                                continue;
+                            }
+                        }
+                    }
+                    if !history_allowed {
+                        if runtime.visit(session, |_| Ok(()))? != 0 {
+                            let title = match saved.provider {
+                                super::launcher::Provider::ChatGpt => {
+                                    "Send existing history to ChatGPT?"
+                                }
+                                super::launcher::Provider::Claude => {
+                                    "Send existing history to Claude (metered)?"
+                                }
+                                _ => "Send existing history?",
+                            };
+                            let options =
+                                ["Cancel", "Authorize configured account for this session"];
+                            match pick(
+                                &mut view.screen,
+                                &mut out,
+                                &mut scratch,
+                                title,
+                                (options.len(), |i| options[i]),
+                                0,
+                                Key::Open,
+                            )? {
+                                Pick::Select(1) => {}
+                                Pick::Quit => break,
+                                _ => {
+                                    view.draw(
+                                        phase,
+                                        Some("History transfer not authorized"),
+                                        &mut out,
+                                    )?;
+                                    continue;
+                                }
+                            }
+                        }
+                        history_allowed = true;
+                    }
+                }
                 let selected = match if let Some(c) = connection.as_mut() {
                     Ok(c)
                 } else {
@@ -1329,11 +1571,15 @@ fn run_inner<C: TextConnection>(
             // No further turn is admitted. Worker has joined, so release the
             // scoped Agent, token and profile lock; keep the local journal/UI.
             connection.take();
+            #[cfg(all(unix, not(feature = "fixtures")))]
+            {
+                history_allowed = false;
+            }
         }
         view.draw(
             phase,
             notice.or_else(|| {
-                (managed && view.model.is_none()).then_some("Ctrl+O Provider / Ctrl+P Help")
+                (managed && view.model.is_none()).then_some("Ctrl+S Sessions / Ctrl+O Provider")
             }),
             &mut out,
         )?;
@@ -2723,6 +2969,107 @@ mod tests {
         }
         r.close(id).unwrap();
         (results, times)
+    }
+
+    #[cfg(not(feature = "fixtures"))]
+    #[test]
+    fn switch_keeps_old_journal_on_lock_or_corruption_and_matches_fresh_projection() {
+        let old = Temp::new();
+        let target = Temp::new();
+        let bad = Temp::new();
+        tail_fixture(&old.0, 0, 1, 1, false);
+        tail_fixture(&target.0, 1, 12, 8, false);
+        fs::write(&bad.0, b"not a journal").unwrap();
+        let (mut r, id, mut v) = navigation_view(&old.0, Detail::Compact, (100, 24));
+        v.editor.insert("my draft").unwrap();
+        let locked = Journal::open(&target.0, false).unwrap();
+        assert!(switch_journal(&mut r, id, &mut v, &target.0, true).is_err());
+        assert!(switch_journal(&mut r, id, &mut v, &bad.0, true).is_err());
+        assert_eq!(r.sessions().collect::<Vec<_>>(), vec![id]);
+        assert_eq!(v.editor.text(), "my draft");
+        drop(locked);
+        let before = fs::read(&target.0).unwrap();
+        let next = switch_journal(&mut r, id, &mut v, &target.0, true).unwrap();
+        assert_ne!(id, next);
+        assert!(r.phase(id).is_err());
+        assert_eq!(r.sessions().collect::<Vec<_>>(), vec![next]);
+        assert_eq!(v.editor.text(), "my draft");
+        v.editor.clear();
+        v.screen.invalidate();
+        let mut actual = Vec::new();
+        v.draw(r.phase(next).unwrap(), None, &mut actual).unwrap();
+        r.close(next).unwrap();
+        let (mut fresh, fresh_id, mut fv) = navigation_view(&target.0, Detail::Compact, (100, 24));
+        let mut expected = Vec::new();
+        fv.draw(fresh.phase(fresh_id).unwrap(), None, &mut expected)
+            .unwrap();
+        fresh.close(fresh_id).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(fs::read(&target.0).unwrap(), before);
+    }
+
+    #[cfg(not(feature = "fixtures"))]
+    #[test]
+    #[ignore = "matched session-switch versus fresh native view reopen, local projection"]
+    fn session_switch_ab() {
+        use std::{hint::black_box, time::Instant};
+        let old = Temp::new();
+        tail_fixture(&old.0, 0, 1, 1, false);
+        for turns in [1, 16, 128] {
+            let target = Temp::new();
+            tail_fixture(&target.0, 1, turns, 8, false);
+            let original = fs::read(&target.0).unwrap();
+            let mut rows = [[0u128; 21]; 2];
+            let [a, b] = &mut rows;
+            for (round, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                let pair = [a, b];
+                let mut evidence = [Vec::new(), Vec::new()];
+                for arm in [round % 2, 1 - round % 2] {
+                    let (mut r, id, mut v) = navigation_view(&old.0, Detail::Compact, (100, 24));
+                    let start = Instant::now();
+                    let next = if arm == 0 {
+                        r.close(id).unwrap();
+                        drop(r);
+                        drop(v);
+                        (r, v) = (
+                            Runtime::default(),
+                            View {
+                                screen: Screen::new(100, 24).unwrap(),
+                                transcript: Transcript::default(),
+                                editor: Editor::default(),
+                                shell: Shell {
+                                    detail: Detail::Compact,
+                                    ..Default::default()
+                                },
+                                history: 0,
+                                cursor: Default::default(),
+                                model: Some("gpt-6-luna".into()),
+                                effort: Some(Default::default()),
+                            },
+                        );
+                        v.open_history(&mut r, black_box(&target.0)).unwrap()
+                    } else {
+                        switch_journal(&mut r, id, &mut v, black_box(&target.0), true).unwrap()
+                    };
+                    v.screen.invalidate();
+                    v.draw(r.phase(next).unwrap(), None, &mut evidence[arm])
+                        .unwrap();
+                    *pair[arm] = start.elapsed().as_nanos();
+                    r.close(next).unwrap();
+                }
+                assert_eq!(evidence[0], evidence[1]);
+            }
+            assert_eq!(fs::read(&target.0).unwrap(), original);
+            for (arm, samples) in rows.iter_mut().enumerate() {
+                samples.sort_unstable();
+                println!(
+                    "B2-switch turns={turns} bytes={} arm={arm} p50_ns={} p95_ns={} pairs=21",
+                    original.len(),
+                    samples[10],
+                    samples[19]
+                );
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Provider {
     ChatGpt,
     Claude,
@@ -166,6 +167,26 @@ fn nonce() -> io::Result<String> {
             .as_nanos()
     ))
 }
+fn write_private(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    create_dir(root)?;
+    let temp = root.join(format!(".write-{}", nonce()?));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&temp, root.join(name))?;
+        fs::File::open(root)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 fn bind(root: &Path, provider: Provider, path: &Path) -> io::Result<()> {
     check_dir(path)?;
     if !configured(provider, path)? {
@@ -176,24 +197,11 @@ fn bind(root: &Path, provider: Provider, path: &Path) -> io::Result<()> {
         .to_str()
         .filter(|v| v.len() <= 4096 && !v.chars().any(char::is_control))
         .ok_or_else(|| io::Error::other("invalid profile path"))?;
-    create_dir(root)?;
-    let temp = root.join(format!(".profile-{}", nonce()?));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    let result = (|| {
-        f.write_all(value.as_bytes())?;
-        f.sync_all()?;
-        // Never follow the destination; rename replaces only its directory entry.
-        fs::rename(&temp, binding(root, provider))?;
-        fs::File::open(root)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    write_private(
+        root,
+        &format!("{}.profile", provider.name()),
+        value.as_bytes(),
+    )
 }
 
 fn list(root: &Path, out: &mut impl Write) -> io::Result<()> {
@@ -262,6 +270,210 @@ pub(super) fn auth(mut args: impl Iterator<Item = String>) -> io::Result<()> {
     }
 }
 
+// A preference is not authorization. No credentials or conversation bytes
+// are written here. Re-admit the selected model/account on the first action.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Selection {
+    pub provider: Provider,
+    pub profile: PathBuf,
+    pub model: String,
+    pub effort: Option<String>,
+}
+impl Selection {
+    fn valid(&self) -> bool {
+        !self.model.is_empty()
+            && self.model.len() <= 256
+            && self.model.bytes().all(|b| b.is_ascii_graphic())
+            && self.profile.is_absolute()
+            && self
+                .profile
+                .to_str()
+                .is_some_and(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+            && match self.provider {
+                Provider::ChatGpt => self
+                    .effort
+                    .as_deref()
+                    .is_some_and(|e| ovvu::runtime::Effort::ALL.iter().any(|v| v.label() == e)),
+                Provider::Claude => self.effort.is_none(),
+                _ => false,
+            }
+    }
+    pub(super) fn requested_effort(&self) -> Option<ovvu::runtime::Effort> {
+        self.effort.as_deref().and_then(|e| {
+            ovvu::runtime::Effort::ALL
+                .into_iter()
+                .find(|v| v.label() == e)
+        })
+    }
+    pub(super) fn profile_current(&self) -> bool {
+        selected_profile(self.provider).ok().as_ref() == Some(&self.profile)
+    }
+}
+
+#[derive(Default, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    session: String,
+    selection: Option<Selection>,
+}
+
+fn valid_session(name: &str) -> bool {
+    name.strip_prefix("session-")
+        .and_then(|s| s.strip_suffix(".bin"))
+        .is_some_and(|s| {
+            !s.is_empty()
+                && s.len() <= 96
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn read_state(root: &Path) -> io::Result<State> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("workspace.json"))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(e),
+    };
+    if !private(&file.metadata()?, false) {
+        return Err(io::Error::other("unsafe workspace state"));
+    }
+    let mut bytes = Vec::new();
+    file.take(8193).read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        return Err(io::Error::other("workspace state exceeds limit"));
+    }
+    let state: State =
+        serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid workspace state"))?;
+    if !valid_session(&state.session) || state.selection.as_ref().is_some_and(|s| !s.valid()) {
+        return Err(io::Error::other("invalid workspace selection"));
+    }
+    Ok(state)
+}
+
+pub(super) struct Workspace {
+    root: PathBuf,
+    state: State,
+    // Move only nonempty drafts and their cursors. No cached transcripts or
+    // journal copies. Unsent drafts are intentionally not written to disk.
+    drafts: Vec<(String, ovvu::composer::Editor)>,
+}
+impl Workspace {
+    fn load(root: PathBuf) -> io::Result<Self> {
+        create_dir(&root)?;
+        create_dir(&root.join("sessions"))?;
+        let mut state = read_state(&root)?;
+        if state.session.is_empty() {
+            state.session = format!("session-{}.bin", nonce()?);
+        }
+        Ok(Self {
+            root,
+            state,
+            drafts: Vec::new(),
+        })
+    }
+    pub(super) fn name(&self) -> &str {
+        &self.state.session
+    }
+    pub(super) fn path(&self) -> PathBuf {
+        self.path_for(self.name())
+    }
+    pub(super) fn path_for(&self, name: &str) -> PathBuf {
+        self.root.join("sessions").join(name)
+    }
+    pub(super) fn reopen(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(self.path()) {
+            Ok(m) if private(&m, false) => Ok(true),
+            Ok(_) => Err(io::Error::other("unsafe session journal")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    pub(super) fn selection(&self) -> Option<&Selection> {
+        self.state.selection.as_ref()
+    }
+    pub(super) fn select(&mut self, selection: Option<Selection>) -> io::Result<()> {
+        if selection.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(io::Error::other("invalid selection"));
+        }
+        if self.state.selection == selection {
+            return Ok(());
+        }
+        self.state.selection = selection;
+        self.save()
+    }
+    pub(super) fn save(&self) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&self.state).map_err(io::Error::other)?;
+        if bytes.len() > 8192 {
+            return Err(io::Error::other("workspace state exceeds limit"));
+        }
+        write_private(&self.root, "workspace.json", &bytes)
+    }
+    pub(super) fn new_name(&self) -> io::Result<String> {
+        Ok(format!("session-{}.bin", nonce()?))
+    }
+    // Bounded transient directory projection, newest generated journals
+    // first. The active journal is always reachable via the current view.
+    pub(super) fn sessions(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.root.join("sessions"))? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == self.name()
+                || !valid_session(&name)
+                || !private(&fs::symlink_metadata(entry.path())?, false)
+            {
+                continue;
+            }
+            let key = |s: &str| {
+                s.strip_suffix(".bin")
+                    .and_then(|v| v.rsplit('-').next())
+                    .and_then(|v| v.parse::<u128>().ok())
+                    .unwrap_or(0)
+            };
+            let rank = |s: &str| (self.drafts.iter().any(|(draft, _)| draft == s), key(s));
+            let pos = names
+                .partition_point(|s: &String| (rank(s), s.as_str()) > (rank(&name), name.as_str()));
+            if pos < 128 {
+                if names.len() == 128 {
+                    names.pop();
+                }
+                names.insert(pos, name);
+            }
+        }
+        Ok(names)
+    }
+    pub(super) fn can_switch(&self, editor: &ovvu::composer::Editor, target: &str) -> bool {
+        editor.text().is_empty()
+            || self.drafts.len() < 128
+            || self.drafts.iter().any(|(name, _)| name == target)
+    }
+    pub(super) fn switched(
+        &mut self,
+        target: String,
+        editor: &mut ovvu::composer::Editor,
+    ) -> io::Result<()> {
+        let old = std::mem::replace(&mut self.state.session, target);
+        let next = self
+            .drafts
+            .iter()
+            .position(|(name, _)| name == self.name())
+            .map(|i| self.drafts.swap_remove(i).1)
+            .unwrap_or_default();
+        let previous = std::mem::replace(editor, next);
+        if !previous.text().is_empty() {
+            self.drafts.push((old, previous));
+        }
+        self.save()
+    }
+}
+
 pub(super) fn run() -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
@@ -269,17 +481,76 @@ pub(super) fn run() -> io::Result<()> {
             "launcher requires a terminal; use explicit ovvu commands for noninteractive work",
         ));
     }
-    let root = root()?;
-    create_dir(&root)?;
-    let sessions = root.join("sessions");
-    create_dir(&sessions)?;
-    let path = sessions.join(format!("session-{}.bin", nonce()?));
-    super::live_tui::run_managed(&path)
+    super::live_tui::run_managed(Workspace::load(root()?)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_preferences_and_drafts_roundtrip_without_credentials() {
+        let root = std::env::temp_dir().join(format!("ovvu-workspace-{}", nonce().unwrap()));
+        let mut ws = Workspace::load(root.clone()).unwrap();
+        let first = ws.name().to_owned();
+        assert!(!ws.reopen().unwrap());
+        ovvu::journal::Journal::create(&ws.path()).unwrap();
+        let saved = Selection {
+            provider: Provider::ChatGpt,
+            profile: root.join("never-open-profile"),
+            model: "gpt-fixture".into(),
+            effort: Some("high".into()),
+        };
+        ws.select(Some(saved.clone())).unwrap();
+        let second = ws.new_name().unwrap();
+        ovvu::journal::Journal::create(&ws.path_for(&second)).unwrap();
+        let mut editor = ovvu::composer::Editor::default();
+        editor.insert("abc").unwrap();
+        editor.edit("left").unwrap();
+        ws.switched(second.clone(), &mut editor).unwrap();
+        assert!(editor.text().is_empty());
+        editor.insert("other").unwrap();
+        ws.switched(first.clone(), &mut editor).unwrap();
+        editor.insert("X").unwrap();
+        assert_eq!(editor.text(), "abXc");
+        ws.switched(second.clone(), &mut editor).unwrap();
+        assert_eq!(editor.text(), "other");
+        assert_eq!(ws.sessions().unwrap(), vec![first.clone()]);
+        let reopened = Workspace::load(root.clone()).unwrap();
+        assert!(reopened.reopen().unwrap());
+        assert_eq!(reopened.name(), second);
+        assert_eq!(reopened.selection(), Some(&saved));
+        assert_eq!(
+            reopened.selection().unwrap().requested_effort(),
+            Some(ovvu::runtime::Effort::High)
+        );
+        let state = fs::read(root.join("workspace.json")).unwrap();
+        assert!(!String::from_utf8_lossy(&state).contains("other"));
+        assert!(!String::from_utf8_lossy(&state).contains("abXc"));
+        assert!(!saved.profile.exists());
+        assert_eq!(
+            fs::metadata(root.join("workspace.json")).unwrap().mode() & 0o077,
+            0
+        );
+        // Reject unsafe state rather than treating it as authorization.
+        write_private(
+            &root,
+            "workspace.json",
+            br#"{"session":"../escape.bin","selection":null}"#,
+        )
+        .unwrap();
+        assert!(Workspace::load(root.clone()).is_err());
+        write_private(&root, "workspace.json", &state).unwrap();
+        let link = root.join("sessions").join("session-symlink.bin");
+        std::os::unix::fs::symlink(ws.path(), &link).unwrap();
+        assert!(
+            !reopened
+                .sessions()
+                .unwrap()
+                .contains(&"session-symlink.bin".to_owned())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn path_bindings_are_private_and_no_secret_is_read_by_list() {
         let root = std::env::temp_dir().join(format!("ovvu-auth-{}", nonce().unwrap()));

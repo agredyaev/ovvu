@@ -14,7 +14,8 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 - [x] A/S6: neutral byte growth/IEEE CRC ownership; retain protocol-specific writer wrappers after rejected shared-writer A/B.
 - [x] A/S7: compact transient picker IDs, common selection and CLI parsing; matched catalog A/B.
 - [x] B1 correction: direct composer TUI, managed auth list/login/use, in-TUI provider/model selection and explicit transfer consent. Native PTY A/B blocked.
-- [ ] B2: in-shell session switching, draft retention and durable provider/account provenance (S14).
+- [x] B2: persist last session and selected provider/model/effort; lazy re-admission, explicit history consent on reopen; bounded session switching with in-process draft ownership; matched switch A/B.
+- [ ] B3: durable provider/account provenance (S14), persistent unsent drafts if required and native shell acceptance. Existing reopen/switch uses explicit history-transfer consent instead of implicit identity trust.
 - [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
 - [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
 - [ ] E: no-fixtures release, offline regressions, authorized E2E and native performance; report blocked provider/platform gates.
@@ -151,6 +152,20 @@ Native A/B outside Rivet sandbox:
 ```sh
 uv run --offline --no-project python tests/launcher_pty.py target/release/ovvu --output target/b1-launcher-pty.json
 ```
+
+### B2 — resume workspace and switch sessions
+
+No-argument launch restores the last selected journal, provider/model and requested effort from private bounded workspace.json in OVVU_HOME (default ~/.ovvu). No provider calls or credential reads at startup. First send lazily admits the saved profile/model; a changed profile binding requires re-selection. Preferences do not prove account identity. An existing journal requires explicit history-transfer consent before a request is prepared for the selected destination after reopen or session switch. No silent provider fallback. Ctrl+N creates a new journal; Ctrl+S lists up to 128 other managed journals, prioritizing in-process drafts and recent generated names. Switch admits the target while the old journal is locked, then closes the old handle. One Runtime and one View; only nonempty drafts and their cursors are moved into bounded transient storage. Drafts are not persisted across process exit. Last session and settings are atomically saved with private permissions; V1 journal format unchanged. This is sequential session navigation, not concurrent live agents.
+
+Matched local switch A/B, 21 alternating pairs per size: A closes the old journal and reconstructs Runtime/View before opening the same target; B reuses Runtime/View and admits the target before closing the old handle. Both force full ANSI output for equality; original target journal bytes unchanged. Does not include workspace state fsync, modal input, process startup or network.
+
+| Prior turns | Bytes | A/B p50 us | A/B p95 us |
+| --- | ---: | ---: | ---: |
+| 1 | 7149 | 408.000 / 423.584 | 589.334 / 583.000 |
+| 16 | 114264 | 704.750 / 722.917 | 1414.375 / 1411.875 |
+| 128 | 914056 | 1135.000 / 1137.834 | 3324.958 / 3627.625 |
+
+Selected for functionality and safe rollback/one-owner reuse, not acceleration: p50 +3.8%, +2.6%, +0.25%; large-history p95 +9.1%. Raw log target/b2-session-switch-ab.log. Exact frame/journal oracle and lock/corruption rejection pass; workspace round-trip tests check restored model/effort/session, preserved draft cursor, no credential read, private state and symlink rejection. Native PTY/startup/CPU/RSS remain unqualified. Explicit transfer consent is an interim boundary; do not claim durable account provenance or real concurrent execution.
 
 ## Build and test
 

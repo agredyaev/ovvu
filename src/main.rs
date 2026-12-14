@@ -513,7 +513,7 @@ impl Shell {
         }
         #[cfg(not(feature = "fixtures"))]
         {
-            debug_assert_eq!(id.number(), 1);
+            let _ = id;
             self.label = label;
         }
     }
@@ -529,7 +529,10 @@ impl Shell {
         #[cfg(feature = "fixtures")]
         let label = self.labels.get(id.number() - 1);
         #[cfg(not(feature = "fixtures"))]
-        let label = (id.number() == 1).then_some(&self.label);
+        let label = {
+            let _ = id;
+            Some(&self.label)
+        };
         label
             .map(|b| {
                 let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());

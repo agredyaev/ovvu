@@ -34,16 +34,16 @@ pub(super) trait TextConnection: Sized {
     }
 
     #[cfg(all(unix, not(feature = "fixtures")))]
-    fn provider(&self) -> Option<super::launcher::Provider> {
-        None
-    }
-
-    #[cfg(all(unix, not(feature = "fixtures")))]
     fn open_managed(
         _: super::launcher::Provider,
         _: &Path,
         _: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
     ) -> io::Result<Option<Self>> {
+        Err(io::Error::other("provider unavailable"))
+    }
+
+    #[cfg(all(unix, not(feature = "fixtures")))]
+    fn restore_managed(_: super::launcher::Provider, _: &Path, _: &str) -> io::Result<Self> {
         Err(io::Error::other("provider unavailable"))
     }
 
@@ -317,15 +317,6 @@ impl TextConnection for ManagedConnection {
             Self::Claude(_) => false,
         }
     }
-    fn provider(&self) -> Option<super::launcher::Provider> {
-        use super::launcher::Provider;
-        Some(match self {
-            #[cfg(feature = "chatgpt-plan")]
-            Self::ChatGpt(_) => Provider::ChatGpt,
-            #[cfg(feature = "claude-api")]
-            Self::Claude(_) => Provider::Claude,
-        })
-    }
     fn open_managed(
         provider: super::launcher::Provider,
         path: &Path,
@@ -341,6 +332,22 @@ impl TextConnection for ManagedConnection {
             #[cfg(feature = "claude-api")]
             Provider::Claude => ovvu::claude_api::Connection::open_initial_picker(path, choose)
                 .map(|c| c.map(Self::Claude)),
+            _ => Err(io::Error::other("provider unavailable")),
+        }
+    }
+    fn restore_managed(
+        provider: super::launcher::Provider,
+        path: &Path,
+        model: &str,
+    ) -> io::Result<Self> {
+        use super::launcher::Provider;
+        match provider {
+            #[cfg(feature = "chatgpt-plan")]
+            Provider::ChatGpt => {
+                ovvu::chatgpt_plan::live::Connection::open(path, model).map(Self::ChatGpt)
+            }
+            #[cfg(feature = "claude-api")]
+            Provider::Claude => ovvu::claude_api::Connection::open(path, model).map(Self::Claude),
             _ => Err(io::Error::other("provider unavailable")),
         }
     }
