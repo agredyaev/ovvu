@@ -47,6 +47,11 @@ pub(super) trait TextConnection: Sized {
         Err(io::Error::other("provider unavailable"))
     }
 
+    #[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+    fn memory_connection(&mut self) -> Option<&mut ovvu::chatgpt_plan::live::Connection> {
+        None
+    }
+
     #[cfg(unix)]
     type Prepared<'a>: TextRequest + 'a
     where
@@ -306,6 +311,14 @@ impl TextConnection for ManagedConnection {
     const NOTICE: &'static str = "";
     const SUPPORTS_EFFORT: bool = false;
     type Prepared<'a> = ManagedRequest<'a>;
+    #[cfg(feature = "chatgpt-plan")]
+    fn memory_connection(&mut self) -> Option<&mut ovvu::chatgpt_plan::live::Connection> {
+        match self {
+            Self::ChatGpt(c) => Some(c),
+            #[cfg(feature = "claude-api")]
+            _ => None,
+        }
+    }
     fn valid_model(_: &str) -> bool {
         false
     }

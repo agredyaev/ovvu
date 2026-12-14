@@ -1,6 +1,9 @@
 //! Explicit single-session live text TUI. The core owns the journal;
 //! the scoped transport worker owns one request and cannot mutate UI or core.
 //! No tools, implicit history import, fallback, detached inference or retries.
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+#[path = "live_children.rs"]
+mod children;
 use super::live_provider::TextConnection;
 #[cfg(unix)]
 use super::live_provider::TextRequest;
@@ -551,6 +554,16 @@ enum Receipt {
     #[cfg(all(test, feature = "chatgpt-plan"))]
     Legacy,
     Measured(Option<ovvu::runtime::Usage>),
+    #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
+    MemoryCall(ovvu::chatgpt_memory::ToolCall),
+    #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
+    MemoryAnswer,
+}
+#[cfg(unix)]
+enum DriveExit {
+    Finished(bool),
+    #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
+    MemoryCall(ovvu::chatgpt_memory::ToolCall),
 }
 
 // One scoped worker and one bounded handoff. No detached work. The UI
@@ -561,13 +574,43 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
     (session, turn): (SessionId, TurnId),
     view: &mut View,
     out: &mut impl Write,
-    (generate, mut interrupt): (
+    (generate, interrupt): (
         impl FnOnce(&mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Receipt> + Send,
         impl FnMut(),
     ),
+    input: impl FnMut(&mut String, bool) -> io::Result<Option<Key>>,
+    geometry: impl FnMut() -> io::Result<(usize, usize)>,
+) -> io::Result<bool> {
+    match drive_round::<BATCH, WAIT_MS>(
+        runtime,
+        (session, turn),
+        view,
+        out,
+        (generate, interrupt, |_| Ok(())),
+        input,
+        geometry,
+    )? {
+        DriveExit::Finished(quit) => Ok(quit),
+        #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
+        DriveExit::MemoryCall(_) => Err(io::Error::other(
+            "unexpected tool receipt in text-only turn",
+        )),
+    }
+}
+#[cfg(unix)]
+fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
+    runtime: &mut Runtime,
+    (session, turn): (SessionId, TurnId),
+    view: &mut View,
+    out: &mut impl Write,
+    (generate, mut interrupt, mut pulse): (
+        impl FnOnce(&mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Receipt> + Send,
+        impl FnMut(),
+        impl FnMut(&mut Runtime) -> io::Result<()>,
+    ),
     mut input: impl FnMut(&mut String, bool) -> io::Result<Option<Key>>,
     mut geometry: impl FnMut() -> io::Result<(usize, usize)>,
-) -> io::Result<bool> {
+) -> io::Result<DriveExit> {
     // Establish the running chrome before any delta-only presentation.
     let result = (|| {
         view.draw(runtime.phase(session)?, None, out)?;
@@ -591,6 +634,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
             let pump =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
                     loop {
+                        pulse(runtime)?;
                         let mut dirty = false;
                         let mut disconnected = false;
                         let mut saturated = false;
@@ -738,6 +782,17 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
             }
             if let Some(receipt) = completed.filter(|_| !stopped) {
                 match receipt {
+                    #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
+                    Receipt::MemoryCall(call) => return Ok(DriveExit::MemoryCall(call)),
+                    #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
+                    Receipt::MemoryAnswer => {
+                        runtime.receive(
+                            turn,
+                            stamp()?,
+                            ProviderEvent::Terminal(ovvu::runtime::Outcome::Completed),
+                        )?;
+                        view.event(Kind::TurnCompleted, "");
+                    }
                     #[cfg(all(test, feature = "chatgpt-plan"))]
                     Receipt::Legacy => {
                         runtime.receive(
@@ -765,7 +820,7 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
                 view.replay(runtime, session)?;
                 view.draw(Phase::Unresolved, None, out)?;
             }
-            Ok(quit)
+            Ok(DriveExit::Finished(quit))
         })
     })();
     if result.is_err() {
@@ -774,6 +829,268 @@ fn drive<const BATCH: usize, const WAIT_MS: u64>(
         let _ = runtime.receive(turn, 0, ProviderEvent::Lost);
     }
     result
+}
+
+// Display the complete action, chosen scope and destination together.
+// Fail closed when exact ASCII bytes cannot fit; never approve clipped or
+// escaped content. A pasted or Enter key cannot authorize a read.
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn memory_permission(
+    view: &mut View,
+    out: &mut impl Write,
+    scratch: &mut String,
+    action: &str,
+    target: &str,
+    profile: &Path,
+) -> io::Result<Pick> {
+    let (w, h) = view.screen.size();
+    let pad = composer::padding(w);
+    let room = w.saturating_sub(2 * pad);
+    let root = target;
+    let profile = profile.to_str().unwrap_or("");
+    let exact = [action, root, profile]
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic()));
+    if !exact || room < 10 {
+        return Ok(Pick::Back);
+    }
+    let lines = 1
+        + 1
+        + root.len().div_ceil(room)
+        + 1
+        + profile.len().div_ceil(room)
+        + 1
+        + action.len().div_ceil(room);
+    if lines >= h || room < "Y allow / N deny".len() {
+        return Ok(Pick::Back);
+    }
+    view.screen.clear();
+    let mut row = 0;
+    for (text, style) in [
+        (
+            "Allow local operation and transfer of result?",
+            Style::Heading,
+        ),
+        ("Scope", Style::Muted),
+        (root, Style::Normal),
+        ("ChatGPT profile", Style::Muted),
+        (profile, Style::Normal),
+        ("Exact action", Style::Muted),
+        (action, Style::Normal),
+    ] {
+        for chunk in text.as_bytes().chunks(room) {
+            if row >= h - 1 {
+                return Ok(Pick::Back);
+            }
+            view.screen
+                .paint(row, pad, std::str::from_utf8(chunk).expect("ASCII"), style);
+            row += 1;
+        }
+    }
+    editor_footer(&mut view.screen, "Y allow / N deny", Style::Muted);
+    view.screen.draw(out)?;
+    loop {
+        if terminal::Terminal::size()? != (w, h) || !terminal::Terminal::wait_idle((w, h), None)? {
+            return Ok(Pick::Back);
+        }
+        let key = keys::read_with(&mut terminal::Terminal::read_byte, scratch)?;
+        if terminal::Terminal::size()? != (w, h) {
+            return Ok(Pick::Back);
+        }
+        match key {
+            Some(Key::Text(b'y' | b'Y')) => return Ok(Pick::Select(1)),
+            Some(Key::Text(b'n' | b'N') | Key::Cancel) => return Ok(Pick::Back),
+            None | Some(Key::Quit) => return Ok(Pick::Quit),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn memory_turn(
+    connection: &mut ovvu::chatgpt_plan::live::Connection,
+    runtime: &mut Runtime,
+    session: SessionId,
+    view: &mut View,
+    out: &mut impl Write,
+    (root, profile, mut local): (&Path, &Path, Option<ovvu::agent_tools::LocalTools>),
+) -> io::Result<bool> {
+    use ovvu::chatgpt_memory::{Exchange, Round};
+    let scope = ovvu::memory::Scope::open(root)?;
+    let mode = if local.is_some() {
+        "/agent "
+    } else {
+        "/memory "
+    };
+    let prompt = view
+        .editor
+        .text()
+        .strip_prefix(mode)
+        .expect("tool mode")
+        .trim();
+    let mut exchange = if local.is_some() {
+        Exchange::from_agent_history(
+            &connection.model(),
+            prompt,
+            view.effort.unwrap_or_default(),
+            |v| runtime.visit(session, v),
+        )?
+    } else {
+        Exchange::from_history(
+            &connection.model(),
+            prompt,
+            view.effort.unwrap_or_default(),
+            |v| runtime.visit(session, v),
+        )?
+    };
+    if view.history != 0 {
+        view.history = 0;
+        view.replay(runtime, session)?;
+    }
+    let prompt = view
+        .editor
+        .text()
+        .strip_prefix(mode)
+        .expect("tool mode")
+        .trim();
+    let turn = runtime.submit(session, stamp()?, prompt, |_, _| Ok(()))?;
+    // The local mode marker is not part of the actual user prompt.
+    view.editor.clear();
+    let mut children = children::Runs::default();
+    let result = (|| -> io::Result<bool> {
+        view.replay(runtime, session)?;
+        loop {
+            let interrupt = connection.memory_interrupt();
+            let wire = &exchange;
+            let worker = &mut *connection;
+            match drive_round::<BATCH_SIZE, BATCH_WAIT_MS>(
+                runtime,
+                (session, turn),
+                view,
+                out,
+                (
+                    move |emit| {
+                        worker
+                            .memory_round_quiet(wire, emit)
+                            .map(|round| match round {
+                                Round::Answer => Receipt::MemoryAnswer,
+                                Round::Call(call) => Receipt::MemoryCall(call),
+                            })
+                    },
+                    interrupt,
+                    |r| children.pulse(r).map(|_| ()),
+                ),
+                |scratch, saturated| {
+                    if saturated {
+                        keys::read_with(&mut terminal::Terminal::read_ready_stream_byte, scratch)
+                    } else {
+                        keys::read_with(&mut terminal::Terminal::read_stream_byte, scratch)
+                    }
+                },
+                terminal::Terminal::size,
+            )? {
+                DriveExit::Finished(quit) => {
+                    if !quit && runtime.phase(session)? == Phase::Idle && children.any_active() {
+                        return children.wait(runtime, session, view, out, root, None);
+                    }
+                    return Ok(quit);
+                }
+                DriveExit::MemoryCall(call) => {
+                    let id = exchange.admit_call(runtime, turn, stamp()?, &call)?;
+                    let mut scratch = String::new();
+                    let target = if call.is_memory() {
+                        root.to_str().unwrap_or("").to_owned()
+                    } else if call.child_action().is_some() {
+                        format!("Child journal; same account; text only; {}", root.display())
+                    } else {
+                        local
+                            .as_ref()
+                            .ok_or_else(|| io::Error::other("local tools not admitted"))?
+                            .target(call.action())?
+                    };
+                    let decision = memory_permission(
+                        view,
+                        out,
+                        &mut scratch,
+                        call.action(),
+                        &target,
+                        profile,
+                    )?;
+                    if matches!(decision, Pick::Quit) {
+                        runtime.cancel(turn, stamp()?, |_| Ok(()))?;
+                        runtime.receive(turn, stamp()?, ProviderEvent::Lost)?;
+                        return Ok(true);
+                    }
+                    let allowed = matches!(decision, Pick::Select(1));
+                    if call.is_memory() {
+                        exchange.resolve_call(runtime, &scope, id, stamp()?, &call, allowed)?;
+                    } else if let Some(action) = call.child_action() {
+                        if !allowed
+                            || (action == "session.spawn"
+                                && !children.can_spawn(root, call.action())?)
+                        {
+                            exchange.resolve_local(runtime, id, stamp()?, &call, false, |_| {
+                                Err(io::Error::other("denied child"))
+                            })?;
+                        } else if action == "session.spawn" {
+                            let receipt = children.spawn(
+                                runtime,
+                                id,
+                                call.action(),
+                                root,
+                                connection,
+                                view.effort.unwrap_or_default(),
+                            )?;
+                            exchange.finish_child_call(runtime, id, stamp()?, &call, &receipt)?;
+                        } else {
+                            runtime.approve_tool(id, stamp()?, call.action(), |_, _| Ok(()))?;
+                            let name = children::Runs::target(call.action())?;
+                            if children.wait(runtime, session, view, out, root, Some(name))? {
+                                runtime.receive(turn, 0, ProviderEvent::Lost)?;
+                                return Ok(true);
+                            }
+                            let result = children
+                                .read(runtime, session, root, name)
+                                .unwrap_or_else(|_| {
+                                    r#"{"error":"child unavailable or not linked to parent"}"#
+                                        .into()
+                                });
+                            exchange.finish_child_call(runtime, id, stamp()?, &call, &result)?;
+                        }
+                    } else {
+                        exchange.resolve_local(
+                            runtime,
+                            id,
+                            stamp()?,
+                            &call,
+                            allowed,
+                            |action| {
+                                local
+                                    .as_mut()
+                                    .expect("local tools admitted")
+                                    .execute(action)
+                            },
+                        )?;
+                    }
+                    view.history = 0;
+                    view.resize(runtime, session, terminal::Terminal::size()?)?;
+                    view.replay(runtime, session)?;
+                    view.screen.invalidate();
+                }
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = runtime.receive(turn, 0, ProviderEvent::Lost);
+    }
+    let cleanup = children.cleanup(runtime);
+    match result {
+        Err(e) => Err(e),
+        Ok(quit) => {
+            cleanup?;
+            Ok(quit)
+        }
+    }
 }
 
 enum Pick {
@@ -1498,6 +1815,64 @@ fn run_inner<C: TextConnection>(
                         continue;
                     }
                 };
+                #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
+                if view.editor.text().starts_with("/memory ")
+                    || view.editor.text().starts_with("/agent ")
+                {
+                    let Some(ws) = &workspace else {
+                        view.draw(phase, Some("Memory requires managed workspace"), &mut out)?;
+                        continue;
+                    };
+                    let Some(c) = selected.memory_connection() else {
+                        view.draw(
+                            phase,
+                            Some("Memory tools currently require ChatGPT"),
+                            &mut out,
+                        )?;
+                        continue;
+                    };
+                    let root = ws.sessions_root();
+                    let profile = &ws.selection().expect("selected profile").profile;
+                    let local = if view.editor.text().starts_with("/agent ") {
+                        match ws.local_tools() {
+                            Ok(tools) => Some(tools),
+                            Err(_) => {
+                                view.draw(
+                                    phase,
+                                    Some("Invalid local tool configuration"),
+                                    &mut out,
+                                )?;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match memory_turn(
+                        c,
+                        &mut runtime,
+                        session,
+                        &mut view,
+                        &mut out,
+                        (&root, profile, local),
+                    ) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(_) => {
+                            view.replay(&mut runtime, session)?;
+                            view.draw(
+                                runtime.phase(session)?,
+                                Some("Memory turn failed; check scope/budget"),
+                                &mut out,
+                            )?;
+                        }
+                    }
+                    if runtime.phase(session)? == Phase::Unresolved {
+                        connection.take();
+                        history_allowed = false;
+                    }
+                    continue;
+                }
                 match prepare_admitted(selected, &mut runtime, session, &mut view, stamp)? {
                     None => notice = Some("Cannot prepare request; check profile/budget"),
                     Some((turn, request)) => {

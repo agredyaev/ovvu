@@ -1096,31 +1096,24 @@ impl Connection {
         timing: Option<&RoundIo>,
         consume: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
     ) -> io::Result<T> {
-        let started = timing.map(|_| Instant::now());
-        let response = self
-            .agent
-            .post(RESPONSES_URL)
-            .header("Authorization", format!("Bearer {}", self.access_token))
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .send(request);
-        if let (Some(timing), Some(started)) = (timing, started) {
-            timing.headers.set(started.elapsed());
-        }
-        let response =
-            response.map_err(|_| error("Responses request failed; no automatic retry"))?;
-        let (parts, mut body) = response.into_parts();
-        let reader = BufReader::new(ObservedRead {
-            inner: body.as_reader(),
-            timing,
-        });
-        consume_http::<false, _>(
-            parts.status.as_u16(),
-            &parts.headers,
-            reader,
-            timing,
-            consume,
-        )
+        send_response(&self.agent, &self.access_token, request, timing, consume)
+    }
+
+    /// The profile owner admits and refreshes once; a child owns only an
+    /// ephemeral credential snapshot, independent transport and explicit brief.
+    pub fn prepare_child(
+        &mut self,
+        prompt: &str,
+        effort: super::Effort,
+    ) -> io::Result<ChildRequest> {
+        self.renew()?;
+        let mut wire = Vec::new();
+        super::encode_history_effort(&self.model, prompt, effort, &mut wire, |_| Ok(0))?;
+        Ok(ChildRequest {
+            agent: agent(),
+            token: self.access_token.clone(),
+            wire,
+        })
     }
 
     fn renew(&mut self) -> io::Result<()> {
@@ -1130,6 +1123,23 @@ impl Connection {
             validate_model(&c.agent, &token, &c.model)?;
             Ok((token, expiry))
         })
+    }
+
+    /// The TUI owns all durable state and approval. The scoped worker only
+    /// runs one bounded request. Never write diagnostics to the raw screen.
+    pub fn memory_round_quiet(
+        &mut self,
+        exchange: &crate::chatgpt_memory::Exchange,
+        emit: &mut dyn FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<crate::chatgpt_memory::Round> {
+        self.renew()?;
+        self.send_with(exchange.wire(), None, |reader| {
+            crate::chatgpt_memory::stream_mode(reader, emit, || {}, exchange.agent())
+        })
+    }
+    pub fn memory_interrupt(&self) -> impl FnMut() + use<> {
+        let agent = self.agent.clone();
+        move || agent.clone().shutdown()
     }
 
     fn memory_round(
@@ -1202,6 +1212,63 @@ impl Connection {
 
 /// Encoded request bound to the exact validated connection. Owned wire only;
 /// no history copy or credentials leave the adapter.
+// An independently interruptible operation, not a second profile owner.
+pub struct ChildRequest {
+    agent: ureq::Agent,
+    token: Box<str>,
+    wire: Vec<u8>,
+}
+pub struct ChildInterrupt(ureq::Agent);
+impl ChildInterrupt {
+    pub fn stop(&self) {
+        self.0.clone().shutdown();
+    }
+}
+impl ChildRequest {
+    pub fn interrupt(&self) -> ChildInterrupt {
+        ChildInterrupt(self.agent.clone())
+    }
+    pub fn generate(
+        self,
+        emit: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Option<super::Usage>> {
+        send_response(&self.agent, &self.token, &self.wire, None, |reader| {
+            consume_smoke_usage(reader, emit)
+        })
+    }
+}
+fn send_response<T>(
+    agent: &ureq::Agent,
+    token: &str,
+    request: &[u8],
+    timing: Option<&RoundIo>,
+    consume: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+) -> io::Result<T> {
+    let started = timing.map(|_| Instant::now());
+    let response = agent
+        .post(RESPONSES_URL)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .send(request);
+    if let (Some(timing), Some(started)) = (timing, started) {
+        timing.headers.set(started.elapsed());
+    }
+    let response = response.map_err(|_| error("Responses request failed; no automatic retry"))?;
+    let (parts, mut body) = response.into_parts();
+    let reader = BufReader::new(ObservedRead {
+        inner: body.as_reader(),
+        timing,
+    });
+    consume_http::<false, _>(
+        parts.status.as_u16(),
+        &parts.headers,
+        reader,
+        timing,
+        consume,
+    )
+}
+
 pub struct Prepared<'c> {
     connection: &'c mut Connection,
     wire: Vec<u8>,

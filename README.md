@@ -16,8 +16,10 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 - [x] B1 correction: direct composer TUI, managed auth list/login/use, in-TUI provider/model selection and explicit transfer consent. Native PTY A/B blocked.
 - [x] B2: persist last session and selected provider/model/effort; lazy re-admission, explicit history consent on reopen; bounded session switching with in-process draft ownership; matched switch A/B.
 - [ ] B3: durable provider/account provenance (S14), persistent unsent drafts if required and native shell acceptance. Existing reopen/switch uses explicit history-transfer consent instead of implicit identity trust.
-- [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
-- [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
+- [x] C1: managed ChatGPT composer memory mode, shared tool admission/continuation, safe history replay; offline oracle and matched history A/B.
+- [ ] C2: explicit agent mode approved MCP/Skills implemented; real endpoint qualification and ordinary-turn tool support remain open.
+- [ ] C3: end-to-end memory/tool scenario on authorized provider after restart.
+- [ ] D: independent ChatGPT text child transport and durable spawn/read integrated; synthetic overlap/isolation A/B passes; real provider and general child tools qualification open.
 - [ ] E: no-fixtures release, offline regressions, authorized E2E and native performance; report blocked provider/platform gates.
 
 First vertical slice: existing authorized ChatGPT route → common shell → ordinary approved memory/tool turn → existing child delegation with independently active live turns. Claude/Copilot/Quick remain explicit directions; no entitlement or metered fallback assumptions.
@@ -166,6 +168,35 @@ Matched local switch A/B, 21 alternating pairs per size: A closes the old journa
 | 128 | 914056 | 1135.000 / 1137.834 | 3324.958 / 3627.625 |
 
 Selected for functionality and safe rollback/one-owner reuse, not acceleration: p50 +3.8%, +2.6%, +0.25%; large-history p95 +9.1%. Raw log target/b2-session-switch-ab.log. Exact frame/journal oracle and lock/corruption rejection pass; workspace round-trip tests check restored model/effort/session, preserved draft cursor, no credential read, private state and symlink rejection. Native PTY/startup/CPU/RSS remain unqualified. Explicit transfer consent is an interim boundary; do not claim durable account provenance or real concurrent execution.
+
+### C/D — approved agent path and concurrent children
+
+The no-fixtures ChatGPT composer now supports explicit `/memory <prompt>` (scoped journal tools) and `/agent <prompt>` (memory, Skills, loopback MCP and child delegation). Ordinary text turns retain their existing path. Each local effect requires an exact approval; the terminal refuses an approval surface that cannot fit completely or contains unsupported non-ASCII text. The common Runtime commits requests, approvals, results and terminal records; replay never redispatches effects. History encoding validates lifecycle and excludes raw tool metadata from ordinary later context. The shared memory request budget is 256 KiB. No new dependencies, journal format or background service.
+
+Skills: private `OVVU_HOME/skills/<name>/SKILL.md`, selected content is snapshotted as an approved tool result. MCP: `ovvu mcp use <port>`, `ovvu mcp list`, `ovvu mcp clear`; only explicitly configured loopback HTTP endpoint, approved discovery and call; bounded flat scalar JSON argument schema subset, unsupported schemas denied. Standard physical stdio and general external endpoints are not qualified.
+
+Agent mode allows at most three child operations and twelve tool calls per parent exchange. A child receives only its explicit brief, same authorized account/model/effort, independent HTTP agent and ephemeral credential snapshot; the parent remains the profile owner. No inherited tools, other project context or parent history. One bounded handoff per worker; only foreground Runtime writes journals. Existing durable parent spawn/read linkage is required for completed result collection. During child wait Ctrl+S inspects a child, Ctrl+O returns, Esc stops the inspected operation locally. No claim of remote cancellation confirmation. Workers are interrupted/joined at workflow exit; no detached work. Child selection modal and MCP I/O may stall foreground pumping. This is not a full general autonomous tool-capable multi-provider workflow.
+
+Matched offline measurements:
+
+| Path | A p50 | B p50 | A/B p95 |
+| --- | ---: | ---: | ---: |
+| History encoder, empty | 223 ns | 223 ns | 253 / 253 ns |
+| History encoder, 8 x 16 deltas | 8231 ns | 8866 ns | 8526 / 9280 ns |
+| History encoder, 64 x 16 deltas | 65097 ns | 69910 ns | 67074 / 73592 ns |
+| Memory vs agent envelope, empty history | 723 ns | 1225 ns | 745 / 1261 ns |
+| Two synthetic child operations, sequential vs overlapping | 83760 us | 47282 us | 86312 / 51168 us |
+
+History: 51 alternating matched batches, exact ordinary output, unchanged allocations, +7–8% local encoding cost for lifecycle validation. Envelope: different functionality and schema, 51 alternating matched batches of 256, 4 → 5 allocations per op; not an optimization claim. Children: 11 alternating pairs, two 30-ms simulated transport waits per case, same completed text and phase checks, median -43.6%, p95 -40.7%. Separate barrier test proves two workers simultaneously active and sibling completion after cancelling one. No live API throughput or native RSS claim. Raw logs target/c1-tool-history-ab.log, target/c2-agent-envelope-ab.log, target/d-child-overlap-ab.log.
+
+### E — current release gate
+
+- Serial release all-features: 349 passed, zero failures, 67 ignored. The initial concurrently run feature variants collided on the same CLI artifact (fixture tests executed the no-fixtures binary); invalid first run discarded, serial rerun passed.
+- No-fixtures provider-feature release: 31 binary unit tests and 3 production CLI tests passed; 18 ignored. Strict Clippy: provider-feature, all-feature, no-default configurations passed.
+- Physical MCP loopback fixture explicitly attempted: blocked at bind (PermissionDenied / Operation not permitted). Native PTY remains blocked in Rivet. Authorized provider end-to-end including restart, real tools and independent remote child cancellation, cross-platform qualification, startup/RSS/CPU, durable provider/account provenance and persistent unsent drafts remain open.
+- ChatGPT agent path implemented but not qualified live in this run. Claude text path only; Copilot and Quick authorized inference remain blocked. No paid fallback, no production readiness claim.
+
+Verdict: **offline candidate passes; final product acceptance blocked / incomplete**. Use the actual authorized provider route to close live qualification; do not treat mock or synthetic timing as product acceptance. Raw logs target/e-all-features.log, target/e-production-tests.log and target/e-loopback-blocked.log.
 
 ## Build and test
 

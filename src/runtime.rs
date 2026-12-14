@@ -166,7 +166,7 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 // One transition table for admission and replay. No external effects.
-fn transition(phase: Phase, kind: Kind, text: &str) -> io::Result<Phase> {
+pub(crate) fn transition(phase: Phase, kind: Kind, text: &str) -> io::Result<Phase> {
     use Phase::*;
     if kind == Kind::TurnCompleted {
         crate::journal::TurnStats::decode(text)?;

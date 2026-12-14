@@ -2552,6 +2552,10 @@ fn run() -> io::Result<()> {
     if command == "auth" {
         return launcher::auth(args);
     }
+    #[cfg(all(unix, not(feature = "fixtures")))]
+    if command == "mcp" {
+        return launcher::mcp(args);
+    }
     let path = args.next().ok_or_else(usage)?;
     if command == "mcp-list" {
         if args.next().is_some() {

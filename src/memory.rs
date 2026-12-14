@@ -37,7 +37,7 @@ fn private(m: &fs::Metadata, directory: bool) -> bool {
 fn valid_name(s: &str) -> bool {
     s.len() <= 128
         && !s.starts_with('.')
-        && s.ends_with(".journal")
+        && (s.ends_with(".journal") || (s.starts_with("session-") && s.ends_with(".bin")))
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }

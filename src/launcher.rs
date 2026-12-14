@@ -270,6 +270,69 @@ pub(super) fn auth(mut args: impl Iterator<Item = String>) -> io::Result<()> {
     }
 }
 
+fn mcp_port(root: &Path) -> io::Result<Option<u16>> {
+    match check_dir(root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("mcp.port"))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !private(&file.metadata()?, false) {
+        return Err(io::Error::other("unsafe MCP config"));
+    }
+    let mut value = String::new();
+    file.take(7).read_to_string(&mut value)?;
+    let port = value
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| io::Error::other("invalid MCP port"))?;
+    Ok(Some(port))
+}
+pub(super) fn mcp(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let root = root()?;
+    match args.next().as_deref() {
+        Some("list") if args.next().is_none() => {
+            match mcp_port(&root)? {
+                Some(port) => println!("local\t127.0.0.1:{port}/mcp\tconfigured (not verified)"),
+                None => println!("No configured MCP endpoint"),
+            }
+            Ok(())
+        }
+        Some("use") => {
+            let port = args
+                .next()
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(super::usage)?;
+            if args.next().is_some() {
+                return Err(super::usage());
+            }
+            write_private(&root, "mcp.port", port.to_string().as_bytes())?;
+            println!("Configured local endpoint; no request sent");
+            Ok(())
+        }
+        Some("clear") if args.next().is_none() => {
+            if mcp_port(&root)?.is_some() {
+                fs::remove_file(root.join("mcp.port"))?;
+                fs::File::open(&root)?.sync_all()?;
+            }
+            Ok(())
+        }
+        _ => Err(io::Error::other(
+            "usage: ovvu mcp list | mcp use <loopback-port> | mcp clear",
+        )),
+    }
+}
+
 // A preference is not authorization. No credentials or conversation bytes
 // are written here. Re-admit the selected model/account on the first action.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -381,6 +444,17 @@ impl Workspace {
     }
     pub(super) fn path(&self) -> PathBuf {
         self.path_for(self.name())
+    }
+    #[cfg(feature = "chatgpt-plan")]
+    pub(super) fn local_tools(&self) -> io::Result<ovvu::agent_tools::LocalTools> {
+        Ok(ovvu::agent_tools::LocalTools::new(
+            self.root.join("skills"),
+            mcp_port(&self.root)?,
+        ))
+    }
+    #[cfg(feature = "chatgpt-plan")]
+    pub(super) fn sessions_root(&self) -> PathBuf {
+        self.root.join("sessions")
     }
     pub(super) fn path_for(&self, name: &str) -> PathBuf {
         self.root.join("sessions").join(name)

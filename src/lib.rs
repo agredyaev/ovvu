@@ -1,7 +1,9 @@
 pub mod acceptance;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+pub mod agent_tools;
 pub mod catalog;
 #[cfg(all(unix, feature = "chatgpt-plan"))]
-mod chatgpt_memory;
+pub mod chatgpt_memory;
 pub mod chatgpt_plan;
 #[cfg(all(unix, feature = "claude-api"))]
 pub mod claude_api;
