@@ -2,6 +2,8 @@
 
 **Scope:** all 39 tracked Rust source files at `dfb9630`, all feature/CLI roots, including historical fixtures and all four provider directions. This replaces the earlier text-TUI-centric C4. Source inspection is not proof of dead machine code or runtime equivalence. Prior matched experiments are reused; new feature-matrix builds use release, locked/offline, no fixtures. No provider accounts, credentials, protected journals, live endpoints or billing accessed. This is a review with a ranked experimental backlog, not implementation of all proposed refactors.
 
+**Completion delta after this audit:** S1/S3/S4/S5 implemented; S2 shared framing rejected by A/B. S6 moves bounded byte growth and IEEE CRC-32 to neutral `wire.rs` (original specialized writer wrappers retained after rejected A/B). S7 uses a transient packed `ModelChoices` projection over the existing `BytesColumn`, shared selection/UI and CLI parsing; provider-specific authorization, catalog schemas and validation remain separate. The diagrams and inventory below describe the named audit baseline, not a new whole-system inventory. Current measured decisions are in README, and the next vertical slice is Product Shell (B), not more speculative hot-path refactors.
+
 Legend: solid = existing source path or explicit entry, dashed = library candidate/fixture-only or intended but unconnected product edge as labelled. Auth, inference entitlement and billing are independent.
 
 ## L1 — System context

@@ -4,6 +4,7 @@ use super::{MODELS_URL, Message, PLAN_SCOPE, RESPONSES_URL, Role};
 #[cfg(test)]
 use crate::provider_support::opaque;
 use crate::provider_support::{Local, agent, body, jwt_backend, now, random};
+use crate::provider_wire::ModelChoices;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use ring::digest;
@@ -917,7 +918,7 @@ impl Connection {
     pub fn open_picker(
         dir: &Path,
         model: &str,
-        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<Self> {
         Self::open_picker_with(dir, model, model_catalog, choose)
     }
@@ -926,13 +927,14 @@ impl Connection {
         dir: &Path,
         model: &str,
         fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
-        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<Self> {
         Self::open_admitted(dir, model, |agent, token, model| {
-            let choices = catalog_choices(fetch(agent, token)?)?;
+            let choices = super::picker_choices(&fetch(agent, token)?)?;
             let current = catalog_member(&choices, model)?;
-            Ok(select_choice(&choices, current, choose)?
-                .unwrap_or_else(|| choices[current].clone()))
+            Ok(choices
+                .select(current, choose, "invalid model selection")?
+                .unwrap_or_else(|| model.into()))
         })
     }
 
@@ -943,7 +945,7 @@ impl Connection {
     /// The catalog exists only while the picker is open.
     pub fn choose_model(
         &mut self,
-        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         self.choose_model_with(
             |c| connected(&c.local, &c.agent, Some((&c.access_token, c.expires_at))),
@@ -956,25 +958,25 @@ impl Connection {
         &mut self,
         renew: impl FnOnce(&Self) -> io::Result<(Box<str>, u64)>,
         mut fetch: impl FnMut(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
-        choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         let mut refreshed = None;
         self.renew_if_needed(|c| {
             let (token, expiry) = renew(c)?;
-            let choices = catalog_choices(fetch(&c.agent, &token)?)?;
+            let choices = super::picker_choices(&fetch(&c.agent, &token)?)?;
             catalog_member(&choices, &c.model)?;
             refreshed = Some(choices);
             Ok((token, expiry))
         })?;
         let choices = match refreshed {
             Some(choices) => choices,
-            None => catalog_choices(fetch(&self.agent, &self.access_token)?)?,
+            None => super::picker_choices(&fetch(&self.agent, &self.access_token)?)?,
         };
         let current = choices
             .iter()
-            .position(|m| m.as_ref() == self.model.as_ref())
+            .position(|m| m == self.model.as_ref())
             .unwrap_or(0);
-        if let Some(model) = select_choice(&choices, current, choose)? {
+        if let Some(model) = choices.select(current, choose, "invalid model selection")? {
             self.model = model;
         }
         Ok(())
@@ -1177,9 +1179,10 @@ fn model_catalog(a: &ureq::Agent, token: &str) -> io::Result<Vec<u8>> {
     get(a, MODELS_URL, Some(token))
 }
 
-fn catalog_choices(wire: Vec<u8>) -> io::Result<Vec<std::sync::Arc<str>>> {
+#[cfg(test)]
+fn legacy_catalog_choices(wire: &[u8]) -> io::Result<Vec<std::sync::Arc<str>>> {
     let mut choices = Vec::new();
-    super::models(&wire, |id, _| {
+    super::models(wire, |id, _| {
         if choices.len() >= 1024 || !super::valid_model_id(id) {
             return Err(error("invalid model choice catalog"));
         }
@@ -1192,26 +1195,11 @@ fn catalog_choices(wire: Vec<u8>) -> io::Result<Vec<std::sync::Arc<str>>> {
     Ok(choices)
 }
 
-fn catalog_member(choices: &[std::sync::Arc<str>], model: &str) -> io::Result<usize> {
+fn catalog_member(choices: &ModelChoices, model: &str) -> io::Result<usize> {
     choices
         .iter()
-        .position(|m| m.as_ref() == model)
+        .position(|m| m == model)
         .ok_or_else(|| error("model not in account catalog"))
-}
-
-fn select_choice(
-    choices: &[std::sync::Arc<str>],
-    current: usize,
-    choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
-) -> io::Result<Option<std::sync::Arc<str>>> {
-    choose(choices, current)?
-        .map(|i| {
-            choices
-                .get(i)
-                .cloned()
-                .ok_or_else(|| error("invalid model selection"))
-        })
-        .transpose()
 }
 
 fn validate_model(a: &ureq::Agent, token: &str, model: &str) -> io::Result<()> {
@@ -2511,9 +2499,9 @@ mod tests {
             bytes.set(bytes.get() + wire.len());
             Ok(wire.to_vec())
         };
-        let choose = |choices: &[std::sync::Arc<str>], current: usize| {
+        let choose = |choices: &ModelChoices, current: usize| {
             assert_eq!(current, 0);
-            assert_eq!(choices[current].as_ref(), "fixture-0");
+            assert_eq!(choices.get(current), Some("fixture-0"));
             Ok(selected)
         };
         let c = if SINGLE {
@@ -2530,6 +2518,76 @@ mod tests {
             c
         };
         (c.model(), requests.get(), bytes.get())
+    }
+
+    #[test]
+    fn compact_picker_matches_legacy_catalog() {
+        let mut cases = vec![
+            picker_wire(1),
+            picker_wire(16),
+            picker_wire(128),
+            picker_wire(1024),
+            picker_wire(1025),
+        ];
+        for bad in [
+            r#"{}"#,
+            r#"{"models":[]}"#,
+            r#"{"models":null}"#,
+            r#"{"models":[{"slug":"fixture-0","display_name":"Hidden","visibility":"hidden"}]}"#,
+            r#"{"models":[{"slug":"x","display_name":"X","visibility":"list"},{"slug":"x","display_name":"Y","visibility":"list"}]}"#,
+            r#"{"models":[{"slug":"bad id","display_name":"X","visibility":"list"},{}]}"#,
+            r#"{"models":[{"slug":"bad id","display_name":"X","visibility":"list"}]}"#,
+            r#"{"models":[{"slug":"bad id","display_name":"X","visibility":"hidden"},{"slug":"fixture-\u0030","display_name":"Y","visibility":"list"},{"slug":"","display_name":"","visibility":"list"}]}"#,
+            r#"{"models":[{"slug":"x","display_name":"X","visibility":"list"}],"models":[]}"#,
+            r#"[ [{"slug":"fixture-0","display_name":"X","visibility":"list"}] ]"#,
+        ] {
+            cases.push(bad.as_bytes().to_vec());
+        }
+        cases.push(vec![b' '; 1024 * 1024 + 1]);
+        for wire in cases {
+            let a = legacy_catalog_choices(&wire)
+                .map(|choices| choices.iter().map(|m| m.to_string()).collect::<Vec<_>>())
+                .map_err(|e| (e.kind(), e.to_string()));
+            let b = super::super::picker_choices(&wire)
+                .map(|choices| choices.iter().map(str::to_owned).collect::<Vec<_>>())
+                .map_err(|e| (e.kind(), e.to_string()));
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    #[ignore = "matched compact picker versus legacy Arc catalog"]
+    fn compact_chatgpt_picker_ab() {
+        use std::hint::black_box;
+        for n in [1, 16, 128, 1024] {
+            let wire = picker_wire(n);
+            let current = format!("fixture-{}", n / 2);
+            let loops = if n >= 128 { 32 } else { 256 };
+            crate::provider_wire::picker_probe::compare(
+                "chatgpt",
+                n,
+                loops,
+                || {
+                    let choices = legacy_catalog_choices(black_box(&wire)).unwrap();
+                    let current = choices.iter().position(|m| m.as_ref() == current).unwrap();
+                    for label in &choices[current..(current + 5).min(choices.len())] {
+                        black_box(label.as_ref());
+                    }
+                    choices[n - 1].clone()
+                },
+                || {
+                    let choices = super::super::picker_choices(black_box(&wire)).unwrap();
+                    let current = catalog_member(&choices, &current).unwrap();
+                    for i in current..(current + 5).min(choices.len()) {
+                        black_box(choices.get(i).unwrap());
+                    }
+                    choices
+                        .select(current, |_, _| Ok(Some(n - 1)), "invalid model selection")
+                        .unwrap()
+                        .unwrap()
+                },
+            );
+        }
     }
 
     #[test]

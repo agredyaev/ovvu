@@ -55,6 +55,20 @@ fn usage() -> io::Error {
         "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] | tui-claude <journal> <profile> <model> [--open] (metered API) | chatgpt-memory <new-journal> <profile> <model> <memory-root> | chatgpt-transport-bench <profile> <model> <pairs-per-arm> (chatgpt-plan feature)",
     )
 }
+#[cfg(all(unix, any(feature = "chatgpt-plan", feature = "claude-api")))]
+fn provider_tui_args(
+    args: &mut impl Iterator<Item = String>,
+) -> io::Result<(String, String, bool)> {
+    let profile = args.next().ok_or_else(usage)?;
+    let model = args.next().ok_or_else(usage)?;
+    let reopen = match args.next().as_deref() {
+        None => false,
+        Some("--open") if args.next().is_none() => true,
+        _ => return Err(usage()),
+    };
+    Ok((profile, model, reopen))
+}
+
 // A deterministic offline driver of the actual public core API.
 // Synthetic server only. Value is confined to this mock fixture, not the client codec.
 #[cfg(feature = "fixtures")]
@@ -2646,13 +2660,7 @@ fn run() -> io::Result<()> {
         }
         #[cfg(all(unix, feature = "chatgpt-plan"))]
         "tui-chatgpt" => {
-            let profile = args.next().ok_or_else(usage)?;
-            let model = args.next().ok_or_else(usage)?;
-            let reopen = match args.next().as_deref() {
-                None => false,
-                Some("--open") if args.next().is_none() => true,
-                _ => return Err(usage()),
-            };
+            let (profile, model, reopen) = provider_tui_args(&mut args)?;
             live_tui::run::<live_provider::SelectedConnection>(
                 path,
                 Some((Path::new(&profile), &model)),
@@ -2661,13 +2669,7 @@ fn run() -> io::Result<()> {
         }
         #[cfg(all(unix, feature = "claude-api"))]
         "tui-claude" => {
-            let profile = args.next().ok_or_else(usage)?;
-            let model = args.next().ok_or_else(usage)?;
-            let reopen = match args.next().as_deref() {
-                None => false,
-                Some("--open") if args.next().is_none() => true,
-                _ => return Err(usage()),
-            };
+            let (profile, model, reopen) = provider_tui_args(&mut args)?;
             live_tui::run::<ovvu::claude_api::Connection>(
                 path,
                 Some((Path::new(&profile), &model)),

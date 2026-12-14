@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use ovvu::{
     journal::Event,
+    provider_wire::ModelChoices,
     runtime::{Effort, Usage},
 };
 #[cfg(unix)]
@@ -37,12 +38,12 @@ pub(super) trait TextConnection: Sized {
     fn open_picker(
         profile: &Path,
         model: &str,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<Self>;
     #[cfg(unix)]
     fn choose_model(
         &mut self,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()>;
     #[cfg(unix)]
     fn model(&self) -> Arc<str>;
@@ -74,13 +75,13 @@ impl TextConnection for SelectedConnection {
     fn open_picker(
         profile: &Path,
         model: &str,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<Self> {
         Self::open_picker(profile, model, choose)
     }
     fn choose_model(
         &mut self,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         self.choose_model(choose)
     }
@@ -121,13 +122,13 @@ impl TextConnection for ovvu::claude_api::Connection {
     fn open_picker(
         profile: &Path,
         model: &str,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<Self> {
         Self::open_picker(profile, model, choose)
     }
     fn choose_model(
         &mut self,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         self.choose_model(choose)
     }
@@ -176,14 +177,14 @@ impl TextConnection for SelectedConnection {
     fn open_picker(
         _: &Path,
         _: &str,
-        _: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        _: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<Self> {
         Err(io::Error::other("provider is not compiled in"))
     }
     #[cfg(unix)]
     fn choose_model(
         &mut self,
-        _: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        _: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         match *self {}
     }

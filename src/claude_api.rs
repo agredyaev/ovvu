@@ -1,6 +1,7 @@
 //! Explicit metered Claude Messages API. No Claude subscription OAuth,
 //! automatic credential import, fallback or tools. Explicitly selected history only.
 use crate::provider_support::{Local, agent, body};
+use crate::provider_wire::ModelChoices;
 use crate::runtime::{Effort, Usage};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +68,62 @@ fn catalog(bytes: &[u8]) -> io::Result<Models<'_>> {
     }
     Ok(models)
 }
+// Same validated schema as listing; retain only packed IDs during the
+// picker. Do not retain display names or expose a partial invalid catalog.
+fn picker_choices(bytes: &[u8]) -> io::Result<ModelChoices> {
+    #[derive(Deserialize)]
+    struct PickerCatalog {
+        #[serde(deserialize_with = "rows")]
+        data: io::Result<ModelChoices>,
+        has_more: bool,
+    }
+    fn rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<io::Result<ModelChoices>, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = io::Result<ModelChoices>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Claude data array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut choices = Ok(ModelChoices::default());
+                while let Some(m) = seq.next_element::<Model<'de>>()? {
+                    if let Ok(c) = &mut choices {
+                        let added = if c.len() >= 1000 || !valid_model(m.id) {
+                            Err(invalid("unsupported Claude model catalog"))
+                        } else {
+                            c.push(m.id)
+                        };
+                        if let Err(e) = added {
+                            choices = Err(e);
+                        }
+                    }
+                }
+                Ok(choices)
+            }
+        }
+        d.deserialize_seq(Rows)
+    }
+    if bytes.len() > MAX {
+        return Err(invalid("Claude model catalog exceeds budget"));
+    }
+    let catalog: PickerCatalog =
+        serde_json::from_slice(bytes).map_err(|_| invalid("invalid Claude model catalog"))?;
+    if catalog.has_more {
+        return Err(invalid("unsupported Claude model catalog"));
+    }
+    catalog.data
+}
+
+fn picker_member(choices: &ModelChoices, model: &str) -> io::Result<usize> {
+    choices
+        .iter()
+        .position(|m| m == model)
+        .ok_or_else(|| invalid("Claude model not in workspace catalog"))
+}
+
 fn fetch_models(a: &ureq::Agent, key: &str) -> io::Result<Vec<u8>> {
     body(
         a.get(MODELS)
@@ -354,8 +411,8 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(dir: &Path, model: &str) -> io::Result<Self> {
-        Self::open_with(dir, model, fetch_models, |models, model| {
-            member(models, model)?;
+        Self::open_with(dir, model, fetch_models, |wire, model| {
+            member(&catalog(wire)?, model)?;
             Ok(model.into())
         })
     }
@@ -364,7 +421,7 @@ impl Connection {
         dir: &Path,
         model: &str,
         fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
-        select: impl FnOnce(&Models<'_>, &str) -> io::Result<Arc<str>>,
+        select: impl FnOnce(&[u8], &str) -> io::Result<Arc<str>>,
     ) -> io::Result<Self> {
         if !valid_model(model) {
             return Err(invalid("invalid Claude model ID"));
@@ -372,7 +429,7 @@ impl Connection {
         let (local, bytes) = open(dir)?;
         let agent = agent();
         let wire = fetch(&agent, key(&bytes)?)?;
-        let model = select(&catalog(&wire)?, model)?;
+        let model = select(&wire, model)?;
         local.check()?;
         Ok(Self {
             local,
@@ -385,17 +442,20 @@ impl Connection {
     pub fn open_picker(
         dir: &Path,
         model: &str,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<Self> {
-        Self::open_with(dir, model, fetch_models, |models, model| {
-            let current = member(models, model)?;
-            Ok(pick_model(models, current, choose)?.unwrap_or_else(|| model.into()))
+        Self::open_with(dir, model, fetch_models, |wire, model| {
+            let choices = picker_choices(wire)?;
+            let current = picker_member(&choices, model)?;
+            Ok(choices
+                .select(current, choose, "invalid Claude model selection")?
+                .unwrap_or_else(|| model.into()))
         })
     }
 
     pub fn choose_model(
         &mut self,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         self.choose_with(fetch_models, choose)
     }
@@ -403,13 +463,13 @@ impl Connection {
     fn choose_with(
         &mut self,
         fetch: impl FnOnce(&ureq::Agent, &str) -> io::Result<Vec<u8>>,
-        choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
+        choose: impl FnOnce(&ModelChoices, usize) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         self.local.check()?;
         let wire = fetch(&self.agent, key(&self.bytes)?)?;
-        let models = catalog(&wire)?;
-        let current = member(&models, &self.model)?;
-        if let Some(model) = pick_model(&models, current, choose)? {
+        let choices = picker_choices(&wire)?;
+        let current = picker_member(&choices, &self.model)?;
+        if let Some(model) = choices.select(current, choose, "invalid Claude model selection")? {
             self.local.check()?;
             self.model = model;
         }
@@ -487,22 +547,6 @@ fn member(models: &Models<'_>, model: &str) -> io::Result<usize> {
         .iter()
         .position(|m| m.id == model)
         .ok_or_else(|| invalid("Claude model not in workspace catalog"))
-}
-
-fn pick_model(
-    models: &Models<'_>,
-    current: usize,
-    choose: impl FnOnce(&[Arc<str>], usize) -> io::Result<Option<usize>>,
-) -> io::Result<Option<Arc<str>>> {
-    let choices: Vec<Arc<str>> = models.data.iter().map(|m| m.id.into()).collect();
-    choose(&choices, current)?
-        .map(|i| {
-            choices
-                .get(i)
-                .cloned()
-                .ok_or_else(|| invalid("invalid Claude model selection"))
-        })
-        .transpose()
 }
 
 pub struct Prepared<'a> {
@@ -680,8 +724,8 @@ mod tests {
             assert_eq!(token, "sk-ant-api03-SYNTHETIC");
             Ok(FIXTURE_MODELS.to_vec())
         };
-        let select = |models: &Models<'_>, model: &str| {
-            member(models, model)?;
+        let select = |wire: &[u8], model: &str| {
+            member(&catalog(wire)?, model)?;
             Ok(Arc::<str>::from(model))
         };
         assert!(Connection::open_with(&profile, "missing", fetch, select).is_err());
@@ -892,6 +936,94 @@ mod tests {
             assert!(stream(Cursor::new(bad), |_| Ok(())).is_err());
         }
     }
+    fn legacy_choices(wire: &[u8]) -> io::Result<Vec<Arc<str>>> {
+        Ok(catalog(wire)?
+            .data
+            .iter()
+            .map(|m| Arc::from(m.id))
+            .collect())
+    }
+
+    fn picker_fixture(n: usize) -> Vec<u8> {
+        let data=(0..n).map(|i| serde_json::json!({"id":format!("claude-{i}"),"display_name":format!("Claude {i}")})).collect::<Vec<_>>();
+        serde_json::to_vec(&serde_json::json!({"data":data,"has_more":false})).unwrap()
+    }
+
+    #[test]
+    fn compact_claude_picker_matches_legacy_catalog() {
+        let mut cases = vec![
+            picker_fixture(0),
+            picker_fixture(1),
+            picker_fixture(16),
+            picker_fixture(128),
+            picker_fixture(1000),
+            picker_fixture(1024),
+        ];
+        for bad in [
+            r#"{}"#,
+            r#"{"data":[]}"#,
+            r#"{"data":[],"has_more":true}"#,
+            r#"{"data":[{"id":"bad id","display_name":"X"},{}],"has_more":false}"#,
+            r#"{"data":[{"id":"bad id","display_name":"X"}],"has_more":false}"#,
+            r#"{"data":[{"id":"x","display_name":"X"},{"id":"x","display_name":"Y"}],"has_more":false}"#,
+            r#"{"data":[{"id":"x","display_name":"Escaped\u0020X"}],"has_more":false}"#,
+            r#"{"data":[{"id":"\u0078","display_name":"X"}],"has_more":false}"#,
+            r#"{"data":[],"data":[],"has_more":false}"#,
+            r#"[ [{"id":"x","display_name":"X"}],false ]"#,
+        ] {
+            cases.push(bad.as_bytes().to_vec());
+        }
+        cases.push(vec![b' '; MAX + 1]);
+        for wire in cases {
+            let a = legacy_choices(&wire)
+                .map(|choices| choices.iter().map(|m| m.to_string()).collect::<Vec<_>>())
+                .map_err(|e| (e.kind(), e.to_string()));
+            let b = picker_choices(&wire)
+                .map(|choices| choices.iter().map(str::to_owned).collect::<Vec<_>>())
+                .map_err(|e| (e.kind(), e.to_string()));
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    #[ignore = "matched compact picker versus legacy Arc catalog"]
+    fn compact_claude_picker_ab() {
+        use std::hint::black_box;
+        for n in [1, 16, 128, 1000] {
+            let wire = picker_fixture(n);
+            let model = format!("claude-{}", n / 2);
+            let loops = if n >= 128 { 32 } else { 256 };
+            crate::provider_wire::picker_probe::compare(
+                "claude",
+                n,
+                loops,
+                || {
+                    let choices = legacy_choices(black_box(&wire)).unwrap();
+                    let current = choices.iter().position(|m| m.as_ref() == model).unwrap();
+                    for label in &choices[current..(current + 5).min(choices.len())] {
+                        black_box(label.as_ref());
+                    }
+                    choices[n - 1].clone()
+                },
+                || {
+                    let choices = picker_choices(black_box(&wire)).unwrap();
+                    let current = picker_member(&choices, &model).unwrap();
+                    for i in current..(current + 5).min(choices.len()) {
+                        black_box(choices.get(i).unwrap());
+                    }
+                    choices
+                        .select(
+                            current,
+                            |_, _| Ok(Some(n - 1)),
+                            "invalid Claude model selection",
+                        )
+                        .unwrap()
+                        .unwrap()
+                },
+            );
+        }
+    }
+
     #[test]
     fn credential_and_catalog_boundaries() {
         assert!(valid_key("sk-ant-api03-SYNTHETIC"));

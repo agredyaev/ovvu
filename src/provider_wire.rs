@@ -9,6 +9,47 @@ fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 
+// Transient compact picker labels. Reuse the existing append/freeze byte
+// column; no Arc per row and no persistent catalog. Only a selected ID is owned
+// by the connection. Providers validate their own catalog and membership.
+#[derive(Default)]
+pub struct ModelChoices(crate::columns::BytesColumn);
+
+impl ModelChoices {
+    pub fn push(&mut self, model: &str) -> io::Result<()> {
+        self.0.push(model.as_bytes()).map_err(io::Error::other)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn get(&self, index: usize) -> Option<&str> {
+        std::str::from_utf8(self.0.get(index)?).ok()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        self.0
+            .rows()
+            .map(|bytes| std::str::from_utf8(bytes).expect("UTF-8 labels"))
+    }
+    #[cfg(all(unix, any(feature = "chatgpt-plan", feature = "claude-api")))]
+    pub(crate) fn select(
+        &self,
+        current: usize,
+        choose: impl FnOnce(&Self, usize) -> io::Result<Option<usize>>,
+        error: &'static str,
+    ) -> io::Result<Option<std::sync::Arc<str>>> {
+        choose(self, current)?
+            .map(|i| {
+                self.get(i)
+                    .map(std::sync::Arc::from)
+                    .ok_or_else(|| io::Error::other(error))
+            })
+            .transpose()
+    }
+}
+
 // Only text for the initial experiment. No implicit tool execution or
 // historic conversation upload. The caller must explicitly select input.
 #[derive(Serialize)]
@@ -270,6 +311,50 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix, any(feature = "chatgpt-plan", feature = "claude-api")))]
+pub(crate) mod picker_probe {
+    use crate::process::probe::snapshot;
+    use std::{hint::black_box, sync::Arc, time::Instant};
+
+    pub(crate) fn compare(
+        case: &str,
+        n: usize,
+        loops: usize,
+        mut a: impl FnMut() -> Arc<str>,
+        mut b: impl FnMut() -> Arc<str>,
+    ) {
+        assert_eq!(a(), b());
+        let mut samples = [[0u128; 51]; 2];
+        let mut counts = [(0u64, 0u64); 2];
+        let [left, right] = &mut samples;
+        for (round, (left, right)) in left.iter_mut().zip(right).enumerate() {
+            let pair = [left, right];
+            for arm in [round % 2, 1 - round % 2] {
+                let before = snapshot();
+                let t = Instant::now();
+                for _ in 0..loops {
+                    drop(black_box(if arm == 0 { a() } else { b() }));
+                }
+                *pair[arm] = t.elapsed().as_nanos() / loops as u128;
+                let after = snapshot();
+                counts[arm].0 += after.0 - before.0;
+                counts[arm].1 += after.1 - before.1;
+            }
+        }
+        for arm in 0..2 {
+            samples[arm].sort_unstable();
+            println!(
+                "S7 provider={case} n={n} arm={arm} p50_ns={} p95_ns={} alloc={} bytes={} ops={}",
+                samples[arm][25],
+                samples[arm][48],
+                counts[arm].0,
+                counts[arm].1,
+                51 * loops
+            );
         }
     }
 }

@@ -12,7 +12,7 @@ Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA 
 - [x] A/S4: avoid repeated Journal scan on approved memory action; preserve full pre-effect validation and denial safety; matched journal/continuation A/B.
 - [x] A/S5: bound terminal output index and fold answer parts; exact decoder/continuation A/B (B2 selected).
 - [x] A/S6: neutral byte growth/IEEE CRC ownership; retain protocol-specific writer wrappers after rejected shared-writer A/B.
-- [ ] A/S7: reduce transient model picker allocation and duplicate selection/CLI parsing; matched catalog A/B.
+- [x] A/S7: compact transient picker IDs, common selection and CLI parsing; matched catalog A/B.
 - [ ] B: native launch, authorized provider/model/effort picker, safe session navigation and transfer consent (S14).
 - [ ] C: ordinary ChatGPT turn with shared approved memory/MCP/Skills, restart recall.
 - [ ] D: existing durable spawn/read receipts with independent live child turns, cancellation and collection.
@@ -43,7 +43,7 @@ Provider 4 KiB allocations 4 → 2 per operation; requested allocation bytes ove
 
 ### Product path after A
 
-Next: S6/S7 only demonstrated material work; S3–S5 selected after matched A/B (see below). Move to B–D instead of repeated SSE microbenchmarks. The live text connection currently borrows mutable connection state, owns an exclusive profile lock, and interrupts its HTTP agent. Independent children therefore need independently interruptible operations under one authorized account/profile owner; opening duplicate same-profile locks or sharing a shutdown boundary between siblings is not a valid solution. Preserve one Runtime and existing durable spawn/read receipts, bounded handoffs, and provider tool continuation. Reuse existing memory exchange and scope rather than a second memory pipeline. Qualify actual concurrent overlap and cancellation isolation; do not treat sequential mocks as live qualification. Provider/session transfer and restored history require explicit consent; V1 does not currently bind all provider provenance.
+Next: B product shell; S3–S7 resolved after matched A/B (S6 shared writer rejected). Move to B–D instead of repeated SSE microbenchmarks. The live text connection currently borrows mutable connection state, owns an exclusive profile lock, and interrupts its HTTP agent. Independent children therefore need independently interruptible operations under one authorized account/profile owner; opening duplicate same-profile locks or sharing a shutdown boundary between siblings is not a valid solution. Preserve one Runtime and existing durable spawn/read receipts, bounded handoffs, and provider tool continuation. Reuse existing memory exchange and scope rather than a second memory pipeline. Qualify actual concurrent overlap and cancellation isolation; do not treat sequential mocks as live qualification. Provider/session transfer and restored history require explicit consent; V1 does not currently bind all provider provenance.
 
 ### S3/S4 — matched work elimination
 
@@ -104,6 +104,25 @@ A candidate common const-generic writer replaced the two thin wrappers. Exact by
 | Provider speculative overflow | 92 / 97 | 140 / 141 |
 
 Rejected candidate (no allocation gain, observed substantial latency regressions). The microbenchmark is not whole request encoding or a proof of regression mechanism; retained original specialized wrapper bodies. Raw evidence target/s6-shared-writer-ab.log and target/s6-shared-writer-rejected.rs (rejected module excerpt). Do not broaden low-level abstractions without representative workload evidence.
+
+### S7 — compact model picker
+
+Reuse the existing BytesColumn (one byte pool + u32 end offsets) for transient validated model IDs. Both provider-specific schema visitors consume complete rows and retain only ID labels; no intermediate list of full rows, per-label Arc allocation, persistent cache, additional network request or provider registry. Selection and bounds checking share ModelChoices::select, retaining one selected Arc. UI renders indexed labels using the existing picker; effort labels remain a static array. Both provider TUI commands share option parsing. Picker callback changes from &[Arc<str>] to &ModelChoices (internal experimental application API). ChatGPT visibility, 1024 visible-item limit, first-match membership and refresh policy; Claude strict 1000-item limit, has_more and required field checks remain distinct. CLI listing remains unchanged. Exact independent legacy projection oracle checks order, duplicates, hidden/escaped fields, malformed and oversized catalogs, including limits. Existing synthetic cold/warm/renewal, lock, selection/cancellation tests exercise the real adapter paths without credentials/network.
+
+51 alternating matched batches per arm, local catalog parse + membership + up to five indexed labels + selection. 13,056 operations/arm for 1/16 rows; 1,632 for larger catalogs. Legacy Vec<Arc<str>> and packed candidate in the same binary.
+
+| Provider / models | A/B p50 ns | A/B p95 ns | Allocations A/B per op | Requested bytes A/B per op |
+| --- | ---: | ---: | ---: | ---: |
+| ChatGPT 1 | 647 / 678 | 865 / 927 | 3 / 3 | 288 / 57 |
+| ChatGPT 16 | 2437 / 2489 | 2518 / 2531 | 22 / 10 | 2304 / 711 |
+| ChatGPT 128 | 17500 / 16975 | 17799 / 17154 | 140 / 16 | 20224 / 5639 |
+| ChatGPT 1024 | 138649 / 129576 | 142410 / 132489 | 1042 / 22 | 163584 / 45063 |
+| Claude 1 | 197 / 223 | 216 / 244 | 3 / 3 | 200 / 48 |
+| Claude 16 | 1723 / 1968 | 1801 / 2037 | 20 / 10 | 1808 / 648 |
+| Claude 128 | 12312 / 12919 | 13006 / 13613 | 135 / 16 | 16144 / 5128 |
+| Claude 1000 | 96526 / 95600 | 101635 / 97431 | 1010 / 22 | 129680 / 40968 |
+
+Selected for reduced transient memory traffic and common picker path; no universal speedup. Small Claude catalogs have +13–14% p50 (absolute +26/+245 ns); 128 rows +607 ns. This is a rare interactive catalog operation, not inference hot path. Larger catalogs eliminate hundreds of allocations; one selected Arc remains. No claims of peak RSS, CPU, actual network GET latency or native UI performance. Raw evidence target/s7-compact-picker-ab.log.
 
 ## Build and test
 

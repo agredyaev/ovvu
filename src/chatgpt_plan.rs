@@ -124,6 +124,61 @@ pub fn models(bytes: &[u8], mut visit: impl FnMut(&str, &str) -> io::Result<()>)
     Ok(())
 }
 
+// Direct compact projection for the interactive picker. The CLI listing
+// decoder keeps its display-name contract. Validate all structural fields
+// before exposing labels; semantic errors cannot mask malformed later rows.
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+pub(super) fn picker_choices(bytes: &[u8]) -> io::Result<crate::provider_wire::ModelChoices> {
+    use crate::provider_wire::ModelChoices;
+    #[derive(Deserialize)]
+    struct PickerCatalog {
+        #[serde(deserialize_with = "rows")]
+        models: io::Result<ModelChoices>,
+    }
+    fn rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<io::Result<ModelChoices>, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = io::Result<ModelChoices>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a models array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut choices = Ok(ModelChoices::default());
+                while let Some(m) = seq.next_element::<Model<'de>>()? {
+                    if m.visibility != "list" || m.slug.is_empty() {
+                        continue;
+                    }
+                    if let Ok(c) = &mut choices {
+                        let added = if c.len() >= 1024 || !valid_model_id(&m.slug) {
+                            Err(io::Error::other("invalid model choice catalog"))
+                        } else {
+                            c.push(&m.slug)
+                        };
+                        if let Err(e) = added {
+                            choices = Err(e);
+                        }
+                    }
+                }
+                Ok(choices)
+            }
+        }
+        d.deserialize_seq(Rows)
+    }
+    if bytes.len() > MAX_EVENT {
+        return Err(invalid("model catalog exceeds budget"));
+    }
+    let catalog: PickerCatalog =
+        serde_json::from_slice(bytes).map_err(|_| invalid("invalid model catalog"))?;
+    let choices = catalog.models?;
+    if choices.is_empty() {
+        return Err(io::Error::other("empty model catalog"));
+    }
+    Ok(choices)
+}
+
 // Membership is a validation-only operation: no list of decoded rows
 // and no externally visible callback before the entire catalog is valid.
 // Keep models()'s validation-before-callback contract for CLI listing.

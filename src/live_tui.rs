@@ -777,12 +777,12 @@ enum Pick {
     Quit,
 }
 
-fn pick(
+fn pick<'a>(
     screen: &mut Screen,
     out: &mut impl Write,
     scratch: &mut String,
     title: &str,
-    choices: &[impl AsRef<str>],
+    (len, label): (usize, impl Fn(usize) -> &'a str),
     current: usize,
     toggle: Key,
 ) -> io::Result<Pick> {
@@ -791,21 +791,19 @@ fn pick(
         let (w, h) = screen.size();
         let top = composer::top(h);
         let pad = composer::padding(w);
-        let count = (h - 1 - top).min(choices.len());
-        let first = selected
-            .saturating_sub(count / 2)
-            .min(choices.len() - count);
+        let count = (h - 1 - top).min(len);
+        let first = selected.saturating_sub(count / 2).min(len - count);
         for row in top..h - 1 {
             screen.clear_row(row);
         }
         composer::divider(screen, title);
-        for (i, label) in choices[first..first + count].iter().enumerate() {
+        for i in 0..count {
             let active = first + i == selected;
             screen.paint(top + i, pad, if active { "> " } else { "  " }, Style::Muted);
             screen.paint(
                 top + i,
                 pad + 2,
-                label.as_ref(),
+                label(first + i),
                 if active { Style::Heading } else { Style::Muted },
             );
         }
@@ -818,8 +816,8 @@ fn pick(
             None | Some(Key::Quit) => return Ok(Pick::Quit),
             Some(Key::Cancel) => return Ok(Pick::Back),
             Some(k) if k == toggle => return Ok(Pick::Back),
-            Some(Key::Up) => selected = (selected + choices.len() - 1) % choices.len(),
-            Some(Key::Down) => selected = (selected + 1) % choices.len(),
+            Some(Key::Up) => selected = (selected + len - 1) % len,
+            Some(Key::Down) => selected = (selected + 1) % len,
             Some(Key::Enter) => return Ok(Pick::Select(selected)),
             _ if terminal::Terminal::size()? != screen.size() => return Ok(Pick::Back),
             _ => {}
@@ -848,7 +846,7 @@ fn choose_connection<C: TextConnection>(
     connection: &mut Option<C>,
     profile: &Path,
     model: &str,
-    choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+    choose: impl FnOnce(&ovvu::provider_wire::ModelChoices, usize) -> io::Result<Option<usize>>,
 ) -> io::Result<()> {
     if let Some(c) = connection.as_mut() {
         c.choose_model(choose)
@@ -1018,12 +1016,12 @@ pub(super) fn run<C: TextConnection>(
                 let (profile, _) = selection.expect("selected provider");
                 view.draw(phase, Some("Loading models..."), &mut out)?;
                 let mut quit = false;
-                let choose = |choices: &[std::sync::Arc<str>], current| match pick(
+                let choose = |choices: &ovvu::provider_wire::ModelChoices, current| match pick(
                     &mut view.screen,
                     &mut out,
                     &mut scratch,
                     "Model",
-                    choices,
+                    (choices.len(), |i| choices.get(i).expect("picker index")),
                     current,
                     Key::ModelPicker,
                 )? {
@@ -1065,7 +1063,7 @@ pub(super) fn run<C: TextConnection>(
                     &mut out,
                     &mut scratch,
                     "Requested effort",
-                    &choices,
+                    (choices.len(), |i| choices[i]),
                     view.effort.unwrap_or_default() as usize,
                     Key::EffortPicker,
                 )? {
@@ -1275,7 +1273,7 @@ mod tests {
         fn open_picker(
             profile: &Path,
             model: &str,
-            choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+            choose: impl FnOnce(&ovvu::provider_wire::ModelChoices, usize) -> io::Result<Option<usize>>,
         ) -> io::Result<Self> {
             let mut c = Self::open(profile, model)?;
             c.choose_model(choose)?;
@@ -1283,15 +1281,17 @@ mod tests {
         }
         fn choose_model(
             &mut self,
-            choose: impl FnOnce(&[std::sync::Arc<str>], usize) -> io::Result<Option<usize>>,
+            choose: impl FnOnce(&ovvu::provider_wire::ModelChoices, usize) -> io::Result<Option<usize>>,
         ) -> io::Result<()> {
-            let choices: [std::sync::Arc<str>; 2] = ["fixture-a".into(), "fixture-b".into()];
+            let mut choices = ovvu::provider_wire::ModelChoices::default();
+            choices.push("fixture-a")?;
+            choices.push("fixture-b")?;
             let current = usize::from(self.model.as_ref() == "fixture-b");
             if let Some(i) = choose(&choices, current)? {
                 self.model = choices
                     .get(i)
                     .ok_or_else(|| io::Error::other("fixture choice rejected"))?
-                    .clone();
+                    .into();
             }
             Ok(())
         }
