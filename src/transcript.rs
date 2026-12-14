@@ -564,18 +564,45 @@ impl Transcript {
             && bytes.get(i + 1) != Some(&b'\x60')
     }
 
+    fn marker(bytes: &[u8], i: usize) -> usize {
+        if Self::tick(bytes, i) {
+            return 1;
+        }
+        if bytes[i] == b'*'
+            && bytes.get(i + 1) == Some(&b'*')
+            && (i == 0 || !matches!(bytes[i - 1], b'*' | b'\\'))
+            && bytes.get(i + 2) != Some(&b'*')
+        {
+            return 2;
+        }
+        0
+    }
+
+    fn inline_candidate(token: &[u8]) -> bool {
+        token.contains(&b'\x60') || token.contains(&b'*')
+    }
+
     fn pending_inline<T: Target>(&self) -> bool {
         let token = &self.word[..usize::from(self.len)];
-        if T::FAST_PARSER && !token.contains(&b'`') {
+        if T::FAST_PARSER && !Self::inline_candidate(token) {
             return false;
         }
-        token
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Self::tick(token, *i))
-            .count()
-            % 2
-            == 1
+        let mut active = 0;
+        let mut i = 0;
+        while i < token.len() {
+            let marker = Self::marker(token, i);
+            if marker != 0 {
+                if active == 0 {
+                    active = marker;
+                } else if active == marker {
+                    active = 0;
+                }
+                i += marker;
+            } else {
+                i += 1;
+            }
+        }
+        active != 0
     }
 
     fn finish_token(&mut self, target: &mut impl Target, detail: Detail) {
@@ -608,11 +635,12 @@ impl Transcript {
             return;
         }
         let indent = self.indent();
-        let literal = self.state == Line::Plain || (T::FAST_PARSER && !word[..len].contains(&b'`'));
+        let literal =
+            self.state == Line::Plain || (T::FAST_PARSER && !Self::inline_candidate(&word[..len]));
         let bulk = T::BULK_ASCII
             && indent == 0
             && printable_ascii(&word[..len])
-            && (literal || (!T::FAST_PARSER && !word[..len].contains(&b'`')));
+            && (literal || (!T::FAST_PARSER && !Self::inline_candidate(&word[..len])));
         // Printable ASCII already proves valid UTF-8; only decode scalar words.
         let token = if bulk {
             ""
@@ -643,14 +671,24 @@ impl Transcript {
             i = len;
         }
         while i < len {
-            if self.state != Line::Plain
-                && Self::tick(&self.word[..len], i)
-                && let Some(end) = (i + 2..len).find(|&j| Self::tick(&self.word[..len], j))
+            let marker = if self.state == Line::Plain {
+                0
+            } else {
+                Self::marker(&word[..len], i)
+            };
+            if marker != 0
+                && let Some(end) =
+                    (i + marker + 1..len).find(|&j| Self::marker(&word[..len], j) == marker)
             {
-                for c in token[i + 1..end].chars() {
-                    self.compact_glyph(target, c, Style::InlineCode);
+                let emphasis = if marker == 2 {
+                    Style::Heading
+                } else {
+                    Style::InlineCode
+                };
+                for c in token[i + marker..end].chars() {
+                    self.compact_glyph(target, c, emphasis);
                 }
-                i = end + 1;
+                i = end + marker;
             } else {
                 let c = token[i..].chars().next().expect("token scalar");
                 self.compact_glyph(target, c, style);
@@ -1947,6 +1985,38 @@ mod tests {
         assert!(wire.contains("I’m"));
         assert!(wire.contains('—'));
         assert!(wire.contains("español"));
+    }
+
+    #[test]
+    fn short_bold_spans_render_without_markers_across_deltas() {
+        let text = "**аналитик качества** and \x60**code**\x60 then **unclosed";
+        let render = |parts: &[&str]| {
+            let mut screen = Screen::new(100, 16).unwrap();
+            let mut t = Transcript::default();
+            for part in parts {
+                t.push_detail(
+                    &mut screen,
+                    (15, 100),
+                    Kind::TextDelta,
+                    part,
+                    Detail::Compact,
+                );
+            }
+            t.finish(&mut screen, (1, 15, 0, 100), Detail::Compact);
+            let mut out = Vec::new();
+            screen.draw(&mut out).unwrap();
+            out
+        };
+        let whole = render(&[text]);
+        let wire = String::from_utf8_lossy(&whole);
+        assert!(wire.contains("аналитик качества"));
+        assert!(!wire.contains("**аналитик"));
+        assert!(wire.contains("**code**"));
+        assert!(wire.contains("**unclosed"));
+        assert!(wire.contains("\x1b[0;1m"));
+        for (i, _) in text.char_indices() {
+            assert_eq!(whole, render(&[&text[..i], &text[i..]]));
+        }
     }
 
     #[test]

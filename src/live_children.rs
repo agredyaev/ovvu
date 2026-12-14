@@ -4,7 +4,7 @@ use super::*;
 use ovvu::{
     agent_tools::LocalTools,
     chatgpt_memory::{Round, ToolCall},
-    chatgpt_plan::live::ChildAgent,
+    chatgpt_plan::live::{ChildAgent, ChildRequest},
     runtime::{ToolCallId, Usage},
 };
 enum Completion {
@@ -18,7 +18,18 @@ struct Pending {
 }
 use std::thread::JoinHandle;
 
-const MAX_CHILDREN: usize = 3;
+pub(super) const MAX_CHILDREN: usize = 32;
+// Bound simultaneous transport workers, not the number of logical agents.
+const MAX_WORKERS: usize = 4;
+#[cfg(test)]
+type ProbeJob =
+    Box<dyn FnOnce(&mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Option<Usage>> + Send>;
+enum Queued {
+    Text(ChildRequest),
+    Agent(ChildAgent),
+    #[cfg(test)]
+    Probe(ProbeJob),
+}
 struct Run {
     name: String,
     turn: TurnId,
@@ -26,6 +37,7 @@ struct Run {
     worker: Option<JoinHandle<io::Result<Completion>>>,
     interrupt: Option<Box<dyn FnOnce()>>,
     pending: Option<Pending>,
+    queued: Option<Box<Queued>>,
     local: Option<Box<LocalTools>>,
     started: std::time::Instant,
 }
@@ -38,10 +50,12 @@ impl Run {
             worker: None,
             interrupt: None,
             pending: None,
+            queued: None,
             local: None,
             started: std::time::Instant::now(),
         }
     }
+    #[cfg(test)]
     fn launch(
         name: String,
         turn: TurnId,
@@ -54,27 +68,40 @@ impl Run {
         run.start(move |emit| generate(emit).map(Completion::Text), interrupt)?;
         Ok(run)
     }
-    fn launch_agent(
-        name: String,
-        turn: TurnId,
-        agent: ChildAgent,
-        local: LocalTools,
-    ) -> io::Result<Self> {
+    fn enqueue(name: String, turn: TurnId, request: Queued, local: Option<LocalTools>) -> Self {
         let mut run = Self::new(name, turn);
-        run.local = Some(Box::new(local));
-        run.start_agent(agent)?;
-        Ok(run)
+        run.queued = Some(Box::new(request));
+        run.local = local.map(Box::new);
+        run
     }
-    fn start_agent(&mut self, agent: ChildAgent) -> io::Result<()> {
-        let interrupt = agent.interrupt();
-        self.start(
-            move |emit| {
-                agent
-                    .round(emit)
-                    .map(|(agent, round)| Completion::Agent(agent, round))
-            },
-            move || interrupt.stop(),
-        )
+    fn dispatch(&mut self) -> io::Result<()> {
+        let Some(request) = self.queued.take() else {
+            return Ok(());
+        };
+        match *request {
+            Queued::Text(mut request) => {
+                let interrupt = request.activate();
+                self.start(
+                    move |emit| request.generate(emit).map(Completion::Text),
+                    move || interrupt.stop(),
+                )
+            }
+            Queued::Agent(mut agent) => {
+                let interrupt = agent.activate();
+                self.start(
+                    move |emit| {
+                        agent
+                            .round(emit)
+                            .map(|(agent, round)| Completion::Agent(agent, round))
+                    },
+                    move || interrupt.stop(),
+                )
+            }
+            #[cfg(test)]
+            Queued::Probe(generate) => {
+                self.start(move |emit| generate(emit).map(Completion::Text), || {})
+            }
+        }
     }
     fn start(
         &mut self,
@@ -107,11 +134,12 @@ impl Run {
         self.turn.session()
     }
     fn active(&self) -> bool {
-        self.worker.is_some() || self.pending.is_some()
+        self.worker.is_some() || self.pending.is_some() || self.queued.is_some()
     }
     fn stop_transport(&mut self) {
         self.rx.take();
         self.pending.take();
+        self.queued.take();
         if let Some(interrupt) = self.interrupt.take() {
             interrupt();
         }
@@ -172,6 +200,7 @@ impl Run {
                 Some(Completion::Agent(mut agent, Round::Call(call))) => {
                     // Only the foreground owner admits a tool request. A
                     // worker cannot dispatch effects or mutate the journal.
+                    agent.park();
                     match agent.exchange().admit_call(r, self.turn, stamp()?, &call) {
                         Ok(id) => self.pending = Some(Pending { agent, call, id }),
                         Err(_) => r.receive(self.turn, 0, ProviderEvent::Lost).map(|_| ())?,
@@ -223,9 +252,7 @@ impl Run {
             }
             return Ok(());
         }
-        if self.start_agent(agent).is_err() {
-            r.receive(self.turn, 0, ProviderEvent::Lost)?;
-        }
+        self.queued = Some(Box::new(Queued::Agent(agent)));
         Ok(())
     }
 }
@@ -240,6 +267,7 @@ impl Drop for Run {
 #[derive(Default)]
 pub(super) struct Runs {
     items: Vec<Run>,
+    pub(super) grant: bool,
 }
 impl Runs {
     pub(super) fn any_active(&self) -> bool {
@@ -252,6 +280,20 @@ impl Runs {
         let mut dirty = false;
         for child in &mut self.items {
             dirty |= child.pulse(r)?;
+        }
+        let mut workers = self.items.iter().filter(|c| c.worker.is_some()).count();
+        for child in &mut self.items {
+            if workers >= MAX_WORKERS {
+                break;
+            }
+            if child.queued.is_some() {
+                if child.dispatch().is_err() {
+                    r.receive(child.turn, 0, ProviderEvent::Lost)?;
+                } else {
+                    workers += 1;
+                }
+                dirty = true;
+            }
         }
         Ok(dirty)
     }
@@ -304,16 +346,10 @@ impl Runs {
             |turn, brief, skill, tools| {
                 let run = if tools {
                     let agent = connection.prepare_child_agent(brief, skill, effort)?;
-                    Run::launch_agent(name, turn, agent, local.fork())?
+                    Run::enqueue(name, turn, Queued::Agent(agent), Some(local.fork()))
                 } else {
                     let request = connection.prepare_child_with_skill(brief, skill, effort)?;
-                    let interrupt = request.interrupt();
-                    Run::launch(
-                        name,
-                        turn,
-                        move |emit| request.generate(emit),
-                        move || interrupt.stop(),
-                    )?
+                    Run::enqueue(name, turn, Queued::Text(request), None)
                 };
                 self.items.push(run);
                 Ok(())
@@ -356,14 +392,18 @@ impl Runs {
                 .target(pending.call.action())?;
             let target = format!("Child {} / {}", child.name, scope);
             let mut scratch = String::new();
-            let decision = memory_permission(
-                view,
-                out,
-                &mut scratch,
-                pending.call.action(),
-                &target,
-                profile,
-            )?;
+            let decision = if self.grant && workflow_grantable(pending.call.action()) {
+                Pick::Select(1)
+            } else {
+                memory_permission(
+                    view,
+                    out,
+                    &mut scratch,
+                    pending.call.action(),
+                    &target,
+                    (profile, None),
+                )?
+            };
             if matches!(decision, Pick::Quit) {
                 return Ok(true);
             }
@@ -395,9 +435,13 @@ impl Runs {
             .iter()
             .map(|c| {
                 format!(
-                    "{}  {:?}",
+                    "{}  {}",
                     c.name,
-                    r.phase(c.session()).unwrap_or(Phase::Unresolved)
+                    if c.queued.is_some() {
+                        "Queued".to_owned()
+                    } else {
+                        format!("{:?}", r.phase(c.session()).unwrap_or(Phase::Unresolved))
+                    }
                 )
             })
             .collect::<Vec<_>>();
@@ -705,6 +749,123 @@ mod tests {
         runs.cleanup(&mut r).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    fn scale_probe(eager: bool, n: usize, cancel_last: bool) -> (u128, usize, usize) {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!(
+            "ovvu-scale-{}-{}-{}",
+            std::process::id(),
+            eager,
+            stamp().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let mut r = Runtime::default();
+        let mut runs = Runs::default();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut turns = Vec::new();
+        for i in 0..n {
+            let name = format!("child-{i}");
+            let id = r.create(&Runs::path(&root, &name)).unwrap();
+            let turn = r
+                .submit(id, 1, "same compact brief", |_, _| Ok(()))
+                .unwrap();
+            turns.push((name, turn));
+        }
+        let t = std::time::Instant::now();
+        for (name, turn) in turns {
+            let (active, peak, started) = (active.clone(), peak.clone(), started.clone());
+            let generate = move |emit: &mut dyn FnMut(&str) -> io::Result<()>| {
+                started.fetch_add(1, Ordering::SeqCst);
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(12));
+                let result = emit("same result");
+                active.fetch_sub(1, Ordering::SeqCst);
+                result?;
+                Ok(None)
+            };
+            let run = if eager {
+                Run::launch(name, turn, generate, || {}).unwrap()
+            } else {
+                Run::enqueue(name, turn, Queued::Probe(Box::new(generate)), None)
+            };
+            runs.items.push(run);
+        }
+        if !eager {
+            assert_eq!(runs.items.iter().filter(|r| r.worker.is_some()).count(), 0);
+            assert!(
+                runs.items
+                    .iter()
+                    .all(|r| r.queued.is_some() && r.rx.is_none() && r.interrupt.is_none())
+            );
+        }
+        if cancel_last {
+            assert!(!eager);
+            runs.items.last_mut().unwrap().cancel(&mut r).unwrap();
+        }
+        let mut handles = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while runs.any_active() {
+            runs.pulse(&mut r).unwrap();
+            handles = handles.max(runs.items.iter().filter(|r| r.worker.is_some()).count());
+            if !eager {
+                assert!(handles <= MAX_WORKERS);
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let elapsed = t.elapsed().as_micros();
+        let peak = peak.load(Ordering::SeqCst);
+        assert_eq!(started.load(Ordering::SeqCst), n - usize::from(cancel_last));
+        for (i, run) in runs.items.iter().enumerate() {
+            let cancelled = cancel_last && i == n - 1;
+            assert_eq!(
+                r.phase(run.session()).unwrap(),
+                if cancelled {
+                    Phase::Unresolved
+                } else {
+                    Phase::Idle
+                }
+            );
+            let mut output = String::new();
+            r.visit(run.session(), |e| {
+                if e.kind == Kind::TextDelta {
+                    output.push_str(e.text);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(output, if cancelled { "" } else { "same result" });
+        }
+        runs.cleanup(&mut r).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        (elapsed, peak, handles)
+    }
+
+    #[test]
+    fn thirty_two_queued_children_are_bounded_and_cancel_before_dispatch() {
+        let (_, peak, handles) = scale_probe(false, 32, true);
+        assert!(peak <= MAX_WORKERS && handles <= MAX_WORKERS);
+    }
+
+    #[test]
+    #[ignore = "matched eager versus bounded workers; synthetic transport"]
+    fn queue_scale_ab() {
+        // Run each arm in a fresh process for external RSS/CPU measurement.
+        let arm = std::env::var("OVVU_QUEUE_PROBE_ARM").unwrap_or_else(|_| "bounded".into());
+        assert!(matches!(arm.as_str(), "eager" | "bounded"));
+        let (elapsed, peak, handles) = scale_probe(arm == "eager", 32, false);
+        println!(
+            "queue-scale arm={arm} n=32 elapsed_us={elapsed} peak_active={peak} peak_handles={handles} run_inline_bytes={}",
+            std::mem::size_of::<Run>()
+        );
+    }
+
     #[test]
     #[ignore = "matched synthetic transport timing; run separately"]
     fn child_overlap_ab() {

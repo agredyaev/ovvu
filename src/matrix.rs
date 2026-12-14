@@ -340,6 +340,40 @@ impl Screen {
         self.fill_style(row, col, col + count, style);
     }
 
+    /// Paint an already admitted Unicode line. Unsupported scalars are
+    /// rejected, rather than silently replaced or truncated.
+    pub fn paint_exact(
+        &mut self,
+        row: usize,
+        col: usize,
+        text: &str,
+        style: Style,
+    ) -> io::Result<()> {
+        let (w, h) = self.size();
+        if row >= h || col > w {
+            return Err(io::Error::other("line outside screen"));
+        }
+        let mut x = col;
+        for c in text.chars() {
+            let cells = native_cells(c);
+            if cells == 0 || x + cells > w {
+                return Err(io::Error::other("unsupported or oversized line"));
+            }
+            if cells == 2 {
+                self.put_wide(row, x, c, style);
+            } else {
+                self.put_char(row, x, c, style);
+            }
+            x += cells;
+        }
+        Ok(())
+    }
+
+    /// Width of a scalar supported by the native terminal renderer.
+    pub fn display_cells(c: char) -> usize {
+        native_cells(c)
+    }
+
     /// Quiet, trusted ASCII chrome. Never part of untrusted content parsing.
     pub fn horizontal_rule(&mut self, row: usize, left: usize, right: usize) {
         let (width, rows) = self.size();

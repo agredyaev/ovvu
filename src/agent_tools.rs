@@ -270,7 +270,11 @@ impl LocalTools {
         Ok(catalog)
     }
     fn skill_list(&self) -> io::Result<String> {
-        let catalog = self.skill_catalog()?;
+        let catalog = match self.skill_catalog() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("[]".into()),
+            Err(e) => return Err(e),
+        };
         #[derive(Serialize)]
         struct Row<'a> {
             name: &'a str,
@@ -333,6 +337,9 @@ impl LocalTools {
             Action::SkillsList => Ok(self.skill_list().unwrap_or_else(|_| unavailable())),
             Action::Skill(name) => Ok(self.skill(name).unwrap_or_else(|_| unavailable())),
             Action::McpList => {
+                if self.port.is_none() {
+                    return Ok(r#"{"error":"MCP endpoint not configured; no project files accessible. Configure a trusted local server using ovvu mcp use <port>."}"#.into());
+                }
                 self.http = None;
                 self.catalog = Catalog::default();
                 Ok(self.mcp_list().unwrap_or_else(|_| unavailable()))

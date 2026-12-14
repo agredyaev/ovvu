@@ -16,6 +16,10 @@ Open `/login` (or Ctrl+O) from the idle managed composer. Provider choices show 
 
 Production offline verification: 35 TUI/bin tests and 3 CLI tests passed; explicit local command and previous-profile checks present. Strict Clippy passed. Matched auth-list CLI process A/B 51 pairs (includes launcher/process overhead): p50 111.403/111.428 ms, p95 116.393/117.034 ms; binary 2560128/2560160 bytes. No native startup or live sign-in claim. Raw evidence target/auth-ux/. Real browser/API-key input and native terminal reentry remain unqualified in Rivet.
 
+### Bounded multi-agent execution and permission UX
+
+See [WORKFLOWS.md](WORKFLOWS.md) for current limits: 32 outstanding jobs, four active child transports, 80 parent tool rounds, 256 KiB continuation cap. Queued and approval-paused jobs do not own an active HTTP agent. A workflow-local explicit `A` grant covers internal spawn/read and selected Skills; arbitrary MCP/history reads remain individual approvals. Native Unicode approval projection and bounded short strong Markdown spans replace the previous escaped-role screen. Offline synthetic queue A/B: peak workers 32/4, process median peak RSS 3588096/3096576 B, elapsed 196300/289244 us; tradeoff in favor of bounded resources. 298 production-feature tests pass, actual provider/tool resource qualification remains open. Missing local MCP is diagnosed explicitly; no built-in project filesystem tools yet.
+
 ## Product completion — current TODO
 
 - [x] A/S1: interrupt and join on fatal local streaming errors; preserve original error and Unresolved; controlled fault regressions (see below).

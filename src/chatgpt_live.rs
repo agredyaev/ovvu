@@ -1125,7 +1125,7 @@ impl Connection {
         };
         super::encode_history_effort(&self.model, &input, effort, &mut wire, |_| Ok(0))?;
         Ok(ChildRequest {
-            agent: agent(),
+            agent: None,
             token: self.access_token.clone(),
             wire,
         })
@@ -1141,7 +1141,7 @@ impl Connection {
         let exchange =
             crate::chatgpt_memory::Exchange::from_child(&self.model, brief, skill, effort)?;
         Ok(ChildAgent {
-            agent: agent(),
+            agent: None,
             token: self.access_token.clone(),
             exchange,
         })
@@ -1245,7 +1245,7 @@ impl Connection {
 /// no history copy or credentials leave the adapter.
 // An independently interruptible operation, not a second profile owner.
 pub struct ChildRequest {
-    agent: ureq::Agent,
+    agent: Option<ureq::Agent>,
     token: Box<str>,
     wire: Vec<u8>,
 }
@@ -1253,13 +1253,18 @@ pub struct ChildRequest {
 /// worker and foreground on each tool receipt, without a second profile
 /// owner or copies of the request/continuation.
 pub struct ChildAgent {
-    agent: ureq::Agent,
+    agent: Option<ureq::Agent>,
     token: Box<str>,
     exchange: crate::chatgpt_memory::Exchange,
 }
 impl ChildAgent {
-    pub fn interrupt(&self) -> ChildInterrupt {
-        ChildInterrupt(self.agent.clone())
+    /// Allocate the independent transport only when the child gets a worker.
+    pub fn activate(&mut self) -> ChildInterrupt {
+        ChildInterrupt(self.agent.get_or_insert_with(agent).clone())
+    }
+    /// Pending approvals do not occupy a transport or a live socket.
+    pub fn park(&mut self) {
+        self.agent.take();
     }
     pub fn exchange(&mut self) -> &mut crate::chatgpt_memory::Exchange {
         &mut self.exchange
@@ -1269,7 +1274,9 @@ impl ChildAgent {
         emit: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<(Self, crate::chatgpt_memory::Round)> {
         let round = send_response(
-            &self.agent,
+            self.agent
+                .as_ref()
+                .ok_or_else(|| io::Error::other("child transport not active"))?,
             &self.token,
             self.exchange.wire(),
             None,
@@ -1285,16 +1292,22 @@ impl ChildInterrupt {
     }
 }
 impl ChildRequest {
-    pub fn interrupt(&self) -> ChildInterrupt {
-        ChildInterrupt(self.agent.clone())
+    pub fn activate(&mut self) -> ChildInterrupt {
+        ChildInterrupt(self.agent.get_or_insert_with(agent).clone())
     }
     pub fn generate(
         self,
         emit: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<Option<super::Usage>> {
-        send_response(&self.agent, &self.token, &self.wire, None, |reader| {
-            consume_smoke_usage(reader, emit)
-        })
+        send_response(
+            self.agent
+                .as_ref()
+                .ok_or_else(|| io::Error::other("child transport not active"))?,
+            &self.token,
+            &self.wire,
+            None,
+            |reader| consume_smoke_usage(reader, emit),
+        )
     }
 }
 fn send_response<T>(

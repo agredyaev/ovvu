@@ -910,13 +910,65 @@ fn drive_round<const BATCH: usize, const WAIT_MS: u64>(
 // Escape non-ASCII/control characters reversibly; approve only on the final
 // page. A pasted or Enter key cannot authorize an operation.
 #[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
-fn approval_text(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
-        std::borrow::Cow::Borrowed(s)
+fn approval_text(s: &str) -> String {
+    // Preserve visible native Unicode. Escape invisible characters and
+    // literal backslashes so the projection cannot hide extra content.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c != '\\' && Screen::display_cells(c) != 0 {
+            out.push(c);
+        } else {
+            out.extend(c.escape_default());
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn approval_lines<'a>(text: &'a str, room: usize, style: Style, out: &mut Vec<(&'a str, Style)>) {
+    let mut start = 0;
+    let mut used = 0;
+    for (i, c) in text.char_indices() {
+        let cells = Screen::display_cells(c);
+        debug_assert!(cells > 0);
+        if used + cells > room {
+            out.push((&text[start..i], style));
+            start = i;
+            used = 0;
+        }
+        used += cells;
+    }
+    out.push((&text[start..], style));
+}
+
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn approval_action(action: &str) -> Vec<(String, String)> {
+    // Display parsed role fields rather than a JSON string full of quotes.
+    // The original immutable action, not the presentation, is admitted.
+    if action.starts_with("session.spawn: ")
+        && let Ok(spec) = ovvu::runtime::spawn_request(action)
+    {
+        vec![
+            ("Operation".into(), "Start independent agent".into()),
+            ("Journal".into(), spec.journal.into()),
+            (
+                "Role".into(),
+                spec.role.as_deref().unwrap_or("(generated brief)").into(),
+            ),
+            ("Assignment".into(), spec.prompt.into_owned()),
+            ("Skill".into(), spec.skill.unwrap_or("").to_owned()),
+            (
+                "Tools".into(),
+                if spec.tools {
+                    "Local tools; scoped permissions"
+                } else {
+                    "Text only"
+                }
+                .into(),
+            ),
+        ]
     } else {
-        // Reversible ASCII projection; the matrix's ordinary paint()
-        // cannot faithfully display arbitrary Unicode/control characters.
-        std::borrow::Cow::Owned(s.chars().flat_map(char::escape_default).collect())
+        vec![("Exact action".into(), action.to_owned())]
     }
 }
 
@@ -927,7 +979,7 @@ fn memory_permission(
     scratch: &mut String,
     action: &str,
     target: &str,
-    profile: &Path,
+    (profile, grant): (&Path, Option<&str>),
 ) -> io::Result<Pick> {
     let (w, h) = view.screen.size();
     let pad = composer::padding(w);
@@ -943,48 +995,30 @@ fn memory_permission(
     {
         return Ok(Pick::Back);
     }
-    let action = approval_text(action);
-    let target = approval_text(target);
-    let profile = approval_text(profile);
-    let heading = "Exact operation and transfer";
-    let label = |value: &std::borrow::Cow<'_, str>, plain, escaped| {
-        if matches!(value, std::borrow::Cow::Owned(_)) {
-            escaped
-        } else {
-            plain
-        }
-    };
-    let fields = [
-        (label(&target, "Scope", "Scope (escaped)"), Style::Muted),
-        (target.as_ref(), Style::Normal),
-        (
-            label(&profile, "ChatGPT profile", "ChatGPT profile (escaped)"),
-            Style::Muted,
-        ),
-        (profile.as_ref(), Style::Normal),
-        (
-            label(&action, "Exact action", "Exact action (escaped)"),
-            Style::Muted,
-        ),
-        (action.as_ref(), Style::Normal),
+    let mut fields = vec![
+        ("Scope".to_owned(), target.to_owned()),
+        ("Account".to_owned(), profile.to_owned()),
     ];
-    let lines = fields
-        .iter()
-        .flat_map(|(s, style)| {
-            s.as_bytes().chunks(room).map(move |chunk| {
-                (
-                    std::str::from_utf8(chunk).expect("ASCII projection"),
-                    *style,
-                )
-            })
-        })
+    fields.extend(approval_action(action));
+    if let Some(grant) = grant {
+        fields.push(("A: allow for this workflow".into(), grant.into()));
+    }
+    let fields = fields
+        .into_iter()
+        .map(|(label, value)| (label, approval_text(&value)))
         .collect::<Vec<_>>();
+    let mut lines = Vec::new();
+    for (label, value) in &fields {
+        approval_lines(label, room, Style::Muted, &mut lines);
+        approval_lines(value, room, Style::Normal, &mut lines);
+    }
     let per_page = h - 3;
     let pages = lines.len().div_ceil(per_page);
     let mut page = 0;
     loop {
         view.screen.clear();
-        view.screen.paint(0, pad, heading, Style::Heading);
+        view.screen
+            .paint(0, pad, "Allow operation and transfer?", Style::Heading);
         let title = format!("Approval {}/{}", page + 1, pages);
         view.screen.paint(1, pad, &title, Style::Muted);
         for (i, (line, style)) in lines
@@ -993,12 +1027,14 @@ fn memory_permission(
             .take(per_page)
             .enumerate()
         {
-            view.screen.paint(i + 2, pad, line, *style);
+            view.screen.paint_exact(i + 2, pad, line, *style)?;
         }
         let last = page + 1 == pages;
         editor_footer(
             &mut view.screen,
-            if last {
+            if last && grant.is_some() {
+                "Y once / A workflow / N deny"
+            } else if last {
                 "Y allow / N deny / PgUp back"
             } else {
                 "PgDn next / N deny"
@@ -1015,6 +1051,7 @@ fn memory_permission(
         }
         match key {
             Some(Key::Text(b'y' | b'Y')) if last => return Ok(Pick::Select(1)),
+            Some(Key::Text(b'a' | b'A')) if last && grant.is_some() => return Ok(Pick::Select(2)),
             Some(Key::PageDown | Key::Down) if !last => page += 1,
             Some(Key::PageUp | Key::Up) if page > 0 => page -= 1,
             Some(Key::Text(b'n' | b'N') | Key::Cancel) => return Ok(Pick::Back),
@@ -1024,6 +1061,24 @@ fn memory_permission(
     }
 }
 
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn workflow_grantable(action: &str) -> bool {
+    // Only the already validated internal operations, never arbitrary MCP
+    // calls, historical memory, shell commands or external writes.
+    matches!(
+        action.split_once(": ").map(|(name, _)| name),
+        Some("session.spawn" | "session.read" | "skills_list" | "skills_load")
+    )
+}
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn workflow_scope(local: &ovvu::agent_tools::LocalTools, root: &Path) -> String {
+    format!(
+        "This turn only: up to {} outstanding children (4 running), briefs and linked results in {}; Skills metadata and selected instructions from {} may be sent to this account. No blanket MCP or historical memory access.",
+        children::MAX_CHILDREN,
+        root.display(),
+        local.role_root().display()
+    )
+}
 #[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
 fn memory_turn(
     connection: &mut ovvu::chatgpt_plan::live::Connection,
@@ -1155,20 +1210,33 @@ fn memory_turn(
                             .ok_or_else(|| io::Error::other("local tools not admitted"))?
                             .target(call.action())?
                     };
-                    let decision = memory_permission(
-                        view,
-                        out,
-                        &mut scratch,
-                        call.action(),
-                        &target,
-                        profile,
-                    )?;
+                    let grantable = local.is_some() && workflow_grantable(call.action());
+                    let decision = if grantable && children.grant {
+                        Pick::Select(1)
+                    } else {
+                        let grant = if grantable {
+                            local.as_ref().map(|l| workflow_scope(l, root))
+                        } else {
+                            None
+                        };
+                        memory_permission(
+                            view,
+                            out,
+                            &mut scratch,
+                            call.action(),
+                            &target,
+                            (profile, grant.as_deref()),
+                        )?
+                    };
+                    if matches!(decision, Pick::Select(2)) {
+                        children.grant = true;
+                    }
                     if matches!(decision, Pick::Quit) {
                         runtime.cancel(turn, stamp()?, |_| Ok(()))?;
                         runtime.receive(turn, stamp()?, ProviderEvent::Lost)?;
                         return Ok(true);
                     }
-                    let allowed = matches!(decision, Pick::Select(1));
+                    let allowed = matches!(decision, Pick::Select(1 | 2));
                     if call.is_memory() {
                         exchange.resolve_call(runtime, &scope, id, stamp()?, &call, allowed)?;
                     } else if let Some(action) = call.child_action() {
@@ -2398,6 +2466,91 @@ mod tests {
                 wire.extend_from_slice(prompt.as_bytes());
             }
             Ok(FixtureRequest { owner: self, wire })
+        }
+    }
+
+    #[cfg(not(feature = "fixtures"))]
+    #[test]
+    fn approval_unicode_role_fields_and_grant_boundaries() {
+        let action = r#"session.spawn: {"journal":"review","role":"Аналитик","prompt":"Проверь код и риски","skill":"","tools":true}"#;
+        let fields = approval_action(action);
+        assert!(
+            fields
+                .iter()
+                .any(|(label, value)| label == "Role" && value == "Аналитик")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(label, value)| label == "Assignment" && value == "Проверь код и риски")
+        );
+        let projected = approval_text("Привет\\\n\x1b\u{202e}");
+        assert_eq!(projected, r"Привет\\\n\u{1b}\u{202e}");
+        let mut lines = Vec::new();
+        approval_lines(&projected, 10, Style::Normal, &mut lines);
+        assert_eq!(lines.iter().map(|(s, _)| *s).collect::<String>(), projected);
+        let mut screen = Screen::new(40, 12).unwrap();
+        screen.paint_exact(1, 2, "Аналитик", Style::Normal).unwrap();
+        let mut out = Vec::new();
+        screen.draw(&mut out).unwrap();
+        assert!(
+            out.windows("Аналитик".len())
+                .any(|x| x == "Аналитик".as_bytes())
+        );
+        assert!(screen.paint_exact(1, 2, "\x1b", Style::Normal).is_err());
+        for action in [
+            "session.spawn: {}",
+            "session.read: {}",
+            "skills_list: {}",
+            "skills_load: {}",
+        ] {
+            assert!(workflow_grantable(action));
+        }
+        for action in [
+            "mcp_tool_call: {}",
+            "mcp_tools_list: {}",
+            "sessions_list: {}",
+            "sessions_read: {}",
+            "session.spawn_other: {}",
+        ] {
+            assert!(!workflow_grantable(action));
+        }
+    }
+
+    #[cfg(not(feature = "fixtures"))]
+    #[test]
+    #[ignore = "matched exact Unicode approval projection vs old ASCII escaping"]
+    fn approval_projection_ab() {
+        use std::{hint::black_box, time::Instant};
+        let action = r#"session.spawn: {"journal":"review","role":"Аналитик архитектуры","prompt":"Проверь архитектуру, компоненты и риски проекта. Дай короткий отчёт с доказательствами.","skill":"","tools":true}"#;
+        let mut timings = [[0u128; 51]; 2];
+        let mut sizes = [0; 2];
+        let [a, b] = &mut timings;
+        for (i, (a, b)) in a.iter_mut().zip(b).enumerate() {
+            let pair = [a, b];
+            for arm in [i % 2, 1 - i % 2] {
+                let t = Instant::now();
+                for _ in 0..256 {
+                    let projected = if arm == 0 {
+                        action
+                            .chars()
+                            .flat_map(char::escape_default)
+                            .collect::<String>()
+                    } else {
+                        approval_text(action)
+                    };
+                    sizes[arm] = projected.len();
+                    black_box(projected);
+                }
+                *pair[arm] = t.elapsed().as_nanos() / 256;
+            }
+        }
+        for (arm, rows) in timings.iter_mut().enumerate() {
+            rows.sort_unstable();
+            println!(
+                "approval-projection arm={arm} p50_ns={} p95_ns={} bytes={}",
+                rows[25], rows[48], sizes[arm]
+            );
         }
     }
 
