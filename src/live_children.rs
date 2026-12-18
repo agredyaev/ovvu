@@ -337,6 +337,7 @@ impl Runs {
         }
         let name = Self::name(action)?.to_owned();
         self.items.try_reserve(1).map_err(io::Error::other)?;
+        let read_only = ovvu::runtime::spawn_request(action)?.read_only;
         let (_, _, receipt) = r.spawn_child_with_role(
             call,
             stamp()?,
@@ -345,7 +346,7 @@ impl Runs {
             |skill| local.role_skill(skill),
             |turn, brief, skill, tools| {
                 let run = if tools {
-                    let agent = connection.prepare_child_agent(brief, skill, effort)?;
+                    let agent = connection.prepare_child_agent(brief, skill, effort, read_only)?;
                     Run::enqueue(name, turn, Queued::Agent(agent), Some(local.fork()))
                 } else {
                     let request = connection.prepare_child_with_skill(brief, skill, effort)?;

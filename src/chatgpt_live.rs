@@ -1136,10 +1136,16 @@ impl Connection {
         brief: &str,
         skill: Option<&str>,
         effort: super::Effort,
+        read_only: bool,
     ) -> io::Result<ChildAgent> {
         self.renew()?;
-        let exchange =
-            crate::chatgpt_memory::Exchange::from_child(&self.model, brief, skill, effort)?;
+        let exchange = crate::chatgpt_memory::Exchange::from_child(
+            &self.model,
+            brief,
+            skill,
+            effort,
+            read_only,
+        )?;
         Ok(ChildAgent {
             agent: None,
             token: self.access_token.clone(),

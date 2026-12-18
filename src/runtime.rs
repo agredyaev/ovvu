@@ -21,6 +21,8 @@ pub struct ChildSpec<'a> {
     pub skill: Option<&'a str>,
     #[serde(default)]
     pub tools: bool,
+    #[serde(default)]
+    pub read_only: bool,
 }
 impl ChildSpec<'_> {
     pub fn skill(&self) -> Option<&str> {
@@ -49,7 +51,8 @@ pub fn spawn_request(action: &str) -> io::Result<ChildSpec<'_>> {
         .ok_or_else(|| invalid("not a session.spawn request"))?;
     let request: ChildSpec<'_> =
         serde_json::from_str(json).map_err(|_| invalid("invalid spawn request"))?;
-    if !valid_child_name(request.journal)
+    if request.read_only && !request.tools
+        || !valid_child_name(request.journal)
         || request.prompt.trim().is_empty()
         || request.prompt.len() > MAX_CHILD_TEXT
         || request
@@ -449,6 +452,17 @@ impl Runtime {
             self.starts[i] = seq;
         }
         Ok(seq)
+    }
+
+    /// Append local session metadata at an idle boundary.
+    pub fn record_note(
+        &mut self,
+        session: SessionId,
+        timestamp_ms: u64,
+        text: &str,
+    ) -> io::Result<()> {
+        let i = self.slot(session)?;
+        self.commit(i, Kind::Note, timestamp_ms, text).map(|_| ())
     }
 
     /// Persist the turn before crossing the provider boundary. The callback

@@ -32,13 +32,23 @@ Open `/login` to configure a provider in the active session. Choose a saved acco
 | Help | Ctrl+P |
 | Exit | Ctrl+Q |
 
-Ordinary text requests use the selected provider. For local tools and child-agent workflows, use `/agent <task>`; for scoped journal memory, use `/memory <task>`.
+In the managed ChatGPT TUI, ordinary prompts can request local tools, memory and child-agent workflows. `/agent <task>` remains an alias; `/memory <task>` selects memory-only tools. Other live providers remain text-only. Every local command requires an individual approval; tool availability never grants execution authority.
+
+Use `/text <request>` in the managed TUI to send one text-only turn to the currently selected model. The same chat and history window are available to that turn. Use a regular prompt when the task needs file access, journal search, or another tool.
 
 ```text
 /agent Choose independent roles suited to the task. Reuse matching Skills,
 otherwise generate short role instructions. Collect concise findings with
 evidence and reconcile contradictions.
 ```
+
+## Auto routing
+
+Use `ovvu auto allow chatgpt` or `ovvu auto allow claude` to opt the currently bound local account into Auto. Claude uses its metered API. In the managed TUI, `/auto` enables routing from the currently selected model and `/manual` returns to fixed routing. An explicit provider or model choice also returns to manual routing. Use `ovvu auto deny <provider>` to remove that account from Auto.
+
+Auto classifies routine text and analysis locally and checks tool requirements separately. Install matched model evaluations with `ovvu auto evidence <json-file>`. A routine switch requires a comparable price at or below the current price and evidence that the alternative passes every case the current model passed. When comparison evidence is missing, Auto keeps the current suitable model. The actual provider and model are shown before sending. Moving existing context to a different provider or profile requires explicit approval of the destination.
+
+With Auto enabled on ChatGPT `gpt-6-luna`, a literal translation such as `Переведи на русский: «Tests passed»` uses the text-only request automatically. `Переведи предыдущий ответ на русский` and `Translate the previous answer into French` also use text mode when the immediately preceding turn has a completed reply that fits the history window. The selected model, account and history window are retained. Prompts that need files, older history or journal search follow normal routing.
 
 ## Current capabilities
 
@@ -65,7 +75,24 @@ ovvu mcp list
 ovvu mcp use <port>
 ```
 
-OVVU does not automatically grant project filesystem or shell access. Tool approvals and workflow-local grants are scoped; a generated role is not a security sandbox. Journals and credentials remain outside the repository. Do not share journals, credentials or sensitive tool output.
+For source review in the current candidate, start OVVU in the project directory and ask for evidence from named relative files. `project_read` pages up to 8 KiB of UTF-8 bytes from one file. `project_search` scans up to eight named UTF-8 files of up to 64 KiB each and returns up to 32 matching path/line pairs. Each call displays the exact paths, scope and provider destination for individual approval. The file adapter checks the launch-root identity and opens relative components through directory descriptors, rejecting symbolic links, multiply linked files, nonregular files and device crossings. Approve only files whose contents can be shared with the selected provider.
+
+A child assignment with `tools: true` and `read_only: true` can request these two project operations. The tool schema and local admission both enforce the restriction. General child tools remain available through the existing explicit tool-enabled assignment.
+
+The managed ChatGPT parent can propose a `project_apply` edit as an exact UTF-8 byte-range replacement in one existing file up to 64 KiB. Read the file first. The approval screen shows the relative path, byte offset, removed text and inserted text. The 2 KiB tool-action budget includes both snippets. OVVU checks the entire file version before the approval and again before replacing it. Each edit needs its own approval. A successfully applied edit has a durable result in the current session.
+
+For an isolated Linux test on macOS, the managed ChatGPT parent can request `project_test` in an explicitly configured local Docker VM. Configure `OVVU_TEST_DOCKER` with an absolute trusted Docker executable, `OVVU_TEST_SOCKET` with that VM's user-owned Unix socket and `OVVU_TEST_IMAGE` with the full `sha256:` ID of a trusted cached image. The approved project directory is mounted read-only. Only the guest temporary filesystem is writable and the guest has no external network. Press Ctrl+G to cancel. The isolated path has no host-shell fallback.
+
+ChatGPT's native `project_exec` tool uses the directory from which OVVU was launched. It executes an individually approved noninteractive script with a fixed /bin/sh, no inherited credential environment (only absolute PATH entries and HOME), combined stdout/stderr (8 KiB), and a 10-second deadline. There is no persistent shell, PTY, background job manager, or OS filesystem sandbox: the command runs with the local user's permissions and may affect paths beyond its starting directory. Review the exact command and destination before approval; output is sent to the selected provider. Esc during a running command is not yet implemented; no automatic retry after uncertain effects. Journals and credentials remain outside the repository. Do not share secrets or sensitive tool output.
+
+The recent provider context is capped at eight complete user/assistant pairs and 16 KiB of serialized history (not a tokenizer limit). Full journal validation and durable history are retained. The model receives an omission notice if complete pairs are excluded; the current prompt is preserved, and authorized memory tools can recover older evidence. Oversized pairs can be omitted entirely. Managed ChatGPT requests carry static tool schemas and instructions, so short requests have a larger fixed input overhead; multi-round usage still includes each provider round.
+
+## Current completion checklist
+
+- [x] Bound replayed provider context and verify synthetic short/long history correctness and JSON/allocator/encoder cost against the full-history baseline. Live model quality and actual provider token counts remain unqualified.
+- [x] Ordinary managed ChatGPT requests use the scoped tool route; offline routing and journal-first approval/denial tests pass.
+- [ ] Native project command physical acceptance: implementation and deterministic journal/receipt tests pass, but physical group signaling is denied by the Rivet sandbox (EPERM). Run unrestricted host integration tests. Interactive cancellation and OS confinement remain open.
+- [ ] Qualify the actual local terminal workflow, provider usage, and native startup/footprint before publishing a new preview.
 
 ## Development and release
 

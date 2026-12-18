@@ -1,4 +1,5 @@
-//! Independent GEN95 oracle, actual journal and bounded streaming encoder.
+//! Independent full-history oracle for short inputs; bounded-policy
+//! correctness for long histories using actual journals.
 #[path = "../src/history_reference.rs"]
 mod history_reference;
 use history_reference::history_input;
@@ -200,7 +201,7 @@ fn exact_history_with_unicode_empty_cancel_failed_abandoned() {
     assert_eq!(v["input"][3]["content"], "");
 }
 #[test]
-fn discard_escaped_overflow_but_fail_closed_completed_overflow() {
+fn discard_escaped_overflow_and_omit_oversized_completed_pair() {
     let tmp = Temp::new();
     let mut r = Runtime::default();
     let s = r.create(&tmp.0).unwrap();
@@ -212,16 +213,20 @@ fn discard_escaped_overflow_but_fail_closed_completed_overflow() {
     let mut a = Vec::new();
     let mut b = vec![7];
     assert!(old(&mut r, s, "m", "next", &mut a).is_err());
-    assert!(new(&mut r, s, "m", "next", &mut b).is_err());
-    assert!(a.is_empty() && b.is_empty());
+    new(&mut r, s, "m", "next", &mut b).unwrap();
+    assert!(a.is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(value["input"][0]["role"], "developer");
+    assert_eq!(value["input"][1]["content"], "next");
     assert_eq!(r.phase(s).unwrap(), Phase::Idle);
-    // A later discarded turn must not revive an earlier encoding error.
+    // A failed later turn must not alter the selected complete suffix.
     turn(&mut r, s, "later", &["discard"], Outcome::Failed);
-    assert!(new(&mut r, s, "m", "next", &mut b).is_err());
-    assert!(b.is_empty());
+    let mut again = Vec::new();
+    new(&mut r, s, "m", "next", &mut again).unwrap();
+    assert_eq!(again, b);
 }
 #[test]
-fn adaptive_replays_only_completed_high_expansion() {
+fn bounded_replay_validates_and_keeps_only_recent_complete_pairs() {
     let tmp = Temp::new();
     let mut r = Runtime::default();
     let s = r.create(&tmp.0).unwrap();
@@ -234,8 +239,10 @@ fn adaptive_replays_only_completed_high_expansion() {
         r.visit(s, f)
     })
     .unwrap();
-    assert_eq!(scans, 1);
-    turn(&mut r, s, "kept", &[&text], Outcome::Completed);
+    assert_eq!(scans, 2);
+    turn(&mut r, s, "oversized", &[&text], Outcome::Completed);
+    let small = "\0".repeat(1000);
+    turn(&mut r, s, "kept", &[&small], Outcome::Completed);
     scans = 0;
     encode_history("m", "next", &mut out, |f| {
         scans += 1;
@@ -243,9 +250,11 @@ fn adaptive_replays_only_completed_high_expansion() {
     })
     .unwrap();
     assert_eq!(scans, 2);
-    let mut reference = Vec::new();
-    old(&mut r, s, "m", "next", &mut reference).unwrap();
-    assert_eq!(out, reference);
+    let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(value["input"][0]["role"], "developer");
+    assert_eq!(value["input"][1]["content"], "kept");
+    assert_eq!(value["input"][2]["content"], small);
+    assert_eq!(value["input"][3]["content"], "next");
 }
 
 #[test]
@@ -268,7 +277,7 @@ fn limits_and_journal_error_are_distinct() {
     assert_eq!(r.phase(s).unwrap(), Phase::Idle);
     assert!(new(&mut r, s, "", "next", &mut b).is_err());
     assert!(b.is_empty());
-    // Complete raw history fits individually but exceeds aggregate budget.
+    // A huge completed event is no longer an admission error.
     turn(
         &mut r,
         s,
@@ -276,10 +285,115 @@ fn limits_and_journal_error_are_distinct() {
         &[&"a".repeat(MAX_PAYLOAD)],
         Outcome::Completed,
     );
-    assert!(new(&mut r, s, "m", "next", &mut a).is_err());
-    assert!(a.is_empty());
-    assert_eq!(r.phase(s).unwrap(), Phase::Unresolved);
+    new(&mut r, s, "m", "next", &mut a).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&a).unwrap();
+    assert_eq!(value["input"][0]["role"], "developer");
+    assert_eq!(value["input"][1]["content"], "next");
+    assert_eq!(r.phase(s).unwrap(), Phase::Idle);
 }
+#[test]
+fn previous_answer_probe_matches_the_bounded_window() {
+    let tmp = Temp::new();
+    let mut runtime = Runtime::default();
+    let session = runtime.create(&tmp.0).unwrap();
+    let visible = |runtime: &mut Runtime| {
+        ovvu::chatgpt_plan::previous_answer_visible(|visit| runtime.visit(session, visit)).unwrap()
+    };
+    assert!(!visible(&mut runtime));
+    turn(
+        &mut runtime,
+        session,
+        "first",
+        &["usable answer"],
+        Outcome::Completed,
+    );
+    assert!(visible(&mut runtime));
+    turn(
+        &mut runtime,
+        session,
+        "interrupted",
+        &["partial answer"],
+        Outcome::Failed,
+    );
+    assert!(!visible(&mut runtime));
+    turn(
+        &mut runtime,
+        session,
+        "blank",
+        &[" ", "\n"],
+        Outcome::Completed,
+    );
+    assert!(!visible(&mut runtime));
+    let escaped = "\0".repeat(4_000);
+    turn(
+        &mut runtime,
+        session,
+        "oversized when escaped",
+        &[&escaped],
+        Outcome::Completed,
+    );
+    assert!(!visible(&mut runtime));
+    let mut wire = Vec::new();
+    new(&mut runtime, session, "m", "next", &mut wire).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&wire).unwrap()["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["content"] != escaped)
+    );
+    turn(
+        &mut runtime,
+        session,
+        "recent",
+        &[" ", "latest answer"],
+        Outcome::Completed,
+    );
+    runtime
+        .record_note(session, 5, "Auto chatgpt / gpt-6-luna / text")
+        .unwrap();
+    assert!(visible(&mut runtime));
+    let pending = runtime
+        .submit(session, 6, "still running", |_, _| Ok(()))
+        .unwrap();
+    assert!(
+        ovvu::chatgpt_plan::previous_answer_visible(|visit| runtime.visit(session, visit)).is_err()
+    );
+    runtime
+        .receive(pending, 7, ProviderEvent::Terminal(Outcome::Failed))
+        .unwrap();
+}
+
+#[test]
+fn committed_auto_route_notes_do_not_change_provider_context() {
+    let tmp = Temp::new();
+    let mut runtime = Runtime::default();
+    let session = runtime.create(&tmp.0).unwrap();
+    let mut original = Vec::new();
+    let mut noted = Vec::new();
+    turn(
+        &mut runtime,
+        session,
+        "question",
+        &["answer"],
+        Outcome::Completed,
+    );
+    new(&mut runtime, session, "m", "next", &mut original).unwrap();
+    for (time, note) in [
+        (4, "Auto chatgpt / gpt-6-luna / text"),
+        (5, "Auto claude / claude-fixture / routine"),
+    ] {
+        runtime.record_note(session, time, note).unwrap();
+    }
+    new(&mut runtime, session, "m", "next", &mut noted).unwrap();
+    assert_eq!(noted, original);
+    runtime
+        .record_note(session, 6, "Auto chatgpt / m / unrecognized")
+        .unwrap();
+    assert!(new(&mut runtime, session, "m", "next", &mut noted).is_err());
+    assert!(noted.is_empty());
+}
+
 #[test]
 fn corrupted_or_unrelated_history_never_yields_wire() {
     use std::io::{Seek, SeekFrom, Write};
@@ -306,17 +420,26 @@ fn corrupted_or_unrelated_history_never_yields_wire() {
     assert!(out.is_empty());
 }
 #[test]
-fn maximum_history_count_and_unresolved_rejected() {
+fn long_history_admitted_but_unresolved_rejected() {
     let tmp = Temp::new();
     let mut r = Runtime::default();
     let s = r.create(&tmp.0).unwrap();
     for _ in 0..255 {
         turn(&mut r, s, "u", &["a"], Outcome::Completed);
     }
-    compare(&mut r, s, "m", "next");
+    let mut before = Vec::new();
+    new(&mut r, s, "m", "next", &mut before).unwrap();
     turn(&mut r, s, "u", &["a"], Outcome::Completed);
     let mut out = Vec::new();
-    assert!(new(&mut r, s, "m", "next", &mut out).is_err());
+    new(&mut r, s, "m", "next", &mut out).unwrap();
+    assert_eq!(before, out);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap()["input"]
+            .as_array()
+            .unwrap()
+            .len(),
+        18
+    );
     assert_eq!(r.phase(s).unwrap(), Phase::Idle);
     let t = r.submit(s, 1, "extra", |_, _| Ok(())).unwrap();
     r.receive(t, 2, ProviderEvent::Delta("partial")).unwrap();

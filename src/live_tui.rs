@@ -1039,6 +1039,11 @@ fn approval_lines<'a>(text: &'a str, room: usize, style: Style, out: &mut Vec<(&
 }
 
 fn approval_action(action: &str) -> Vec<(String, String)> {
+    if action.starts_with("project_apply: ")
+        && let Some(preview) = ovvu::agent_tools::edit_preview(action)
+    {
+        return preview;
+    }
     // Display parsed role fields rather than a JSON string full of quotes.
     // The original immutable action, not the presentation, is admitted.
     if action.starts_with("session.spawn: ")
@@ -1055,7 +1060,9 @@ fn approval_action(action: &str) -> Vec<(String, String)> {
             ("Skill".into(), spec.skill.unwrap_or("").to_owned()),
             (
                 "Tools".into(),
-                if spec.tools {
+                if spec.read_only {
+                    "Project read and search only; individual approval"
+                } else if spec.tools {
                     "Local tools; scoped permissions"
                 } else {
                     "Text only"
@@ -1176,6 +1183,27 @@ fn workflow_scope(local: &ovvu::agent_tools::LocalTools, root: &Path) -> String 
     )
 }
 #[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+fn tool_prompt<'a>(text: &'a str, mode: &str) -> &'a str {
+    text.strip_prefix(mode).map(str::trim).unwrap_or(text)
+}
+
+#[cfg(unix)]
+fn text_prompt(draft: &str) -> Option<&str> {
+    if draft == "/text" {
+        Some("")
+    } else {
+        draft.strip_prefix("/text ")
+    }
+}
+
+#[cfg(all(test, unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
+#[test]
+fn ordinary_project_prompt_does_not_require_mode_prefix() {
+    assert_eq!(tool_prompt("  Run pwd  ", "/agent "), "  Run pwd  ");
+    assert_eq!(tool_prompt("/agent Run pwd  ", "/agent "), "Run pwd");
+    assert_eq!(tool_prompt("/memory recall  ", "/memory "), "recall");
+}
+#[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
 fn memory_turn(
     connection: &mut ovvu::chatgpt_plan::live::Connection,
     runtime: &mut Runtime,
@@ -1193,12 +1221,7 @@ fn memory_turn(
     } else {
         "/memory "
     };
-    let prompt = view
-        .editor
-        .text()
-        .strip_prefix(mode)
-        .expect("tool mode")
-        .trim();
+    let prompt = tool_prompt(view.editor.text(), mode);
     let mut exchange = if local.is_some() {
         Exchange::from_agent_history(
             &connection.model(),
@@ -1218,12 +1241,7 @@ fn memory_turn(
         view.history = 0;
         view.replay(runtime, session)?;
     }
-    let prompt = view
-        .editor
-        .text()
-        .strip_prefix(mode)
-        .expect("tool mode")
-        .trim();
+    let prompt = tool_prompt(view.editor.text(), mode);
     let turn = runtime.submit(session, stamp()?, prompt, |_, _| Ok(()))?;
     // The local mode marker is not part of the actual user prompt.
     view.editor.clear();
@@ -1280,15 +1298,53 @@ fn memory_turn(
                 DriveExit::MemoryCall(call, reported) => {
                     usage = ovvu::runtime::Usage::sum(usage, reported);
                     let id = exchange.admit_call(runtime, turn, stamp()?, &call)?;
+                    let pending_test = if call.action().starts_with("project_test: ") {
+                        match local
+                            .as_ref()
+                            .expect("agent mode")
+                            .prepare_test(call.action())
+                        {
+                            Ok(test) => Some(test),
+                            Err(_) => {
+                                exchange.reject_project_test(runtime, id, stamp()?, &call)?;
+                                view.replay(runtime, session)?;
+                                view.screen.invalidate();
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let pending_edit = if call.action().starts_with("project_apply: ") {
+                        match local
+                            .as_ref()
+                            .expect("agent mode")
+                            .prepare_edit(call.action())
+                        {
+                            Ok(edit) => Some(edit),
+                            Err(_) => {
+                                exchange.reject_project_edit(runtime, id, stamp()?, &call)?;
+                                view.replay(runtime, session)?;
+                                view.screen.invalidate();
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let mut scratch = String::new();
-                    let target = if call.is_memory() {
+                    let target = if let Some(test) = &pending_test {
+                        test.scope()
+                    } else if call.is_memory() {
                         root.to_str().unwrap_or("").to_owned()
                     } else if call.child_action().is_some() {
                         if call.child_action() == Some("session.spawn") {
                             let spec = ovvu::runtime::spawn_request(call.action())?;
                             let mut target = format!(
                                 "Child journal; same account; {} ; {}",
-                                if spec.tools {
+                                if spec.read_only {
+                                    "project read and search only; individual approval"
+                                } else if spec.tools {
                                     "local tools individually approved"
                                 } else {
                                     "text only"
@@ -1387,6 +1443,40 @@ fn memory_turn(
                                 });
                             exchange.finish_child_call(runtime, id, stamp()?, &call, &result)?;
                         }
+                    } else if let Some(test) = pending_test {
+                        let mut quit = false;
+                        if allowed {
+                            view.draw(
+                                runtime.phase(session)?,
+                                Some("Isolated test · Ctrl+G cancel / Ctrl+Q exit"),
+                                out,
+                            )?;
+                        }
+                        exchange.resolve_local(runtime, id, stamp()?, &call, allowed, |_| {
+                            test.run(|| {
+                                use keys::{Byte, Wait};
+                                match terminal::Terminal::read_ready_stream_byte(Wait::Initial)? {
+                                    Byte::Data(0x07) => Ok(true),
+                                    Byte::Data(0x11) | Byte::Eof => {
+                                        quit = true;
+                                        Ok(true)
+                                    }
+                                    _ => Ok(false),
+                                }
+                            })
+                        })?;
+                        if quit {
+                            runtime.cancel(turn, stamp()?, |_| Ok(()))?;
+                            runtime.receive(
+                                turn,
+                                stamp()?,
+                                ProviderEvent::Terminal(ovvu::runtime::Outcome::Cancelled),
+                            )?;
+                            return Ok(true);
+                        }
+                    } else if let Some(apply) = pending_edit {
+                        exchange
+                            .resolve_local(runtime, id, stamp()?, &call, allowed, |_| apply())?;
                     } else {
                         exchange.resolve_local(
                             runtime,
@@ -1743,10 +1833,11 @@ fn prepare_admitted<'a, C: TextConnection>(
     runtime: &mut Runtime,
     session: SessionId,
     view: &mut View,
+    prompt_start: usize,
     timestamp: impl FnOnce() -> io::Result<u64>,
 ) -> io::Result<Option<(TurnId, C::Prepared<'a>)>> {
     let request = match connection.prepare(
-        view.editor.text(),
+        &view.editor.text()[prompt_start..],
         view.effort.unwrap_or_default(),
         |visitor| runtime.visit(session, visitor),
     ) {
@@ -1760,13 +1851,14 @@ fn prepare_admitted<'a, C: TextConnection>(
         view.history = 0;
         view.replay(runtime, session)?;
     }
-    let turn = runtime.submit(session, timestamp()?, view.editor.text(), |_, _| Ok(()))?;
+    let prompt = &view.editor.text()[prompt_start..];
+    let turn = runtime.submit(session, timestamp()?, prompt, |_, _| Ok(()))?;
     let region = conversation_region(&view.screen, view.shell.detail);
     view.transcript.push_offset(
         &mut view.screen,
         region,
         Kind::TurnStarted,
-        view.editor.text(),
+        prompt,
         view.shell.detail,
     );
     view.editor.clear();
@@ -1925,6 +2017,39 @@ fn run_inner<C: TextConnection>(
         }
         let resized = view.resize(&mut runtime, session, terminal::Terminal::size()?)?;
         let phase = runtime.phase(session)?;
+        #[cfg(all(unix, not(feature = "fixtures")))]
+        if phase == Phase::Idle
+            && key == Some(Key::Enter)
+            && let Some(ws) = &mut workspace
+            && let command @ ("/auto" | "/manual") = view.editor.text()
+        {
+            let enabled = command == "/auto";
+            view.editor.clear();
+            view.failure = None;
+            let notice = match ws.set_auto(enabled) {
+                Ok(()) if enabled => "Auto routing on",
+                Ok(()) => "Manual routing on",
+                Err(error) => {
+                    let reason = error.to_string();
+                    view.failure = Some(
+                        match reason.as_str() {
+                            "select a provider and model first" => {
+                                "Select a provider and model first"
+                            }
+                            "enable the selected account with ovvu auto allow" => {
+                                "Enable this account with ovvu auto allow"
+                            }
+                            _ => "Auto configuration unavailable",
+                        }
+                        .into(),
+                    );
+                    view.draw(phase, None, &mut out)?;
+                    continue;
+                }
+            };
+            view.draw(phase, Some(notice), &mut out)?;
+            continue;
+        }
         let key = if managed
             && phase == Phase::Idle
             && key == Some(Key::Enter)
@@ -1985,7 +2110,7 @@ fn run_inner<C: TextConnection>(
                         "No provider / Ctrl+J newline"
                     },
                     if managed {
-                        "Ctrl+S sessions / Ctrl+N new / /login /model"
+                        "Ctrl+S sessions / Ctrl+N new / /text no tools"
                     } else {
                         "Wheel/PgUp/PgDn history / Ctrl+End latest"
                     },
@@ -2099,6 +2224,7 @@ fn run_inner<C: TextConnection>(
                     Pick::Quit => break,
                     Pick::Back => {}
                     Pick::Select(0) => {
+                        ws.set_auto(false)?;
                         ws.select(None)?;
                         history_allowed = false;
                         connection.take();
@@ -2271,6 +2397,7 @@ fn run_inner<C: TextConnection>(
                                                         let effort = c
                                                             .supports_effort()
                                                             .then_some(ovvu::runtime::Effort::Auto);
+                                                        ws.set_auto(false)?;
                                                         ws.select(Some(Selection {
                                                             provider,
                                                             profile: profile.clone(),
@@ -2308,6 +2435,7 @@ fn run_inner<C: TextConnection>(
             Key::ModelPicker if view.model.is_some() && phase == Phase::Idle => {
                 view.draw(phase, Some("Loading models..."), &mut out)?;
                 let mut quit = false;
+                let mut picked = false;
                 #[allow(unused_mut)]
                 let mut choose = |choices: &ovvu::provider_wire::ModelChoices, current| match pick(
                     &mut view.screen,
@@ -2318,7 +2446,10 @@ fn run_inner<C: TextConnection>(
                     current,
                     Key::ModelPicker,
                 )? {
-                    Pick::Select(i) => Ok(Some(i)),
+                    Pick::Select(i) => {
+                        picked = true;
+                        Ok(Some(i))
+                    }
                     Pick::Back => Ok(None),
                     Pick::Quit => {
                         quit = true;
@@ -2365,6 +2496,8 @@ fn run_inner<C: TextConnection>(
                         )
                     }
                 };
+                #[cfg(any(not(unix), feature = "fixtures"))]
+                let _ = picked;
                 if quit {
                     break;
                 }
@@ -2379,6 +2512,9 @@ fn run_inner<C: TextConnection>(
                     view.model = Some(model);
                     #[cfg(all(unix, not(feature = "fixtures")))]
                     if let Some(ws) = &mut workspace {
+                        if picked {
+                            ws.set_auto(false)?;
+                        }
                         let mut saved = ws.selection().expect("selected provider").clone();
                         saved.model = view.model.as_deref().expect("selected model").to_owned();
                         saved.effort = view.effort.map(|e| e.label().to_owned());
@@ -2422,8 +2558,143 @@ fn run_inner<C: TextConnection>(
             }
             #[cfg(unix)]
             Key::Enter if phase == Phase::Idle && !view.editor.text().trim().is_empty() => {
+                let draft = view.editor.text();
+                let explicit_text = managed.then(|| text_prompt(draft)).flatten();
+                if explicit_text.is_some_and(|prompt| prompt.trim().is_empty()) {
+                    view.draw(phase, Some("Enter a request after /text"), &mut out)?;
+                    continue;
+                }
+                let prompt_start = explicit_text.map_or(0, |prompt| draft.len() - prompt.len());
                 #[cfg(all(unix, not(feature = "fixtures")))]
-                if let Some(ws) = &workspace {
+                let auto_task = workspace
+                    .as_ref()
+                    .filter(|ws| prompt_start == 0 && ws.auto_enabled())
+                    .map(|_| super::auto_route::classify(view.editor.text()));
+                #[cfg(all(unix, not(feature = "fixtures")))]
+                let mut auto_text = false;
+                #[cfg(all(unix, not(feature = "fixtures")))]
+                if let Some(ws) = &mut workspace {
+                    if let Some(task) = auto_task {
+                        use super::auto_route::AutoTurn;
+                        let target = match ws.auto_target(task, view.editor.text(), || {
+                            ovvu::chatgpt_plan::previous_answer_visible(|v| {
+                                runtime.visit(session, v)
+                            })
+                        }) {
+                            Ok(AutoTurn::Text) => {
+                                auto_text = true;
+                                None
+                            }
+                            Ok(AutoTurn::Standard(target)) => target,
+                            Err(error) => {
+                                view.failure = Some(
+                                    match error.to_string().as_str() {
+                                        "no qualified Auto route for tools" => {
+                                            "Auto: no qualified route for tools"
+                                        }
+                                        "current Auto account grant unavailable" => {
+                                            "Auto: current account grant unavailable"
+                                        }
+                                        _ => "Auto: configuration unavailable",
+                                    }
+                                    .into(),
+                                );
+                                view.draw(phase, None, &mut out)?;
+                                continue;
+                            }
+                        };
+                        if let Some(target) = target {
+                            let old = ws.selection().expect("selected route");
+                            let crossed =
+                                old.provider != target.provider || old.profile != target.profile;
+                            if crossed && runtime.visit(session, |_| Ok(()))? != 0 {
+                                let destination = format!(
+                                    "Send history to {} {} / {}",
+                                    target.provider.label(),
+                                    target.model,
+                                    approval_text(
+                                        target.profile.to_str().expect("validated profile")
+                                    ),
+                                );
+                                let width = view.screen.size().0.saturating_sub(
+                                    2 * composer::padding(view.screen.size().0) + 4,
+                                );
+                                if destination
+                                    .chars()
+                                    .map(Screen::display_cells)
+                                    .sum::<usize>()
+                                    > width
+                                {
+                                    view.draw(
+                                        phase,
+                                        Some("Auto: widen terminal to review exact destination"),
+                                        &mut out,
+                                    )?;
+                                    continue;
+                                }
+                                let geometry = view.screen.size();
+                                let options = ["Cancel", destination.as_str()];
+                                match pick(
+                                    &mut view.screen,
+                                    &mut out,
+                                    &mut scratch,
+                                    "Auto transfer",
+                                    (options.len(), |i| options[i]),
+                                    0,
+                                    Key::Open,
+                                )? {
+                                    Pick::Select(1) if terminal::Terminal::size()? == geometry => {}
+                                    Pick::Quit => break,
+                                    _ => {
+                                        view.draw(
+                                            phase,
+                                            Some("History transfer not authorized"),
+                                            &mut out,
+                                        )?;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !target.profile_current()
+                                || !ws.auto_allowed(&target).unwrap_or(false)
+                            {
+                                view.draw(
+                                    phase,
+                                    Some("Auto: account binding or grant changed"),
+                                    &mut out,
+                                )?;
+                                continue;
+                            }
+                            connection.take();
+                            let connecting = format!(
+                                "Auto {} / {} / {}",
+                                target.provider.name(),
+                                target.model,
+                                task.label()
+                            );
+                            view.draw(phase, Some(&connecting), &mut out)?;
+                            match C::restore_managed(
+                                target.provider,
+                                &target.profile,
+                                &target.model,
+                            ) {
+                                Ok(c) => {
+                                    view.model = Some(c.model());
+                                    view.effort = target.requested_effort();
+                                    ws.select(Some(target))?;
+                                    connection = Some(c);
+                                    if crossed {
+                                        history_allowed = true;
+                                    }
+                                }
+                                Err(error) => {
+                                    view.failure = Some(failure_label("Auto connect", &error));
+                                    view.draw(phase, None, &mut out)?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let saved = ws.selection().expect("selected provider");
                     if connection.is_none() {
                         if !saved.profile_current() {
@@ -2480,6 +2751,16 @@ fn run_inner<C: TextConnection>(
                         }
                         history_allowed = true;
                     }
+                    if let Some(task) = auto_task {
+                        let route = format!(
+                            "Auto {} / {} / {}",
+                            saved.provider.name(),
+                            saved.model,
+                            if auto_text { "text" } else { task.label() }
+                        );
+                        runtime.record_note(session, stamp()?, &route)?;
+                        view.draw(phase, Some(&route), &mut out)?;
+                    }
                 }
                 let selected = match if let Some(c) = connection.as_mut() {
                     Ok(c)
@@ -2495,8 +2776,11 @@ fn run_inner<C: TextConnection>(
                     }
                 };
                 #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
-                if view.editor.text().starts_with("/memory ")
-                    || view.editor.text().starts_with("/agent ")
+                if prompt_start == 0
+                    && !auto_text
+                    && (view.editor.text().starts_with("/memory ")
+                        || view.editor.text().starts_with("/agent ")
+                        || (workspace.is_some() && selected.memory_connection().is_some()))
                 {
                     let Some(ws) = &workspace else {
                         view.draw(phase, Some("Memory requires managed workspace"), &mut out)?;
@@ -2512,7 +2796,7 @@ fn run_inner<C: TextConnection>(
                     };
                     let root = ws.sessions_root();
                     let profile = &ws.selection().expect("selected profile").profile;
-                    let local = if view.editor.text().starts_with("/agent ") {
+                    let local = if !view.editor.text().starts_with("/memory ") {
                         match ws.local_tools() {
                             Ok(tools) => Some(tools),
                             Err(_) => {
@@ -2549,7 +2833,14 @@ fn run_inner<C: TextConnection>(
                     }
                     continue;
                 }
-                match prepare_admitted(selected, &mut runtime, session, &mut view, stamp)? {
+                match prepare_admitted(
+                    selected,
+                    &mut runtime,
+                    session,
+                    &mut view,
+                    prompt_start,
+                    stamp,
+                )? {
                     None => {}
                     Some((turn, request)) => {
                         let interrupt = request.interrupt();
@@ -2850,6 +3141,10 @@ mod tests {
             assert!(workflow_grantable(action));
         }
         for action in [
+            "project_read: {}",
+            "project_search: {}",
+            "project_apply: {}",
+            "project_test: {}",
             "mcp_tool_call: {}",
             "mcp_tools_list: {}",
             "sessions_list: {}",
@@ -2986,9 +3281,16 @@ mod tests {
             "/login now",
             "/agent /login",
             "/memory /model",
+            "/text /login",
         ] {
             assert_eq!(local_command(text), None);
         }
+        assert_eq!(text_prompt("/text"), Some(""));
+        assert_eq!(text_prompt("/text "), Some(""));
+        assert_eq!(text_prompt("/text  русский"), Some(" русский"));
+        assert_eq!(text_prompt("/text /agent explain"), Some("/agent explain"));
+        assert_eq!(text_prompt("/textual"), None);
+        assert_eq!(text_prompt("Explain /text"), None);
     }
 
     #[test]
@@ -3083,7 +3385,9 @@ mod tests {
             .receive(other_turn, 2, ProviderEvent::Terminal(Outcome::Completed))
             .unwrap();
         view.model = Some("fixture-a".into());
-        view.editor.insert("prompt русский").unwrap();
+        let draft = "/text prompt русский";
+        view.editor.insert(draft).unwrap();
+        let prompt_start = draft.len() - text_prompt(draft).unwrap().len();
         let before = fs::read(&tmp.0).unwrap();
         let mut connection: Option<AdmissionFixture<false>> = None;
         assert!(ensure_connection(&mut connection, Path::new("fail"), &mut view).is_err());
@@ -3110,29 +3414,38 @@ mod tests {
         assert_eq!(c.model.as_ref(), "fixture-b"); // warm owner reused, no open
         c.reject = true;
         assert!(
-            prepare_admitted(c, &mut runtime, session, &mut view, || panic!("no commit"))
-                .unwrap()
-                .is_none()
+            prepare_admitted(
+                c,
+                &mut runtime,
+                session,
+                &mut view,
+                prompt_start,
+                || panic!("no commit")
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(fs::read(&tmp.0).unwrap(), before);
-        assert_eq!(view.editor.text(), "prompt русский");
+        assert_eq!(view.editor.text(), draft);
         assert_eq!(runtime.phase(session).unwrap(), Phase::Idle);
         c.reject = false;
         assert!(
-            prepare_admitted(c, &mut runtime, session, &mut view, || Err(
+            prepare_admitted(c, &mut runtime, session, &mut view, prompt_start, || Err(
                 io::Error::other("clock")
             ))
             .is_err()
         );
         assert_eq!(fs::read(&tmp.0).unwrap(), before);
-        assert_eq!(view.editor.text(), "prompt русский");
+        assert_eq!(view.editor.text(), draft);
         assert_eq!(c.sent, 0);
-        let (turn, request) = prepare_admitted(c, &mut runtime, session, &mut view, || Ok(3))
-            .unwrap()
-            .unwrap();
+        let (turn, request) =
+            prepare_admitted(c, &mut runtime, session, &mut view, prompt_start, || Ok(3))
+                .unwrap()
+                .unwrap();
         assert_eq!(runtime.phase(session).unwrap(), Phase::Running);
         assert_eq!(request.wire, "prompt русский".as_bytes());
         assert!(view.editor.text().is_empty());
+        assert!(!fs::read(&tmp.0).unwrap().windows(6).any(|x| x == b"/text "));
         assert!(
             fs::read(&tmp.0)
                 .unwrap()
@@ -3169,7 +3482,7 @@ mod tests {
         assert_eq!(terminal.unwrap().tokens, Some((17, 4)));
         c.lose = true;
         view.editor.insert("second prompt").unwrap();
-        let (turn, request) = prepare_admitted(c, &mut runtime, session, &mut view, || Ok(4))
+        let (turn, request) = prepare_admitted(c, &mut runtime, session, &mut view, 0, || Ok(4))
             .unwrap()
             .unwrap();
         assert!(request.owner.visited >= 3);
@@ -3295,7 +3608,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let (turn, request) = if COMMON {
                 let c = ensure_connection(&mut connection, Path::new("ok"), &mut v).unwrap();
-                let (turn, request) = prepare_admitted(c, &mut r, s, &mut v, || Ok(ts))
+                let (turn, request) = prepare_admitted(c, &mut r, s, &mut v, 0, || Ok(ts))
                     .unwrap()
                     .unwrap();
                 let _ = std::hint::black_box(request.interrupt());

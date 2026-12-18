@@ -8,6 +8,21 @@ use serde::Serialize;
 use std::io;
 
 const MAX_EVENT: usize = crate::journal::MAX_PAYLOAD;
+// Operation-local policy: cap complete recent pairs, including JSON escaping.
+// The current prompt and fixed provider envelope have their own hard limits.
+const RECENT_PAIRS: usize = 8;
+const HISTORY_BYTES: usize = 16 * 1024;
+const OMITTED: &str = "Older conversation turns are not in this request. If needed, use authorized memory tools when available or ask the user; do not assume missing facts.";
+
+fn escaped_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+        .sum()
+}
 fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
@@ -48,6 +63,21 @@ impl Format {
     }
 }
 
+fn auto_route_note(text: &str) -> bool {
+    let Some((route, class)) = text
+        .strip_prefix("Auto ")
+        .and_then(|note| note.rsplit_once(" / "))
+    else {
+        return false;
+    };
+    let Some((provider, model)) = route.split_once(" / ") else {
+        return false;
+    };
+    matches!(provider, "chatgpt" | "claude")
+        && matches!(class, "routine" | "analysis" | "tools" | "text")
+        && crate::chatgpt_plan::valid_model_id(model)
+}
+
 // Reuse serde_json escaping for adjacent validated UTF-8 fragments. Only
 // the outer message writer emits the string delimiters.
 struct Fragment;
@@ -60,24 +90,164 @@ impl serde_json::ser::Formatter for Fragment {
     }
 }
 
+struct CompletedPair {
+    start: u64,
+    end: u64,
+    bytes: usize,
+    has_reply: bool,
+}
+
+fn scan_history<const CHECK_REPLY: bool>(
+    visit: &mut impl FnMut(
+        &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
+    ) -> io::Result<u64>,
+    mut terminal: impl FnMut(Option<CompletedPair>) -> io::Result<()>,
+) -> io::Result<()> {
+    use crate::{
+        journal::Kind,
+        runtime::{Phase, transition},
+    };
+    let mut active = None;
+    let mut phase = Phase::Idle;
+    visit(&mut |event| {
+        phase = transition(phase, event.kind, event.text)?;
+        match event.kind {
+            Kind::TurnStarted => {
+                active = Some((event.sequence, 80 + escaped_len(event.text), false));
+            }
+            Kind::TextDelta => {
+                let (_, size, has_reply) = active
+                    .as_mut()
+                    .ok_or_else(|| invalid("invalid live history"))?;
+                if *size <= HISTORY_BYTES {
+                    *size = size.saturating_add(escaped_len(event.text));
+                    if CHECK_REPLY {
+                        *has_reply |= !event.text.trim().is_empty();
+                    }
+                }
+            }
+            Kind::TurnCompleted => {
+                let (start, bytes, has_reply) = active
+                    .take()
+                    .ok_or_else(|| invalid("invalid live history"))?;
+                terminal(Some(CompletedPair {
+                    start,
+                    end: event.sequence,
+                    bytes,
+                    has_reply,
+                }))?;
+            }
+            Kind::TurnCancelled | Kind::TurnFailed | Kind::TurnAbandoned => {
+                active = None;
+                terminal(None)?;
+            }
+            Kind::CancelRequested
+            | Kind::ToolRequested
+            | Kind::ToolApproved
+            | Kind::ToolDenied
+            | Kind::ToolResult => {}
+            Kind::Note if auto_route_note(event.text) => {}
+            _ => return Err(invalid("not a supported live text journal")),
+        }
+        Ok(())
+    })?;
+    if active.is_some() || phase != Phase::Idle {
+        return Err(invalid("conversation is unresolved"));
+    }
+    Ok(())
+}
+
+/// A nonempty reply from the immediately preceding turn will appear in the
+/// bounded projection exactly when its complete pair fits the history budget.
+pub(crate) fn previous_answer_visible(
+    mut visit: impl FnMut(
+        &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
+    ) -> io::Result<u64>,
+) -> io::Result<bool> {
+    let mut visible = false;
+    scan_history::<true>(&mut visit, |pair| {
+        visible = pair.is_some_and(|pair| pair.has_reply && pair.bytes <= HISTORY_BYTES);
+        Ok(())
+    })?;
+    Ok(visible)
+}
+
 /// Encode one explicitly selected live text journal before dispatch.
-/// The same locked, fully validating visitor may be replayed once if a
-/// completed turn exceeded its speculative escaping budget. No cache.
+/// The same locked visitor validates the entire history, then emits only
+/// a bounded suffix of completed turns. No retained cache or index.
 pub(crate) fn encode_history(
+    model: &str,
+    prompt: &str,
+    format: Format,
+    out: &mut Vec<u8>,
+    mut visit: impl FnMut(
+        &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
+    ) -> io::Result<u64>,
+) -> io::Result<()> {
+    out.clear();
+    let mut recent = [(0u64, 0u64, 0usize); RECENT_PAIRS];
+    let mut count = 0usize;
+    scan_history::<false>(&mut visit, |pair| {
+        if let Some(pair) = pair {
+            recent[count % RECENT_PAIRS] = (pair.start, pair.end, pair.bytes);
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| invalid("history count overflow"))?;
+        }
+        Ok(())
+    })?;
+    let len = count.min(RECENT_PAIRS);
+    if count > RECENT_PAIRS {
+        recent.rotate_left(count % RECENT_PAIRS);
+    }
+    let mut left = HISTORY_BYTES;
+    let mut first = len;
+    while first > 0 && recent[first - 1].2 <= left {
+        first -= 1;
+        left -= recent[first].2;
+    }
+    let chosen = &recent[first..len];
+    let omitted = count != chosen.len();
+    encode_selected_history::<true>(
+        model,
+        prompt,
+        (format, omitted),
+        out,
+        |emit| {
+            let mut cursor = 0;
+            visit(&mut |event| {
+                while chosen.get(cursor).is_some_and(|p| event.sequence > p.1) {
+                    cursor += 1;
+                }
+                if chosen.get(cursor).is_some_and(|p| event.sequence >= p.0) {
+                    emit(event)?;
+                }
+                Ok(())
+            })
+        },
+        |_| true,
+        None,
+    )?
+    .finish(format)
+}
+
+// Independent full-history baseline used in matched tests.
+#[cfg(test)]
+fn encode_history_mode<const TOOLS: bool>(
     model: &str,
     prompt: &str,
     format: Format,
     out: &mut Vec<u8>,
     visit: impl FnMut(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
 ) -> io::Result<()> {
-    encode_history_mode::<true>(model, prompt, format, out, visit)
+    encode_history_projection::<TOOLS>(model, prompt, (format, false), out, visit)
 }
 
-// Test-only false arm retains the prior text-only event projection.
-fn encode_history_mode<const TOOLS: bool>(
+#[cfg(test)]
+fn encode_history_projection<const TOOLS: bool>(
     model: &str,
     prompt: &str,
-    format: Format,
+    context: (Format, bool),
     out: &mut Vec<u8>,
     mut visit: impl FnMut(
         &mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>,
@@ -89,14 +259,14 @@ fn encode_history_mode<const TOOLS: bool>(
     match encode_selected_history::<TOOLS>(
         model,
         prompt,
-        format,
+        context,
         out,
         &mut visit,
         |_| true,
         Some(&mut starts),
     )? {
         Attempt::Complete => Ok(()),
-        Attempt::Replay => replay_selected::<TOOLS>(model, prompt, format, out, visit, &starts),
+        Attempt::Replay => replay_selected::<TOOLS>(model, prompt, context, out, visit, &starts),
     }
 }
 
@@ -113,10 +283,11 @@ impl Attempt {
     }
 }
 
+#[cfg(test)]
 fn replay_selected<const TOOLS: bool>(
     model: &str,
     prompt: &str,
-    format: Format,
+    context: (Format, bool),
     out: &mut Vec<u8>,
     visit: impl FnOnce(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
     starts: &[u64; 255],
@@ -125,7 +296,7 @@ fn replay_selected<const TOOLS: bool>(
     encode_selected_history::<TOOLS>(
         model,
         prompt,
-        format,
+        context,
         out,
         visit,
         |seq| {
@@ -138,7 +309,7 @@ fn replay_selected<const TOOLS: bool>(
         },
         None,
     )?
-    .finish(format)
+    .finish(context.0)
 }
 
 // Bound tentative expansion relative to raw bytes already admitted for
@@ -156,7 +327,7 @@ fn pair_limit(speculative: bool, at: usize, raw: usize, limit: usize) -> usize {
 fn encode_selected_history<const TOOLS: bool>(
     model: &str,
     prompt: &str,
-    format: Format,
+    context: (Format, bool),
     out: &mut Vec<u8>,
     visit: impl FnOnce(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
     mut selected: impl FnMut(u64) -> bool,
@@ -165,6 +336,7 @@ fn encode_selected_history<const TOOLS: bool>(
     use crate::journal::Kind;
     use io::Write;
 
+    let (format, omitted) = context;
     let limit = format.limit();
     out.clear();
     let speculative = completed.is_some();
@@ -176,7 +348,21 @@ fn encode_selected_history<const TOOLS: bool>(
                 w.write_all(b"{\"model\":")?;
                 serde_json::to_writer(&mut w, model).map_err(io::Error::other)?;
                 match format {
-                    Format::Responses(_) => w.write_all(b",\"input\":["),
+                    Format::Responses(_) => {
+                        w.write_all(b",\"input\":[")?;
+                        if omitted {
+                            serde_json::to_writer(
+                                &mut w,
+                                &Message {
+                                    role: Role::Developer,
+                                    content: OMITTED,
+                                },
+                            )
+                            .map_err(io::Error::other)?;
+                            w.write_all(b",")?;
+                        }
+                        Ok(())
+                    }
                     #[cfg(all(unix, feature = "chatgpt-plan"))]
                     Format::ResponsesMemory(effort, agent) => {
                         if effort != Effort::Auto {
@@ -195,6 +381,17 @@ fn encode_selected_history<const TOOLS: bool>(
                         )
                         .map_err(io::Error::other)?;
                         w.write_all(b",")?;
+                        if omitted {
+                            serde_json::to_writer(
+                                &mut w,
+                                &Message {
+                                    role: Role::Developer,
+                                    content: OMITTED,
+                                },
+                            )
+                            .map_err(io::Error::other)?;
+                            w.write_all(b",")?;
+                        }
                         if agent {
                             serde_json::to_writer(
                                 &mut w,
@@ -212,6 +409,10 @@ fn encode_selected_history<const TOOLS: bool>(
                     Format::Claude(max_tokens) => {
                         w.write_all(b",\"max_tokens\":")?;
                         serde_json::to_writer(&mut w, &max_tokens).map_err(io::Error::other)?;
+                        if omitted {
+                            w.write_all(b",\"system\":")?;
+                            serde_json::to_writer(&mut w, OMITTED).map_err(io::Error::other)?;
+                        }
                         w.write_all(b",\"messages\":[")
                     }
                 }
@@ -292,6 +493,7 @@ fn encode_selected_history<const TOOLS: bool>(
                 Kind::CancelRequested if pair.is_some() => {}
                 Kind::ToolRequested | Kind::ToolApproved | Kind::ToolDenied | Kind::ToolResult
                     if TOOLS && pair.is_some() => {}
+                Kind::Note if pair.is_none() && auto_route_note(event.text) => {}
                 _ => return Err(invalid("not a supported live text journal")),
             }
             Ok(())
@@ -431,6 +633,167 @@ mod tests {
                     counts[arm].0,
                     counts[arm].1,
                     51 * loops
+                );
+            }
+        }
+    }
+
+    fn numbered(
+        turns: usize,
+        delta: &str,
+        visit: &mut dyn FnMut(Event<'_>) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let mut seq = 0;
+        for i in 0..turns {
+            let question = format!("question-{i}");
+            for (kind, text) in [
+                (Kind::TurnStarted, question.as_str()),
+                (Kind::TextDelta, delta),
+                (Kind::TurnCompleted, ""),
+            ] {
+                visit(Event {
+                    sequence: seq,
+                    timestamp_ms: seq,
+                    kind,
+                    text,
+                })?;
+                seq += 1;
+            }
+        }
+        Ok(seq)
+    }
+
+    #[test]
+    fn bounded_context_preserves_recent_pairs_and_prompt() {
+        let mut wire = Vec::new();
+        for turns in [0, 1, 8, 9, 64, 255, 256, 512] {
+            encode_history(
+                "fixture",
+                "next",
+                Format::Responses(Effort::Auto),
+                &mut wire,
+                |v| numbered(turns, "answer", v),
+            )
+            .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+            let messages = value["input"].as_array().unwrap();
+            let start = usize::from(turns > RECENT_PAIRS);
+            assert_eq!(messages.len(), start + 2 * turns.min(RECENT_PAIRS) + 1);
+            if start == 1 {
+                assert_eq!(messages[0]["content"], OMITTED);
+            }
+            for (i, pair) in messages[start..messages.len() - 1]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    pair[0]["content"],
+                    format!("question-{}", turns.saturating_sub(RECENT_PAIRS) + i)
+                );
+                assert_eq!(pair[1]["content"], "answer");
+            }
+            assert_eq!(messages.last().unwrap()["content"], "next");
+        }
+    }
+
+    #[test]
+    fn bounded_context_escaped_budget_and_full_validation() {
+        let mut wire = Vec::new();
+        let delta = "\u{0000}".repeat(600);
+        // 600 control characters serialize to 3600 bytes, so four fit.
+        encode_history(
+            "fixture",
+            "next",
+            Format::Responses(Effort::Auto),
+            &mut wire,
+            |v| numbered(12, &delta, v),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        let messages = value["input"].as_array().unwrap();
+        assert_eq!(messages.len(), 10);
+        assert!(wire.len() < HISTORY_BYTES + 512);
+        assert_eq!(messages[1]["content"], "question-8");
+        assert_eq!(messages[2]["content"], delta);
+        let invalid = |v: &mut dyn FnMut(Event<'_>) -> io::Result<()>| {
+            v(Event {
+                sequence: 0,
+                timestamp_ms: 0,
+                kind: Kind::ToolResult,
+                text: "invalid prefix",
+            })?;
+            numbered(40, "answer", v)
+        };
+        assert!(
+            encode_history(
+                "fixture",
+                "next",
+                Format::Responses(Effort::Auto),
+                &mut wire,
+                invalid
+            )
+            .is_err()
+        );
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    #[ignore = "matched full history versus bounded recent window (synthetic)"]
+    fn bounded_context_ab() {
+        for (turns, loops) in [(1, 512u128), (8, 128), (64, 64), (255, 16)] {
+            let mut rows = [[0u128; 31]; 2];
+            let mut bytes = [0; 2];
+            let mut alloc = [(0u64, 0u64); 2];
+            let [a, b] = &mut rows;
+            for (round, (a, b)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+                let pair = [a, b];
+                for arm in [round % 2, 1 - round % 2] {
+                    let mut wire = Vec::new();
+                    let before = snapshot();
+                    let t = Instant::now();
+                    for _ in 0..loops {
+                        let visit =
+                            |v: &mut dyn FnMut(Event<'_>) -> io::Result<()>| fixture(turns, 16, v);
+                        if arm == 0 {
+                            encode_history_mode::<true>(
+                                "fixture",
+                                "next",
+                                Format::Responses(Effort::Auto),
+                                &mut wire,
+                                visit,
+                            )
+                            .unwrap();
+                        } else {
+                            encode_history(
+                                "fixture",
+                                "next",
+                                Format::Responses(Effort::Auto),
+                                &mut wire,
+                                visit,
+                            )
+                            .unwrap();
+                        }
+                        black_box(&wire);
+                    }
+                    *pair[arm] = t.elapsed().as_nanos() / loops;
+                    let after = snapshot();
+                    alloc[arm].0 += after.0 - before.0;
+                    alloc[arm].1 += after.1 - before.1;
+                    bytes[arm] = wire.len();
+                }
+            }
+            for arm in 0..2 {
+                rows[arm].sort_unstable();
+                println!(
+                    "window turns={turns} arm={arm} wire={} p50_ns={} p95_ns={} alloc={} alloc_bytes={} ops={}",
+                    bytes[arm],
+                    rows[arm][15],
+                    rows[arm][29],
+                    alloc[arm].0,
+                    alloc[arm].1,
+                    loops * 31
                 );
             }
         }

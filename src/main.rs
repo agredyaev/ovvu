@@ -1,3 +1,5 @@
+#[cfg(all(unix, not(feature = "fixtures")))]
+mod auto_route;
 #[cfg(feature = "fixtures")]
 mod delegation;
 mod keys;
@@ -54,7 +56,7 @@ fn usage() -> io::Error {
         #[cfg(feature = "fixtures")]
         "usage: ovvu init|recover|read <journal> | append <journal> user|assistant|note (text via stdin) | search <journal> <query> | mock <new-journal> allow|deny|cancel | chat <new-journal> [--skill <root> <name>] (offline mock only) | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui-mock <new-journal> allow|deny|cancel | tui-edit|tui-keys <journal> [width rows [--open]] | tui|tui-fixture <journal> [--open] | tui-keys-fixture <journal> [width rows [--open]]",
         #[cfg(not(feature = "fixtures"))]
-        "usage: ovvu [auth [list [provider] | login <chatgpt|claude> | help]] | init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] | tui-claude <journal> <profile> <model> [--open] (metered API) | chatgpt-memory <new-journal> <profile> <model> <memory-root> | chatgpt-transport-bench <profile> <model> <pairs-per-arm> (chatgpt-plan feature)",
+        "usage: ovvu [auth [list [provider] | login <chatgpt|claude> | help]] | auto [list | allow <provider> | deny <provider> | evidence <json-file>] | init|recover|read <journal> | append <journal> user|assistant|note | search <journal> <query> | mcp-list <loopback-port> | view|frame <journal> [width rows] | tui <journal> [--open] (offline editor) | tui-chatgpt <journal> <profile> <model> [--open] | tui-claude <journal> <profile> <model> [--open] (metered API) | chatgpt-memory <new-journal> <profile> <model> <memory-root> | chatgpt-transport-bench <profile> <model> <pairs-per-arm> (chatgpt-plan feature)",
     )
 }
 #[cfg(all(unix, any(feature = "chatgpt-plan", feature = "claude-api")))]
@@ -2561,6 +2563,10 @@ fn run() -> io::Result<()> {
     #[cfg(all(unix, feature = "fixtures"))]
     if command == "fixture-stdio" && args.next().is_none() {
         return fixture_stdio();
+    }
+    #[cfg(all(unix, not(feature = "fixtures")))]
+    if command == "auto" {
+        return launcher::auto(args);
     }
     #[cfg(all(unix, not(feature = "fixtures")))]
     if command == "auth" {

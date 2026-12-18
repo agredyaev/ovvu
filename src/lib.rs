@@ -20,6 +20,10 @@ pub mod mcp_stdio;
 pub mod memory;
 #[cfg(unix)]
 pub mod process;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+mod project_read;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+mod project_test;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod provider;
 mod provider_history;

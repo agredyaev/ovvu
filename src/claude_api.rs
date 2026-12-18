@@ -927,8 +927,20 @@ mod tests {
             }
             Ok(3)
         });
-        assert!(error.is_err());
-        assert!(out.is_empty());
+        // Oversized completed turns remain in the journal and are omitted
+        // from the bounded replay, not an error on the next prompt.
+        error.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["messages"],
+            serde_json::json!([{"role":"user","content":"next"}])
+        );
+        assert!(
+            value["system"]
+                .as_str()
+                .unwrap()
+                .contains("Older conversation")
+        );
         assert!(
             encode_history("claude-a", "next", &mut out, |_| Err(invalid(
                 "corrupt journal"

@@ -1,7 +1,6 @@
-//! Owned sequential Unix endpoint for trusted local fixtures.
-//! No provider-supplied command, shell interpolation, inherited environment,
-//! cross-scope reuse or implicit permission. The caller owns authorization
-//! of the executable and isolation. Process groups are not a security sandbox.
+//! Owned Unix process lifecycle for trusted sequential endpoints and
+//! individually approved noninteractive project commands. No implicit
+//! permission or cross-scope reuse. Process groups are not a security sandbox.
 use crate::{
     catalog::Catalog,
     mcp::{MAX_WIRE_CAPACITY, Rpc},
@@ -116,6 +115,147 @@ impl Drop for Process {
         }
         let _ = self.child.wait();
     }
+}
+
+// One explicitly approved, noninteractive project command. Reuse the
+// existing process owner and nonblocking pipe; no persistent shell/worker.
+// The starting directory is NOT an OS sandbox, and the command runs as the
+// local user. A deadline/output cap stops the owned process group.
+#[cfg(feature = "chatgpt-plan")]
+#[derive(serde::Serialize)]
+pub(crate) struct ProjectResult {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stopped: Option<&'static str>,
+    pub output: String,
+}
+
+#[cfg(feature = "chatgpt-plan")]
+pub(crate) fn project_command(
+    directory: &Path,
+    script: &str,
+    timeout: Duration,
+    cap: usize,
+) -> io::Result<ProjectResult> {
+    // Fixed executable; the complete script is shown in the journal-bound
+    // approval. Never allow the model to select a process cwd or environment.
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(format!("exec 2>&1\n{script}"))
+        .current_dir(directory)
+        .env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        let paths = std::env::split_paths(&path).filter(|p| p.is_absolute());
+        if let Ok(path) = std::env::join_paths(paths) {
+            command.env("PATH", path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|p| Path::new(p).is_absolute()) {
+        command.env("HOME", home);
+    }
+    run_project_process(&mut command, timeout, cap, true, || Ok(false))
+}
+
+#[cfg(feature = "chatgpt-plan")]
+pub(crate) fn run_project_process(
+    command: &mut Command,
+    timeout: Duration,
+    cap: usize,
+    stop_group: bool,
+    mut cancelled: impl FnMut() -> io::Result<bool>,
+) -> io::Result<ProjectResult> {
+    use std::{io::Read, os::unix::process::ExitStatusExt};
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut process = Process {
+        child: command
+            .spawn()
+            .map_err(|e| io::Error::other(format!("project spawn: {e}")))?,
+        state: State::Live,
+    };
+    nonblocking(process.child.stdout.as_ref().expect("piped stdout"))
+        .map_err(|e| io::Error::other(format!("project pipe: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut block = [0u8; 4096];
+    let mut stopped = None;
+    loop {
+        if cancelled()? {
+            stopped = Some("cancelled");
+            break;
+        }
+        if Instant::now() >= deadline {
+            stopped = Some("deadline");
+            break;
+        }
+        let pipe = process.child.stdout.as_mut().expect("piped stdout");
+        match pipe.read(&mut block) {
+            Ok(0) => {
+                // Peek without reaping to keep the process-group identity
+                // reserved until stop. This prevents a recycled PID signal.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let pid = process.child.id() as libc::id_t;
+                if unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                } < 0
+                {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(io::Error::other(format!("project waitid: {e}")));
+                    }
+                } else if info.si_signo != 0 {
+                    break;
+                }
+            }
+            Ok(n) => {
+                let take = n.min(cap - bytes.len());
+                bytes.extend_from_slice(&block[..take]);
+                if take != n {
+                    stopped = Some("output limit");
+                    break;
+                }
+                continue;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if stop_group {
+        process
+            .stop()
+            .map_err(|e| io::Error::other(format!("project group stop: {e}")))?;
+    } else if stopped.is_some() {
+        // Docker Engine owns the guest process tree. This stops only the
+        // owned foreground CLI; the adapter must confirm daemon cleanup.
+        process
+            .child
+            .kill()
+            .map_err(|e| io::Error::other(format!("project client stop: {e}")))?;
+    }
+    // SIGKILL is not a hard real-time guarantee for uninterruptible kernel
+    // IO. Do not claim completion until the leader is actually reaped.
+    let status = process.child.wait()?;
+    process.state = State::Reaped;
+    Ok(ProjectResult {
+        exit_code: status.code(),
+        signal: status.signal(),
+        stopped,
+        output: String::from_utf8_lossy(&bytes).into_owned(),
+    })
 }
 
 /// Idle owner: no active continuation, deadline or wire buffers. Scoped to

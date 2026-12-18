@@ -537,6 +537,122 @@ impl Selection {
 struct State {
     session: String,
     selection: Option<Selection>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto: bool,
+}
+
+const AUTO_EVIDENCE: &str = "auto-evidence.json";
+const AUTO_EVIDENCE_BYTES: u64 = 32 * 1024;
+
+fn read_auto_file(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !private(&file.metadata()?, false) {
+        return Err(io::Error::other("unsafe Auto configuration"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other("Auto configuration exceeds budget"));
+    }
+    Ok(Some(bytes))
+}
+
+fn grant_name(provider: Provider) -> String {
+    format!("auto-{}.profile", provider.name())
+}
+
+fn auto_profile(root: &Path, provider: Provider) -> io::Result<Option<PathBuf>> {
+    if provider.blocked().is_some() {
+        return Ok(None);
+    }
+    let Some(bytes) = read_auto_file(&root.join(grant_name(provider)), 4096)? else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let granted = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    if !Path::new(granted).is_absolute() || granted.chars().any(char::is_control) {
+        return Err(io::Error::other("invalid Auto account grant"));
+    }
+    let current = profile(root, provider)?;
+    if current == Path::new(granted) && configured(provider, &current)? {
+        Ok(Some(current))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn auto(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let op = args.next();
+    let value = args.next();
+    if args.next().is_some() {
+        return Err(super::usage());
+    }
+    let root = root()?;
+    match (op.as_deref(), value) {
+        (Some("allow"), Some(name)) => {
+            let provider = Provider::parse(&name)?;
+            let profile = selected_profile(provider)?;
+            let path = profile
+                .to_str()
+                .filter(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+                .ok_or_else(|| io::Error::other("invalid Auto profile binding"))?;
+            write_private(&root, &grant_name(provider), path.as_bytes())?;
+            println!(
+                "{} enabled for Auto{}",
+                provider.name(),
+                if provider == Provider::Claude {
+                    " (metered API)"
+                } else {
+                    ""
+                }
+            );
+        }
+        (Some("deny"), Some(name)) => {
+            let provider = Provider::parse(&name)?;
+            create_dir(&root)?;
+            write_private(&root, &grant_name(provider), b"")?;
+            println!("{} disabled for Auto", provider.name());
+        }
+        (Some("evidence"), Some(path)) => {
+            let mut input = Vec::new();
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)?
+                .take(AUTO_EVIDENCE_BYTES + 1)
+                .read_to_end(&mut input)?;
+            if input.len() as u64 > AUTO_EVIDENCE_BYTES {
+                return Err(io::Error::other("Auto evidence exceeds budget"));
+            }
+            let rows = super::auto_route::decode_evidence(&input)?;
+            create_dir(&root)?;
+            write_private(&root, AUTO_EVIDENCE, &input)?;
+            println!("Auto evidence rows {}", rows.len());
+        }
+        (None | Some("list"), None) => {
+            for provider in Provider::ALL {
+                if auto_profile(&root, provider)?.is_some() {
+                    println!("{} enabled", provider.name());
+                }
+            }
+        }
+        _ => {
+            return Err(io::Error::other(
+                "usage: ovvu auto [list | allow <provider> | deny <provider> | evidence <json-file>]",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn valid_session(name: &str) -> bool {
@@ -605,10 +721,8 @@ impl Workspace {
     }
     #[cfg(feature = "chatgpt-plan")]
     pub(super) fn local_tools(&self) -> io::Result<ovvu::agent_tools::LocalTools> {
-        Ok(ovvu::agent_tools::LocalTools::new(
-            self.root.join("skills"),
-            mcp_port(&self.root)?,
-        ))
+        ovvu::agent_tools::LocalTools::new(self.root.join("skills"), mcp_port(&self.root)?)
+            .with_project(std::env::current_dir()?)
     }
     #[cfg(feature = "chatgpt-plan")]
     pub(super) fn sessions_root(&self) -> PathBuf {
@@ -628,6 +742,77 @@ impl Workspace {
     pub(super) fn selection(&self) -> Option<&Selection> {
         self.state.selection.as_ref()
     }
+    pub(super) fn auto_enabled(&self) -> bool {
+        self.state.auto
+    }
+
+    pub(super) fn set_auto(&mut self, enabled: bool) -> io::Result<()> {
+        if enabled {
+            let selected = self
+                .selection()
+                .ok_or_else(|| io::Error::other("select a provider and model first"))?;
+            if auto_profile(&self.root, selected.provider)?.as_ref() != Some(&selected.profile) {
+                return Err(io::Error::other(
+                    "enable the selected account with ovvu auto allow",
+                ));
+            }
+        }
+        let previous = std::mem::replace(&mut self.state.auto, enabled);
+        if previous != enabled
+            && let Err(error) = self.save()
+        {
+            self.state.auto = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn auto_allowed(&self, selection: &Selection) -> io::Result<bool> {
+        Ok(auto_profile(&self.root, selection.provider)?.as_ref() == Some(&selection.profile))
+    }
+
+    pub(super) fn auto_target(
+        &self,
+        task: super::auto_route::Task,
+        prompt: &str,
+        previous_answer_visible: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<super::auto_route::AutoTurn> {
+        use super::auto_route::{AutoTurn, TextSource, automatic_text};
+        let current = self
+            .selection()
+            .ok_or_else(|| io::Error::other("select a provider and model first"))?;
+        let chatgpt = auto_profile(&self.root, Provider::ChatGpt)?;
+        let claude = auto_profile(&self.root, Provider::Claude)?;
+        let account = |provider| match provider {
+            Provider::ChatGpt => chatgpt.as_deref(),
+            Provider::Claude => claude.as_deref(),
+            _ => None,
+        };
+        if account(current.provider) != Some(current.profile.as_path()) {
+            return Err(io::Error::other("current Auto account grant unavailable"));
+        }
+        match automatic_text(current, prompt) {
+            Some(TextSource::Literal) => return Ok(AutoTurn::Text),
+            Some(TextSource::PreviousAnswer) => {
+                return Ok(if previous_answer_visible()? {
+                    AutoTurn::Text
+                } else {
+                    AutoTurn::Standard(None)
+                });
+            }
+            None => {}
+        }
+        let evidence = read_auto_file(&self.root.join(AUTO_EVIDENCE), AUTO_EVIDENCE_BYTES)?
+            .map(|bytes| super::auto_route::decode_evidence(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let target = super::auto_route::choose(task, current, &evidence, account);
+        if target.is_none() && task.tools && current.provider != Provider::ChatGpt {
+            return Err(io::Error::other("no qualified Auto route for tools"));
+        }
+        Ok(AutoTurn::Standard(target))
+    }
+
     pub(super) fn select(&mut self, selection: Option<Selection>) -> io::Result<()> {
         if selection.as_ref().is_some_and(|s| !s.valid()) {
             return Err(io::Error::other("invalid selection"));
@@ -635,8 +820,12 @@ impl Workspace {
         if self.state.selection == selection {
             return Ok(());
         }
-        self.state.selection = selection;
-        self.save()
+        let previous = std::mem::replace(&mut self.state.selection, selection);
+        if let Err(error) = self.save() {
+            self.state.selection = previous;
+            return Err(error);
+        }
+        Ok(())
     }
     pub(super) fn save(&self) -> io::Result<()> {
         let bytes = serde_json::to_vec(&self.state).map_err(io::Error::other)?;
@@ -719,6 +908,86 @@ pub(super) fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "chatgpt-plan")]
+    #[test]
+    fn auto_text_is_limited_to_qualified_literal_translations_and_current_grant() {
+        use super::super::auto_route::{AutoTurn, classify};
+        let root = std::env::temp_dir().join(format!("ovvu-auto-text-{}", nonce().unwrap()));
+        let mut ws = Workspace::load(root.clone()).unwrap();
+        let provider = Provider::ChatGpt;
+        let fixture_profile = root.join("profile");
+        create_dir(&fixture_profile).unwrap();
+        write_private(&fixture_profile, "connection.json", b"fixture").unwrap();
+        bind(&root, provider, &fixture_profile).unwrap();
+        let profile = super::profile(&root, provider).unwrap();
+        let mut selected = Selection {
+            provider,
+            profile,
+            model: "gpt-6-luna".into(),
+            effort: Some("auto".into()),
+        };
+        ws.select(Some(selected.clone())).unwrap();
+        let literal = "Переведи на русский: «Tests passed»";
+        assert!(
+            ws.auto_target(classify(literal), literal, || panic!(
+                "literal needs no history check"
+            ))
+            .is_err()
+        );
+        write_private(
+            &root,
+            &grant_name(provider),
+            selected.profile.to_str().unwrap().as_bytes(),
+        )
+        .unwrap();
+        ws.set_auto(true).unwrap();
+        for prompt in [
+            literal,
+            "Translate to Russian: \"Build succeeded.\"",
+            "переведи на русский: «Build succeeded»",
+        ] {
+            assert!(matches!(
+                ws.auto_target(classify(prompt), prompt, || panic!(
+                    "only previous-answer commands check history"
+                )),
+                Ok(AutoTurn::Text)
+            ));
+        }
+        for prompt in [
+            "Translate to Russian: previous answer",
+            "Translate to Russian: \"Tests passed\" then read README.md",
+            "Translate to Russian: \"hello\nworld\"",
+            "Переведи на русский: « »",
+            "Исправь опечатки в тексте: «Сборка заврешена»",
+            "/memory найди прошлое решение",
+        ] {
+            assert!(matches!(
+                ws.auto_target(classify(prompt), prompt, || panic!(
+                    "only previous-answer commands check history"
+                )),
+                Ok(AutoTurn::Standard(None))
+            ));
+        }
+        let previous = "переведи предыдущий ответ на русский";
+        assert!(matches!(
+            ws.auto_target(classify(previous), previous, || Ok(true)),
+            Ok(AutoTurn::Text)
+        ));
+        assert!(matches!(
+            ws.auto_target(classify(previous), previous, || Ok(false)),
+            Ok(AutoTurn::Standard(None))
+        ));
+        selected.model = "other-model".into();
+        ws.select(Some(selected)).unwrap();
+        assert!(matches!(
+            ws.auto_target(classify(literal), literal, || panic!(
+                "literal needs no history check"
+            )),
+            Ok(AutoTurn::Standard(None))
+        ));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn workspace_preferences_and_drafts_roundtrip_without_credentials() {

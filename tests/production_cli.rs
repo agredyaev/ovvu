@@ -162,4 +162,27 @@ fn auth_list_and_use_existing_profile_without_reading_credentials() {
             .success()
     );
     assert!(run(&["auth", "list"]).status.success());
+
+    assert!(run(&["auto", "allow", "chatgpt"]).status.success());
+    assert_eq!(run(&["auto", "list"]).stdout, b"chatgpt enabled\n");
+    let replacement = dir.0.join("replacement-profile");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&replacement)
+        .unwrap();
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(replacement.join("connection.json"))
+        .unwrap();
+    assert!(
+        run(&["auth", "use", "chatgpt", replacement.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(run(&["auto", "list"]).stdout.is_empty());
+    assert!(run(&["auto", "allow", "chatgpt"]).status.success());
+    assert!(run(&["auto", "deny", "chatgpt"]).status.success());
+    assert!(run(&["auto", "list"]).stdout.is_empty());
 }

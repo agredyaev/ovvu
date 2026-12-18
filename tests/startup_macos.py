@@ -40,6 +40,7 @@ def sample(exe,native,reopen,production=False):
                 # Exact current layout cursor + style + harmless key, not a
                 # generic 'z' substring. Validate full decoded frame afterwards.
                 marker=b"\x1b[37;7H\x1b[0;90mz"
+                hints=(b"^P Help", b"Ctrl+P Help") if production else (b"Ctrl+P Commands",)
                 while True:
                     remain=deadline-time.monotonic()
                     assert remain>0 and select.select([a],[],[],remain)[0],"startup timeout"
@@ -47,7 +48,7 @@ def sample(exe,native,reopen,production=False):
                     assert data,(d/"err").read_text()
                     if first is None:first=now
                     wire.extend(data)
-                    if footer is None and (b"^P Help" if production else b"Ctrl+P Commands") in wire:
+                    if footer is None and any(hint in wire for hint in hints):
                         footer=now
                         if not sent: os.write(w,b"z");sent=True
                     if sent and marker in wire:
@@ -60,7 +61,7 @@ def sample(exe,native,reopen,production=False):
                     data=os.read(a,65536);assert data
                     wire.extend(data)
                 frame.feed(wire)
-                assert frame.line(36).strip()=="❯ z" and ("^P Help" if production else "Commands") in frame.line(39)
+                assert frame.line(36).strip()=="❯ z" and any(hint.decode() in frame.line(39) for hint in hints)
                 os.write(w,b"\x11")
                 while True:
                     got,status,ru=os.wait4(pid,os.WNOHANG)
@@ -91,7 +92,7 @@ REFERENCE_ENV_LIMIT_MS=5.0
 # Provisional practical tolerance for matched medians, not a significance test.
 RELATIVE_LIMIT=1.05
 
-def startup_gate(summary, paths):
+def startup_gate(summary, paths, compare_existing=False):
     baseline=summary[str(paths[0])]["key_echo_ms"]["p50"]
     results={}
     for path in paths[1:]:
@@ -102,16 +103,23 @@ def startup_gate(summary, paths):
             absolute_pass=candidate<STARTUP_LIMIT_MS,
             relative_pass=candidate<=baseline*RELATIVE_LIMIT,
             target_met=candidate<STARTUP_LIMIT_MS)
+    matched={}
+    if compare_existing:
+        previous=results[str(paths[1])]["p50_ms"]
+        for path in paths[2:]:
+            ratio=results[str(path)]["p50_ms"]/previous
+            matched[str(path)]=dict(relative_to_existing=ratio,pass_limit=ratio<=RELATIVE_LIMIT)
+    required=paths[2:] if compare_existing else paths[1:]
     if baseline>REFERENCE_ENV_LIMIT_MS:
         verdict="BLOCKED_REFERENCE_SLOW"
-    elif all(r["absolute_pass"] and r["relative_pass"] for r in results.values()):
+    elif all(results[str(p)]["absolute_pass"] and results[str(p)]["relative_pass"] for p in required) and all(r["pass_limit"] for r in matched.values()):
         verdict="PASS"
     else:
         verdict="FAIL"
     return dict(verdict=verdict,reference_p50_ms=baseline,
                 limit_ms=STARTUP_LIMIT_MS,target_ms=STARTUP_LIMIT_MS,
                 reference_environment_limit_ms=REFERENCE_ENV_LIMIT_MS,
-                relative_limit=RELATIVE_LIMIT,candidates=results)
+                relative_limit=RELATIVE_LIMIT,candidates=results,matched=matched)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -122,6 +130,7 @@ def main():
     parser.add_argument("--production",action="append",type=pathlib.Path,default=[],help="production tui (no fixture); must be among native PTY binaries")
     parser.add_argument("--output",type=pathlib.Path,required=True)
     parser.add_argument("--gate",action="store_true",help="fixed GEN83 reference; native PTY, fresh journal, at least 100 matched rounds")
+    parser.add_argument("--compare-existing",action="store_true",help="with --gate compare candidates after the pre-change binary in position two")
     args=parser.parse_args()
     paths=[p.resolve() for p in args.binaries]
     production={p.resolve() for p in args.production}
@@ -129,6 +138,8 @@ def main():
         parser.error("--production requires --pty and named binaries")
     if args.gate and (not args.pty or args.reopen or args.rounds<100 or len(set(paths))!=len(paths) or len(paths)<2):
         parser.error("--gate requires --pty, fresh journals, >=100 rounds and distinct reference/candidate binaries")
+    if args.compare_existing and (not args.gate or len(paths)<3):
+        parser.error("--compare-existing requires --gate and binaries ordered frozen reference, existing, candidate")
     meta={str(p):dict(bytes=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths}
     if args.gate and meta[str(paths[0])]["sha256"]!=REFERENCE_SHA256:
         parser.error("first binary must be the frozen GEN83 reference (GEN80 Core SHA256)")
@@ -158,7 +169,7 @@ def main():
     assert all(hashlib.sha256(p.read_bytes()).hexdigest()==meta[str(p)]["sha256"] for p in paths)
     result=dict(mode="pty" if args.pty else "pipe",reopen=args.reopen,binaries=meta,rows=rows,summary=summary,production_binaries=sorted(map(str,production)))
     if args.gate:
-        result["gate"]=startup_gate(summary,paths)
+        result["gate"]=startup_gate(summary,paths,args.compare_existing)
     args.output.write_text(json.dumps(result,indent=2))
     print(json.dumps(summary,indent=2))
     if args.gate:

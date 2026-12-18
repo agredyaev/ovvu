@@ -58,7 +58,7 @@ fn name_only(name: &CStr) -> io::Result<()> {
     }
     Ok(())
 }
-fn open_at(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
+pub(crate) fn open_at(dir: &File, name: &CStr, flags: i32) -> io::Result<File> {
     name_only(name)?;
     // SAFETY: dir is open, name is NUL-terminated, mode is supplied for O_CREAT.
     let fd = unsafe {

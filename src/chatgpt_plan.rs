@@ -38,6 +38,12 @@ pub fn encode_history(
     encode_history_effort(model, prompt, Effort::Auto, out, visit)
 }
 
+pub fn previous_answer_visible(
+    visit: impl FnMut(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
+) -> io::Result<bool> {
+    crate::provider_history::previous_answer_visible(visit)
+}
+
 pub fn encode_history_effort(
     model: &str,
     prompt: &str,
