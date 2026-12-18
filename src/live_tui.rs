@@ -1039,6 +1039,7 @@ fn approval_lines<'a>(text: &'a str, room: usize, style: Style, out: &mut Vec<(&
 }
 
 fn approval_action(action: &str) -> Vec<(String, String)> {
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
     if action.starts_with("project_apply: ")
         && let Some(preview) = ovvu::agent_tools::edit_preview(action)
     {
