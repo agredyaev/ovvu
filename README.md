@@ -4,7 +4,7 @@
 
 A native, data-oriented Rust agent shell. One Runtime owns session state, and an append-only binary Journal preserves conversation history, tool approvals and results. Independent child agents receive compact assignments rather than copies of the parent conversation.
 
-> Development preview — latest local release `v0.1.0-dev.1`; working tree version `0.1.0-dev.2` (unreleased). Experimental, not production-ready. No open-source license has been selected.
+> Development preview. Native packages are published through this repository's GitHub Releases. The project is experimental and has no open-source license.
 
 ## Quick start
 
