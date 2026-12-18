@@ -14,6 +14,7 @@ quick-ws = ["quick-codec", "dep:tungstenite"]
 claude-api = ["ureq/rustls", "dep:ring", "dep:base64"]
 copilot-direct = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded"]
 chatgpt-plan = ["ureq/rustls", "dep:ring", "dep:base64", "dep:form_urlencoded", "dep:jsonwebtoken", "dep:signature"]
+self-update = ["ureq/rustls", "dep:ring"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

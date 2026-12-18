@@ -20,6 +20,8 @@ mod mock_run;
 mod terminal;
 #[cfg(all(test, feature = "fixtures"))]
 mod tui_tests;
+#[cfg(all(unix, feature = "self-update", not(feature = "fixtures")))]
+mod updater;
 
 use ovvu::{
     catalog::Catalog,
@@ -2558,6 +2560,8 @@ fn run() -> io::Result<()> {
             return Err(usage());
         }
         println!("ovvu {}\n{}", env!("CARGO_PKG_VERSION"), usage());
+        #[cfg(all(unix, feature = "self-update", not(feature = "fixtures")))]
+        println!("       ovvu update [--repo OWNER/REPO]");
         return Ok(());
     }
     #[cfg(all(unix, feature = "fixtures"))]
@@ -2571,6 +2575,10 @@ fn run() -> io::Result<()> {
     #[cfg(all(unix, not(feature = "fixtures")))]
     if command == "auth" {
         return launcher::auth(args);
+    }
+    #[cfg(all(unix, feature = "self-update", not(feature = "fixtures")))]
+    if command == "update" {
+        return updater::run(args);
     }
     #[cfg(all(unix, not(feature = "fixtures")))]
     if command == "mcp" {

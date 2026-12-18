@@ -14,6 +14,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
+      OVVU_UPDATE_REPOSITORY: ${{ github.repository }}
+      PRODUCTION_FEATURES: chatgpt-plan,claude-api,copilot-direct,quick-ws,self-update
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -22,7 +24,63 @@ jobs:
       - run: cargo clippy --locked --no-default-features --all-targets --target-dir target/ci-core -- -D warnings
       - run: cargo clippy --locked --all-features --all-targets --target-dir target/ci-fixtures -- -D warnings
       - run: cargo test --release --locked --all-features --target-dir target/ci-fixtures -- --test-threads=1
-      - run: cargo clippy --locked --no-default-features --features chatgpt-plan,claude-api,copilot-direct,quick-ws --all-targets --target-dir target/ci-production -- -D warnings
-      - run: cargo test --release --locked --no-default-features --features chatgpt-plan,claude-api,copilot-direct,quick-ws --target-dir target/ci-production -- --test-threads=1
-      - run: cargo build --release --locked --no-default-features --features chatgpt-plan,claude-api,copilot-direct,quick-ws --target-dir target/ci-production
+      - run: cargo test --release --locked --all-features --target-dir target/ci-fixtures --lib mcp_http::tests::loopback_json_and_sse_use_actual_http_and_existing_rpc -- --ignored --exact
+      - run: cargo clippy --locked --no-default-features --features "$PRODUCTION_FEATURES" --all-targets --target-dir target/ci-production -- -D warnings
+      - run: cargo test --release --locked --no-default-features --features "$PRODUCTION_FEATURES" --target-dir target/ci-production -- --test-threads=1
+      - run: cargo build --release --locked --no-default-features --features "$PRODUCTION_FEATURES" --target-dir target/ci-production
       - run: target/ci-production/release/ovvu --version
+      - name: Stage native binary
+        shell: bash
+        run: |
+          case "$(uname -s)" in
+            Darwin) os=macos ;;
+            Linux) os=linux ;;
+            *) exit 1 ;;
+          esac
+          arch="$(rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1/p')"
+          case "$arch" in
+            aarch64|x86_64) ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version="$(target/ci-production/release/ovvu --version)"
+            test "$GITHUB_REF_NAME" = "v${version#ovvu }"
+          fi
+          mkdir -p target/release-assets
+          install -m 755 target/ci-production/release/ovvu "target/release-assets/ovvu-$os-$arch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ovvu-${{ matrix.os }}
+          path: target/release-assets/ovvu-*
+          if-no-files-found: error
+
+  publish-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: offline-regression
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ovvu-*
+          merge-multiple: true
+          path: release-assets
+      - name: Publish verified native assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release-assets
+          shopt -s nullglob
+          linux=(ovvu-linux-*)
+          macos=(ovvu-macos-*)
+          test "${#linux[@]}" -eq 1
+          test "${#macos[@]}" -eq 1
+          sha256sum "${linux[@]}" "${macos[@]}" > SHA256SUMS
+          options=()
+          if [[ "$GITHUB_REF_NAME" == *-dev.* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes "${options[@]}" "${linux[@]}" "${macos[@]}" SHA256SUMS
+          gh release edit --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" --draft=false

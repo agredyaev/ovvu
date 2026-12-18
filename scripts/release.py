@@ -14,7 +14,7 @@ import tempfile
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FEATURES = "chatgpt-plan,claude-api,copilot-direct,quick-ws"
+FEATURES = "chatgpt-plan,claude-api,copilot-direct,quick-ws,self-update"
 
 
 def output(*args):
@@ -120,7 +120,10 @@ def main():
     with tarfile.open(archive, "w:gz") as tar:
         for f in (*files, "SHA256SUMS"):
             tar.add(stage / f, arcname=f"{name}/{f}", recursive=False)
-    (dist / "SHA256SUMS").write_text(f"{sha(archive)}  {archive.name}\n")
+    native_name = f"ovvu-{'macos' if platform.system() == 'Darwin' else 'linux'}-{host.split('-')[0]}"
+    native = dist / native_name
+    shutil.copy2(binary, native)
+    (dist / "SHA256SUMS").write_text("".join(f"{sha(file)}  {file.name}\n" for file in (archive, native)))
     shutil.copy2(stage / "BUILD.json", dist / "BUILD.json")
     with tarfile.open(archive, "r:gz") as tar:
         assert sorted(tar.getnames()) == sorted(f"{name}/{f}" for f in (*files, "SHA256SUMS"))

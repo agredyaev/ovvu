@@ -14,7 +14,7 @@ To build from source with the same provider features as the development release:
 
 ```sh
 cargo build --release --locked --no-default-features \
-  --features chatgpt-plan,claude-api,copilot-direct,quick-ws
+  --features chatgpt-plan,claude-api,copilot-direct,quick-ws,self-update
 ./target/release/ovvu --version
 ./target/release/ovvu
 ```
@@ -95,6 +95,8 @@ The recent provider context is capped at eight complete user/assistant pairs and
 - [ ] Qualify the actual local terminal workflow, provider usage, and native startup/footprint before publishing a new preview.
 
 ## Development and release
+
+Run `ovvu update` to install a newer native GitHub release. GitHub Actions builds know their release repository. For a local build, pass `ovvu update --repo OWNER/REPO`. A private repository requires an `OVVU_UPDATE_TOKEN` with read access to repository contents. The updater verifies the release asset's size and SHA-256, then replaces the user-owned executable atomically. Start OVVU again to use the new version.
 
 - [Workflow methodology](WORKFLOWS.md)
 - [Architecture and component review](ARCHITECTURE.md)
