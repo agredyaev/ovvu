@@ -110,10 +110,11 @@ def main():
     stage = work / "package" / name
     stage.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, stage / "ovvu")
-    for doc in ("README.md", "CHANGELOG.md", "WORKFLOWS.md"):
+    for doc in ("README.md", "CHANGELOG.md", "docs/WORKFLOWS.md"):
+        (stage / doc).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / doc, stage / doc)
     (stage / "BUILD.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    files = ("ovvu", "README.md", "CHANGELOG.md", "WORKFLOWS.md", "BUILD.json")
+    files = ("ovvu", "README.md", "CHANGELOG.md", "docs/WORKFLOWS.md", "BUILD.json")
     (stage / "SHA256SUMS").write_text("".join(f"{sha(stage / f)}  {f}\n" for f in files))
     dist.mkdir(parents=True, exist_ok=False)
     archive = dist / (name + ".tar.gz")

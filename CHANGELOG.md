@@ -23,4 +23,4 @@
 - Cancellation is local unless the provider confirms a terminal outcome; ambiguous work remains Unresolved. No automatic replay.
 - No license or remote publication is implied by this tag.
 
-See [development history](DEVELOPMENT.md) and [workflow methodology](WORKFLOWS.md) for detailed evidence and boundaries.
+See [development history](docs/DEVELOPMENT.md) and [workflow methodology](docs/WORKFLOWS.md) for detailed evidence and boundaries.

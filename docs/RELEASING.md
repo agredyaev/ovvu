@@ -18,10 +18,14 @@ python3 scripts/release.py --offline
 
 Without `--offline`, Cargo may download locked dependencies. Native builds are host-specific: the script does not claim cross-platform support, reproducible binary bytes across hosts, or notarization. The build metadata includes source commit, host target, features, toolchain, binary size and SHA-256. A dev release is not a live-provider acceptance certificate.
 
-CI checks macOS and Linux and uploads their tested native binaries. Pushing a version tag matching Cargo's version triggers a release in the repository after both platform jobs pass. The release starts as a draft, receives both native assets and a checksum manifest, then publishes. Normal branch pushes run CI without publishing. CI requires no OVVU provider accounts or metered provider credentials. It runs the loopback TCP fixture explicitly. Other ignored physical and benchmark fixtures are excluded from the pass count.
+CI checks macOS and Linux, but currently uploads only the tested macOS native binary. Pushing a version tag matching Cargo's version triggers a release in the repository after both platform jobs pass. The release starts as a draft, receives only the macOS native asset and a checksum manifest, then publishes. Normal branch pushes run CI without publishing. CI requires no OVVU provider accounts or metered provider credentials. It runs the loopback TCP fixture explicitly. Other ignored physical and benchmark fixtures are excluded from the pass count.
 
 ## Native updater
 
 GitHub Actions sets `OVVU_UPDATE_REPOSITORY` at build time. For a local build with the `self-update` feature, set it at build time or use `ovvu update --repo OWNER/REPO`. For private releases, provide a GitHub token with repository contents read access through `OVVU_UPDATE_TOKEN`. Use a repository you trust to publish executable code.
 
 The command selects the highest newer compatible version among the latest 100 releases listed by GitHub. Stable builds stay on stable releases, and development builds can receive versioned development previews. The updater requires a platform executable asset with GitHub's SHA-256 digest and replaces the running binary's path only after verification. GitHub release assets use the name `ovvu-<os>-<architecture>`. Local packages also generate the matching executable. The other files in a development archive can be updated by extracting a new archive.
+
+## Dependency audit
+
+Run `cargo deny --locked check` with cargo-deny 0.20.2 before release. CI blocks publication on audit failure. Duplicate versions are reported for review; do not add advisory or license exceptions without evidence.

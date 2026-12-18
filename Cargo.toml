@@ -18,7 +18,7 @@ self-update = ["ureq/rustls", "dep:ring"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 ureq = { version = "3.5", default-features = false }
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
 

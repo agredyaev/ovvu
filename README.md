@@ -98,11 +98,11 @@ The recent provider context is capped at eight complete user/assistant pairs and
 
 Run `ovvu update` to install a newer native GitHub release. GitHub Actions builds know their release repository. For a local build, pass `ovvu update --repo OWNER/REPO`. A private repository requires an `OVVU_UPDATE_TOKEN` with read access to repository contents. The updater verifies the release asset's size and SHA-256, then replaces the user-owned executable atomically. Start OVVU again to use the new version.
 
-- [Workflow methodology](WORKFLOWS.md)
-- [Architecture and component review](ARCHITECTURE.md)
+- [Workflow methodology](docs/WORKFLOWS.md)
+- [Architecture and component review](docs/ARCHITECTURE.md)
 - [Changelog](CHANGELOG.md)
-- [Release procedure and validation limits](RELEASING.md)
+- [Release procedure and validation limits](docs/RELEASING.md)
 - [Engineering constraints](AGENTS.md)
-- [Historical development evidence](DEVELOPMENT.md) (formerly the long README)
+- [Historical development evidence](docs/DEVELOPMENT.md) (formerly the long README)
 
 No SQLite, background service or mandatory external agent CLI. No claim of stable provider compatibility, complete Markdown support, native startup below 4 ms, or complete live end-to-end qualification. Use only authorized accounts and review actual permissions.
