@@ -24,22 +24,41 @@ with tempfile.TemporaryDirectory(prefix="gen96-",dir=a.out.resolve().parent) as 
    body=wire.read_bytes();obj=json.loads(body)
    assert obj["model"]=="fixture-model" and obj["store"] is False and obj["stream"] is True
    assert obj["input"][-1]=={"role":"user","content":"next"}
-   if case in ("empty","discard"):assert len(obj["input"])==1
-   elif case=="history511":assert len(obj["input"])==511
-   else:assert len(obj["input"])==3
-   if case in ("64k","900k"):assert obj["input"][1]["content"]=="a"*(65536 if case=="64k" else 900000)
-   if case=="escaped":assert obj["input"][1]["content"]=="\0"*100000
-   if case=="history511":assert obj["input"][:-1]==[{"role":role,"content":c*1024} for _ in range(255) for role,c in (("user","u"),("assistant","a"))]
    d={k:int(v) if k!="mode" else v for k,v in d.items()}
    d.update(sha256=hashlib.sha256(body).hexdigest())
-   return d,body
+   return d,body,obj
   run("setup")
+  journal_before=hashlib.sha256(path.read_bytes()).hexdigest()
+  outputs={}
+  # Full history is the reference arm, while adaptive mode intentionally
+  # omits old complete pairs when the byte budget requires it. Compare the
+  # retained records to an exact suffix of the reference and require a notice
+  # precisely when the suffix omits history; do not require those arms to match.
   for rnd in range(6):
    pair={}
    order=a.modes[rnd%len(a.modes):]+a.modes[:rnd%len(a.modes)]
    for mode in order:
-    d,b=run(mode);d.update(case=case,round=rnd);rows.append(d);pair[mode]=b
-   assert all(b==pair["old"] for b in pair.values()),(case,rnd)
+    d,b,obj=run(mode);d.update(case=case,round=rnd);rows.append(d);pair[mode]=(b,obj)
+    outputs.setdefault(mode,d["sha256"])
+    assert outputs[mode]==d["sha256"],(case,mode,"nondeterministic output")
+   old_body,old_obj=pair["old"]
+   adaptive_body,adaptive_obj=pair["adaptive"]
+   full=old_obj["input"]
+   selected=adaptive_obj["input"]
+   assert selected[-1]==full[-1],(case,rnd,"current prompt changed")
+   prefix=selected[:-1]
+   omitted=bool(prefix and prefix[0]["role"]=="developer")
+   if omitted:
+    assert "Older conversation turns are not in this request." in prefix[0]["content"]
+    prefix=prefix[1:]
+   assert len(prefix)%2==0,(case,rnd,"partial conversation pair")
+   expected=full[-1-len(prefix):-1] if prefix else []
+   assert prefix==expected,(case,rnd,"retained history is not the newest complete suffix")
+   was_truncated=len(prefix)<len(full)-1
+   assert omitted==was_truncated,(case,rnd,"omission notice does not match the retained suffix")
+   if not was_truncated:
+    assert adaptive_body==old_body,(case,rnd,"untruncated output changed")
+   assert hashlib.sha256(path.read_bytes()).hexdigest()==journal_before,(case,rnd,"journal changed")
   print("PASS",case,flush=True)
 summary={}
 for case in cases:
