@@ -227,13 +227,23 @@ fn managed_route_child() -> io::Result<()> {
     ));
 
     use crate::launcher::{Provider, Workspace};
+    let native = std::env::var_os("OVVU_ROUTE_PTY").is_some();
     let crossed = case != "same";
+    assert!(
+        !native || crossed,
+        "the native fixture exercises the transfer menu"
+    );
     let send = matches!(case.as_str(), "same" | "approve");
     let mut ws = Workspace::route_fixture(crossed)?;
     let old = ws.selection().unwrap().clone();
     let path = ws.path();
     let (mut runtime, session, mut view) = setup(&path);
-    view.screen = Screen::new(240, 24)?;
+    let (width, height) = if native {
+        terminal::Terminal::size()?
+    } else {
+        (240, 24)
+    };
+    view.screen = Screen::new(width, height)?;
     view.model = Some("fixture-a".into());
     let seed = runtime.submit(session, 1, "old question", |_, _| Ok(()))?;
     runtime.receive(seed, 2, ProviderEvent::Delta("old answer"))?;
@@ -249,14 +259,18 @@ fn managed_route_child() -> io::Result<()> {
     let mut confirmations = 0;
     let mut geometry_checks = 0;
     let mut wire = Vec::new();
+    // Use the real native picker with an isolated account and fixture
+    // transport. The guard must restore the tty before the JSON receipt.
+    let terminal_guard = native.then(terminal::Terminal::enter).transpose()?;
+    let mut output = terminal::output();
     let outcome = prepare_managed_route(
         &mut ws,
         (&mut runtime, session),
-        (&mut view, &mut Vec::new(), &mut String::new()),
+        (&mut view, &mut output, &mut String::new()),
         (&mut connection, &mut history_allowed),
         0,
         (
-            |_: &mut Screen, _: &mut Vec<u8>, _: &mut String, title: &str, labels: [&str; 2]| {
+            |screen, out, scratch, title, labels| {
                 confirmations += 1;
                 assert_eq!(title, "Auto transfer");
                 assert_eq!(
@@ -269,6 +283,9 @@ fn managed_route_child() -> io::Result<()> {
                         )
                     ]
                 );
+                if native {
+                    return history_picker(screen, out, scratch, title, labels);
+                }
                 // The modal outcome stands in for user input, independently
                 // from the geometry read that can invalidate its selection.
                 Ok(if case == "deny" {
@@ -279,6 +296,9 @@ fn managed_route_child() -> io::Result<()> {
             },
             || {
                 geometry_checks += 1;
+                if native {
+                    return terminal::Terminal::size();
+                }
                 Ok(if case == "resize" {
                     (geometry.0 - 1, geometry.1)
                 } else {
@@ -287,11 +307,20 @@ fn managed_route_child() -> io::Result<()> {
             },
         ),
     )?;
+    output.flush()?;
+    drop(output);
+    drop(terminal_guard);
     assert_eq!(confirmations, usize::from(crossed));
-    assert_eq!(
-        geometry_checks,
-        usize::from(matches!(case.as_str(), "approve" | "resize"))
-    );
+    if native && case == "resize" {
+        // Either the picker wakes on resize or the final geometry check
+        // rejects Enter. Both must leave the journal and draft intact.
+        assert!(geometry_checks <= 1);
+    } else {
+        assert_eq!(
+            geometry_checks,
+            usize::from(matches!(case.as_str(), "approve" | "resize"))
+        );
+    }
     let connection = connection.as_mut().unwrap();
 
     let read_events = |runtime: &mut Runtime| -> io::Result<Vec<(u64, u16, String)>> {
@@ -350,7 +379,7 @@ fn managed_route_child() -> io::Result<()> {
     let events = read_events(&mut runtime)?;
     assert_eq!(events, expected);
     println!(
-        "route-ab {}",
+        "\nroute-ab {}",
         serde_json::json!({
             "case": case, "confirmations": confirmations, "geometry_checks": geometry_checks,
             "sent": connection.sent, "wire": String::from_utf8(wire).unwrap(), "events": events,
