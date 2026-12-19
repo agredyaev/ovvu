@@ -93,10 +93,12 @@ jobs:
           tar -czf "$archive" -C target/release-package "$package"
           tar -tzf "$archive" | sort > target/package-files.txt
           printf '%s\n' \
+            "$package/" \
             "$package/BUILD.json" \
             "$package/CHANGELOG.md" \
             "$package/README.md" \
             "$package/SHA256SUMS" \
+            "$package/docs/" \
             "$package/docs/WORKFLOWS.md" \
             "$package/ovvu" | sort > target/package-files.expected.txt
           diff -u target/package-files.expected.txt target/package-files.txt
