@@ -55,12 +55,59 @@ jobs:
             test "$GITHUB_REF_NAME" = "v${version#ovvu }"
           fi
           mkdir -p target/release-assets
-          install -m 755 target/ci-production/release/ovvu "target/release-assets/ovvu-$os-$arch"
+          version="$(target/ci-production/release/ovvu --version | sed 's/^ovvu //')"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          package="ovvu-$version-$host"
+          stage="target/release-package/$package"
+          mkdir -p "$stage/docs"
+          install -m 755 target/ci-production/release/ovvu "$stage/ovvu"
+          cp README.md CHANGELOG.md "$stage/"
+          cp docs/WORKFLOWS.md "$stage/docs/"
+          export OVVU_VERSION="$version" OVVU_TAG="$GITHUB_REF_NAME" OVVU_COMMIT="$(git rev-parse HEAD)"
+          export OVVU_STAGE="$stage"
+          export OVVU_HOST="$host" OVVU_FEATURES="$PRODUCTION_FEATURES"
+          export OVVU_BINARY_BYTES="$(stat -f '%z' "$stage/ovvu")"
+          export OVVU_BINARY_SHA256="$(shasum -a 256 "$stage/ovvu" | awk '{print $1}')"
+          export OVVU_RUSTC="$(rustc -vV)" OVVU_CARGO="$(cargo --version)"
+          python3 - <<'PY'
+          import json, os
+          metadata = {
+              "version": os.environ["OVVU_VERSION"],
+              "tag": os.environ["OVVU_TAG"],
+              "source_commit": os.environ["OVVU_COMMIT"],
+              "host": os.environ["OVVU_HOST"],
+              "rustc": os.environ["OVVU_RUSTC"],
+              "cargo": os.environ["OVVU_CARGO"],
+              "features": os.environ["OVVU_FEATURES"].split(","),
+              "fixtures": False,
+              "binary_bytes": int(os.environ["OVVU_BINARY_BYTES"]),
+              "binary_sha256": os.environ["OVVU_BINARY_SHA256"],
+              "qualification": "offline development preview; no live provider or physical terminal acceptance",
+          }
+          with open(os.path.join(os.environ["OVVU_STAGE"], "BUILD.json"), "w") as f:
+              json.dump(metadata, f, indent=2)
+              f.write("\n")
+          PY
+          (cd "$stage" && shasum -a 256 ovvu README.md CHANGELOG.md docs/WORKFLOWS.md BUILD.json > SHA256SUMS)
+          archive="target/release-assets/$package.tar.gz"
+          tar -czf "$archive" -C target/release-package "$package"
+          tar -tzf "$archive" | sort > target/package-files.txt
+          printf '%s\n' \
+            "$package/BUILD.json" \
+            "$package/CHANGELOG.md" \
+            "$package/README.md" \
+            "$package/SHA256SUMS" \
+            "$package/docs/WORKFLOWS.md" \
+            "$package/ovvu" | sort > target/package-files.expected.txt
+          diff -u target/package-files.expected.txt target/package-files.txt
+          test "$(tar -xOf "$archive" "$package/ovvu" | shasum -a 256 | awk '{print $1}')" = "$OVVU_BINARY_SHA256"
+          install -m 755 "$stage/ovvu" "target/release-assets/ovvu-$os-$arch"
+          cp "$stage/BUILD.json" target/release-assets/BUILD.json
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
           name: ovvu-${{ matrix.os }}
-          path: target/release-assets/ovvu-*
+          path: target/release-assets/*
           if-no-files-found: error
 
   publish-release:
@@ -83,11 +130,22 @@ jobs:
           cd release-assets
           shopt -s nullglob
           macos=(ovvu-macos-*)
+          archives=(ovvu-*.tar.gz)
           test "${#macos[@]}" -eq 1
-          sha256sum "${macos[@]}" > SHA256SUMS
+          test "${#archives[@]}" -eq 1
+          test -f BUILD.json
+          sha256sum "${macos[@]}" "${archives[@]}" > SHA256SUMS
+          version="${GITHUB_REF_NAME#v}"
+          python3 - "$version" <<'PY'
+          import json, sys
+          with open("BUILD.json") as f:
+              build = json.load(f)
+          if build["version"] != sys.argv[1] or build["tag"] != "v" + sys.argv[1]:
+              raise SystemExit("build metadata does not match release tag")
+          PY
           options=()
           if [[ "$GITHUB_REF_NAME" == *-dev.* ]]; then
             options+=(--prerelease)
           fi
-          gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes "${options[@]}" "${macos[@]}" SHA256SUMS
+          gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "OVVU v$version development preview" "${options[@]}" "${macos[@]}" "${archives[@]}" BUILD.json SHA256SUMS
           gh release edit --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" --draft=false
