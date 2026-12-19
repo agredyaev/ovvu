@@ -2,8 +2,9 @@
 //! The codec itself has no credentials, sockets or authority.
 //! The opt-in Unix live module implements the experimental authorized smoke path.
 #[cfg(all(unix, feature = "chatgpt-plan"))]
-#[path = "chatgpt_live.rs"]
 pub mod live;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+pub mod memory;
 
 #[cfg(test)]
 use crate::provider_wire::Event;
@@ -41,7 +42,7 @@ pub fn encode_history(
 pub fn previous_answer_visible(
     visit: impl FnMut(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
 ) -> io::Result<bool> {
-    crate::provider_history::previous_answer_visible(visit)
+    crate::providers::history::previous_answer_visible(visit)
 }
 
 pub fn encode_history_effort(
@@ -51,10 +52,10 @@ pub fn encode_history_effort(
     out: &mut Vec<u8>,
     visit: impl FnMut(&mut dyn FnMut(crate::journal::Event<'_>) -> io::Result<()>) -> io::Result<u64>,
 ) -> io::Result<()> {
-    crate::provider_history::encode_history(
+    crate::providers::history::encode_history(
         model,
         prompt,
-        crate::provider_history::Format::Responses(effort),
+        crate::providers::history::Format::Responses(effort),
         out,
         visit,
     )

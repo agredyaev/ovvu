@@ -4,12 +4,12 @@
 //! journal events. A scoped transport worker owns a request and reports data
 //! to the foreground loop; the worker cannot apply decisions or mutate Runtime.
 #[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
-#[path = "live_children.rs"]
 mod children;
 mod operations;
-use super::live_provider::TextConnection;
+mod provider;
+use self::provider::TextConnection;
 #[cfg(unix)]
-use super::live_provider::TextRequest;
+use self::provider::TextRequest;
 use super::tui_view::{
     Shell, conversation_region, editor_footer, editor_header, editor_history_at, editor_replay,
     editor_replay_with,
@@ -27,6 +27,7 @@ use ovvu::{
     journal::MAX_DELTA_BATCH,
     runtime::{ProviderEvent, TurnId},
 };
+pub(super) use provider::SelectedConnection;
 #[cfg(unix)]
 use std::sync::mpsc::{self, TryRecvError};
 
@@ -52,7 +53,7 @@ fn stamp() -> io::Result<u64> {
 }
 
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
-#[path = "history_reference.rs"]
+#[path = "../../tests/support/history_reference.rs"]
 mod history_reference;
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use history_reference::history_input;
@@ -1704,9 +1705,9 @@ pub(super) fn run<C: TextConnection>(
 #[cfg(all(unix, not(feature = "fixtures")))]
 pub(super) fn run_managed(workspace: super::launcher::Workspace) -> io::Result<()> {
     #[cfg(any(feature = "chatgpt-plan", feature = "claude-api"))]
-    type Connection = super::live_provider::ManagedConnection;
+    type Connection = self::provider::ManagedConnection;
     #[cfg(not(any(feature = "chatgpt-plan", feature = "claude-api")))]
-    type Connection = super::live_provider::SelectedConnection;
+    type Connection = self::provider::SelectedConnection;
     let path = workspace.path();
     let reopen = workspace.reopen()?;
     run_inner::<Connection>(&path, None, reopen, true, Some(workspace))
@@ -2526,7 +2527,7 @@ fn run_inner<C: TextConnection>(
                 notice = Some(if managed {
                     "Ctrl+O select provider / ovvu auth list"
                 } else {
-                    super::live_provider::OFFLINE_HINT
+                    self::provider::OFFLINE_HINT
                 });
             }
             #[cfg(unix)]

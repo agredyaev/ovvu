@@ -1,5 +1,5 @@
 //! Bounded, separately approved reads of explicitly named project files.
-use crate::provider_support::{open_at, random};
+use crate::providers::support::{open_at, random};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::{

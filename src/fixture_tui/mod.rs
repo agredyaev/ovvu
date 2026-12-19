@@ -5,9 +5,10 @@
 use super::tui_view::{editor_history, editor_status, text_width};
 use super::*;
 
+mod delegation;
+mod mock_run;
 #[cfg(test)]
-#[path = "tui_tests.rs"]
-mod tui_tests;
+mod tests;
 
 // A deterministic offline driver of the actual public core API.
 // Synthetic server only. Value is confined to this mock fixture, not the client codec.

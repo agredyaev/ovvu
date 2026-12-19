@@ -1,5 +1,10 @@
 //! Sequential JSON-RPC boundary for modern MCP tools.
 //! The caller owns endpoint identity, transport, permission and schema checks.
+
+// Transport adapters share this codec and its admitted request bounds.
+pub mod http;
+pub mod stdio;
+
 use crate::{
     catalog::{Catalog, EntryKind},
     journal::MAX_PAYLOAD,

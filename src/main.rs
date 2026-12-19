@@ -1,8 +1,6 @@
 #[cfg(all(unix, not(feature = "fixtures")))]
 mod auto_route;
 #[cfg(feature = "fixtures")]
-mod delegation;
-#[cfg(feature = "fixtures")]
 mod fixture_tui;
 mod keys;
 #[cfg(all(unix, not(feature = "fixtures")))]
@@ -11,14 +9,7 @@ mod launcher;
     not(feature = "fixtures"),
     all(unix, any(feature = "chatgpt-plan", feature = "claude-api"))
 ))]
-mod live_provider;
-#[cfg(any(
-    not(feature = "fixtures"),
-    all(unix, any(feature = "chatgpt-plan", feature = "claude-api"))
-))]
 mod live_tui;
-#[cfg(feature = "fixtures")]
-mod mock_run;
 mod terminal;
 mod tui_view;
 #[cfg(all(unix, feature = "self-update", not(feature = "fixtures")))]
@@ -251,7 +242,7 @@ fn run() -> io::Result<()> {
         #[cfg(all(unix, feature = "chatgpt-plan"))]
         "tui-chatgpt" => {
             let (profile, model, reopen) = provider_tui_args(&mut args)?;
-            live_tui::run::<live_provider::SelectedConnection>(
+            live_tui::run::<live_tui::SelectedConnection>(
                 path,
                 Some((Path::new(&profile), &model)),
                 reopen,
@@ -302,7 +293,7 @@ fn run() -> io::Result<()> {
             if args.next().is_some() {
                 return Err(usage());
             }
-            live_tui::run::<live_provider::SelectedConnection>(path, None, reopen)?;
+            live_tui::run::<live_tui::SelectedConnection>(path, None, reopen)?;
         }
         #[cfg(feature = "fixtures")]
         "tui" | "tui-fixture" => {

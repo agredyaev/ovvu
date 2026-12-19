@@ -2,7 +2,7 @@
 //! The daemon and the cached image are trusted inputs. Never pull an image.
 use crate::{
     process::{ProjectResult, run_project_process},
-    provider_support::random,
+    providers::support::random,
 };
 use serde::Serialize;
 use std::{

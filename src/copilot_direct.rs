@@ -1,6 +1,6 @@
 //! Opt-in GitHub OAuth/GitHub App Device Flow and offline Copilot Responses candidate.
 //! Sign-in is not inference entitlement. No live Copilot endpoint is admitted.
-use crate::provider_support::{Local, agent, body, now};
+use crate::providers::support::{Local, agent, body, now};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, BufRead, Write},

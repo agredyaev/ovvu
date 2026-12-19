@@ -31,7 +31,7 @@ jobs:
       - run: cargo clippy --locked --no-default-features --all-targets --target-dir target/ci-core -- -D warnings
       - run: cargo clippy --locked --all-features --all-targets --target-dir target/ci-fixtures -- -D warnings
       - run: cargo test --release --locked --all-features --target-dir target/ci-fixtures -- --test-threads=1
-      - run: cargo test --release --locked --all-features --target-dir target/ci-fixtures --lib mcp_http::tests::loopback_json_and_sse_use_actual_http_and_existing_rpc -- --ignored --exact
+      - run: cargo test --release --locked --all-features --target-dir target/ci-fixtures --lib mcp::http::tests::loopback_json_and_sse_use_actual_http_and_existing_rpc -- --ignored --exact
       - run: cargo clippy --locked --no-default-features --features "$PRODUCTION_FEATURES" --all-targets --target-dir target/ci-production -- -D warnings
       - run: cargo test --release --locked --no-default-features --features "$PRODUCTION_FEATURES" --target-dir target/ci-production -- --test-threads=1
       - run: cargo build --release --locked --no-default-features --features "$PRODUCTION_FEATURES" --target-dir target/ci-production

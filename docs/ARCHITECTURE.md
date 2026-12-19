@@ -185,32 +185,37 @@ Important as-is coupling: the generic capped-buffer primitive lives in `mcp.rs`,
 
 ### Source coverage ledger (39/39)
 
-Every tracked src/*.rs file is assigned one component/role. Public library APIs may be link-dead in a particular binary; no deletion inferred from that.
+Subsystem directories expose their entry in mod.rs. Child files divide
+responsibilities inside the subsystem. The library root reexports established
+public paths such as ovvu::mcp_http and ovvu::chatgpt_memory. Feature gates
+still define which adapters and transports are available.
 
 | Module(s) | Responsibility and live/fixture roots | Disposition |
 |---|---|---|
 | main.rs, lib.rs | CLI dispatch, public exports and feature composition | Keep command dispatch thin |
 | tui_view.rs | Shared header, footer, transcript geometry and journal projection | Derive layout from one screen |
-| fixture_tui.rs, tui_tests.rs | Scripted fixture loop, mock continuations and their tests | Compile only with fixtures |
-| live_tui.rs, live_provider.rs | Native terminal loop, managed route admission and scoped worker handoff | Keep the foreground responsible for Runtime commits |
+| fixture_tui/ | Scripted fixture loop, mock continuations and their tests | Compile only with fixtures |
+| live_tui/mod.rs, live_tui/provider.rs, live_tui/children.rs | Native terminal loop, managed route admission and scoped worker handoff | Keep the foreground responsible for Runtime commits |
 | live_tui/operations.rs | Bounded read-only inspection of committed tool events | Keep previews separate from approval |
 | terminal.rs, keys.rs | Unix modes/size/wait/input and normalized key decode | Keep; physical PTY gate |
 | composer.rs, matrix.rs, transcript.rs | bounded editor, cell plane renderer, streaming parser/window/count | Keep; no duplicate retained history; grapheme subset gate |
 | viewport.rs | ASCII diagnostic ring (view command), shared labels/escaping, independent matrix oracle | Review legacy CLI surface; do not delete reference blindly |
 | runtime.rs, journal.rs | canonical state/effect admission and locked durable V1 framing | Keep authority and full validation |
 | catalog.rs, columns.rs, skills.rs | common metadata and lazy skill discovery/load | Keep; no provider-model registry |
-| acceptance.rs, delegation.rs | independent receipt predicate in core, fixture delegation orchestration | Keep core semantic contract; fixture orchestration stays nonshipping |
-| memory.rs, chatgpt_memory.rs | provider-independent local search and separate explicit Responses tool-round driver | Real active CLI path; audit redundant scans/parse/copy |
-| chatgpt_plan.rs, chatgpt_live.rs | Responses public facade/catalog, native auth/connection/transport, diagnostics | Keep; extract generic primitives only where proven |
+| acceptance.rs, fixture_tui/delegation.rs | independent receipt predicate in core, fixture delegation orchestration | Keep core semantic contract; fixture orchestration stays nonshipping |
+| memory.rs, chatgpt_plan/memory.rs | provider-independent local search and separate explicit Responses tool-round driver | Real active CLI path; audit redundant scans/parse/copy |
+| chatgpt_plan/mod.rs, chatgpt_plan/live.rs | Responses public facade/catalog, native auth/connection/transport, diagnostics | Keep; extract generic primitives only where proven |
 | claude_api.rs | explicit key profile, Messages and SSE lifecycle, TUI Connection | Keep; share admitted catalog UI and HTTP framing work |
 | copilot_direct.rs | own OAuth device grant/login, offline model policy and Responses codec | Keep; fill authorization and common adapter gap |
-| quick_codec.rs, quick_ws.rs | bounded binary envelope/EventStream and consuming RFC6455 connection candidate | Keep feature-gated; no forced SSE or hidden TLS stack |
-| provider_history.rs, provider_wire.rs, provider_support.rs, sse.rs | shared projection/JSON/Responses, profile/HTTPS and framing | Keep/reuse; remove narrow duplication and coupling |
-| mcp.rs, mcp_http.rs, mcp_stdio.rs, transport.rs, process.rs | JSON-RPC, loopback HTTP, blocking reference, incremental call + OS owner | Keep actual boundaries; inspect framing reuse/reference reachability |
-| provider.rs, mock_run.rs | deterministic mock models/steps and bounded continuation | Fixture/test only |
-| history_reference.rs, process_probe.rs, tui_tests.rs | independent oracle, allocation probe and fixture tests | Test only; preserve independent correctness and benchmark oracles |
+| quick/codec.rs, quick/ws.rs | bounded binary envelope/EventStream and consuming RFC6455 connection candidate | Keep feature-gated; no forced SSE or hidden TLS stack |
+| providers/, sse.rs | shared projection/JSON/Responses, profile/HTTPS and framing | Keep/reuse; remove narrow duplication and coupling |
+| mcp/, transport.rs, process/ | JSON-RPC, loopback HTTP, blocking reference, incremental call + OS owner | Keep actual boundaries; inspect framing reuse/reference reachability |
+| providers/mock.rs, fixture_tui/mock_run.rs | deterministic mock models/steps and bounded continuation | Fixture/test only |
+| tests/support/history_reference.rs, process/probe.rs, fixture_tui/tests.rs | independent oracle, allocation probe and fixture tests | Test only; preserve independent correctness and benchmark oracles |
 
-`process_probe.rs` is included via a cfg(test) path in process.rs; history_reference.rs via test path and tests/history_encode.rs. The `tests/` tree and Rivet measurements are not deployable components. `provider.rs` is a mock provider, **not** a fifth production adapter.
+The project/ module groups bounded filesystem access and Docker test
+execution. The filesystem root and Docker owner retain separate boundaries.
+The history encoder oracle under tests/support is shared only by tests.
 
 ## L4 — Data/ownership and sequence views
 

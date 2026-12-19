@@ -1,10 +1,10 @@
 //! Explicit, local, text-only SIWC smoke client. No Codex or provider CLI.
 //! The default build does not link TLS, OAuth or JWT dependencies.
 use super::{MODELS_URL, Message, PLAN_SCOPE, RESPONSES_URL, Role};
-#[cfg(test)]
-use crate::provider_support::opaque;
-use crate::provider_support::{Local, agent, body, jwt_backend, now, random};
 use crate::provider_wire::ModelChoices;
+#[cfg(test)]
+use crate::providers::support::opaque;
+use crate::providers::support::{Local, agent, body, jwt_backend, now, random};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use ring::digest;

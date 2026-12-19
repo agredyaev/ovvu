@@ -16,14 +16,14 @@ pub(super) const OFFLINE_HINT: &str = "No provider selected; use tui-chatgpt";
 pub(super) const OFFLINE_HINT: &str = "No provider selected; use tui-chatgpt or tui-claude";
 
 #[cfg(unix)]
-pub(super) trait TextRequest: Send {
+pub(crate) trait TextRequest: Send {
     /// An independent, local interruption handle, not a remote receipt.
     fn interrupt(&self) -> impl FnMut() + use<Self>;
     /// Success means a verified text-only terminal outcome.
     fn generate(self, emit: &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<Option<Usage>>;
 }
 
-pub(super) trait TextConnection: Sized {
+pub(crate) trait TextConnection: Sized {
     const NOTICE: &'static str;
     const SUPPORTS_EFFORT: bool = true;
     fn valid_model(model: &str) -> bool;
@@ -35,7 +35,7 @@ pub(super) trait TextConnection: Sized {
 
     #[cfg(all(unix, not(feature = "fixtures")))]
     fn open_managed(
-        _: super::launcher::Provider,
+        _: crate::launcher::Provider,
         _: &Path,
         _: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
     ) -> io::Result<Option<Self>> {
@@ -43,7 +43,7 @@ pub(super) trait TextConnection: Sized {
     }
 
     #[cfg(all(unix, not(feature = "fixtures")))]
-    fn restore_managed(_: super::launcher::Provider, _: &Path, _: &str) -> io::Result<Self> {
+    fn restore_managed(_: crate::launcher::Provider, _: &Path, _: &str) -> io::Result<Self> {
         Err(io::Error::other("provider unavailable"))
     }
 
@@ -83,7 +83,7 @@ pub(super) trait TextConnection: Sized {
 }
 
 #[cfg(all(unix, feature = "chatgpt-plan"))]
-pub(super) use ovvu::chatgpt_plan::live::Connection as SelectedConnection;
+pub(crate) use ovvu::chatgpt_plan::live::Connection as SelectedConnection;
 
 #[cfg(all(unix, feature = "chatgpt-plan"))]
 impl TextConnection for SelectedConnection {
@@ -182,7 +182,7 @@ impl<'a> TextRequest for ovvu::claude_api::Prepared<'a> {
 // Offline builds have no possible connection or request instance. A selected
 // provider in such a build is rejected; no dummy transport or allocation.
 #[cfg(all(not(feature = "fixtures"), not(all(unix, feature = "chatgpt-plan"))))]
-pub(super) enum SelectedConnection {}
+pub(crate) enum SelectedConnection {}
 #[cfg(all(not(feature = "fixtures"), not(all(unix, feature = "chatgpt-plan"))))]
 impl TextConnection for SelectedConnection {
     const NOTICE: &'static str = "";
@@ -331,11 +331,11 @@ impl TextConnection for ManagedConnection {
         }
     }
     fn open_managed(
-        provider: super::launcher::Provider,
+        provider: crate::launcher::Provider,
         path: &Path,
         choose: impl FnOnce(&ModelChoices) -> io::Result<Option<usize>>,
     ) -> io::Result<Option<Self>> {
-        use super::launcher::Provider;
+        use crate::launcher::Provider;
         match provider {
             #[cfg(feature = "chatgpt-plan")]
             Provider::ChatGpt => {
@@ -349,11 +349,11 @@ impl TextConnection for ManagedConnection {
         }
     }
     fn restore_managed(
-        provider: super::launcher::Provider,
+        provider: crate::launcher::Provider,
         path: &Path,
         model: &str,
     ) -> io::Result<Self> {
-        use super::launcher::Provider;
+        use crate::launcher::Provider;
         match provider {
             #[cfg(feature = "chatgpt-plan")]
             Provider::ChatGpt => {

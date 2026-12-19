@@ -154,10 +154,10 @@ impl Exchange {
             return Err(invalid("invalid memory request input"));
         }
         let mut wire = Vec::new();
-        crate::provider_history::encode_history(
+        crate::providers::history::encode_history(
             model,
             prompt,
-            crate::provider_history::Format::ResponsesMemory(effort, agent),
+            crate::providers::history::Format::ResponsesMemory(effort, agent),
             &mut wire,
             visit,
         )?;

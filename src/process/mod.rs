@@ -1645,5 +1645,4 @@ done"#;
 }
 
 #[cfg(test)]
-#[path = "process_probe.rs"]
 pub(crate) mod probe;

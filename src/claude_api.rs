@@ -1,7 +1,7 @@
 //! Explicit metered Claude Messages API. No Claude subscription OAuth,
 //! automatic credential import, fallback or tools. Explicitly selected history only.
-use crate::provider_support::{Local, agent, body};
 use crate::provider_wire::ModelChoices;
+use crate::providers::support::{Local, agent, body};
 use crate::runtime::{Effort, Usage};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -222,10 +222,10 @@ pub fn encode_history(
     if !valid_model(model) || prompt.trim().is_empty() {
         return Err(invalid("invalid Claude input"));
     }
-    crate::provider_history::encode_history(
+    crate::providers::history::encode_history(
         model,
         prompt,
-        crate::provider_history::Format::Claude(TUI_OUTPUT_TOKENS),
+        crate::providers::history::Format::Claude(TUI_OUTPUT_TOKENS),
         out,
         visit,
     )

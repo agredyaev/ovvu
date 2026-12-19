@@ -1,6 +1,6 @@
 //! Cooperative synthetic execution. A pulse commits at most one lifecycle
 //! event. The caller owns scheduling and Runtime; no thread or transport.
-use super::fixture_tui::Decision;
+use super::Decision;
 use ovvu::{
     catalog::Catalog,
     journal::Kind,

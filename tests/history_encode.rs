@@ -1,6 +1,6 @@
 //! Independent full-history oracle for short inputs; bounded-policy
 //! correctness for long histories using actual journals.
-#[path = "../src/history_reference.rs"]
+#[path = "support/history_reference.rs"]
 mod history_reference;
 use history_reference::history_input;
 use ovvu::{

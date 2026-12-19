@@ -5,8 +5,10 @@ use crate::{
     catalog::{Catalog, EntryKind},
     mcp::Rpc,
     mcp_http::LoopbackHttp,
-    project_read::{EditFile, ReadFile, Root, SearchFiles, valid_path},
-    project_test::Docker,
+    project::{
+        docker::Docker,
+        read::{EditFile, ReadFile, Root, SearchFiles, valid_path},
+    },
     provider_wire::Writer,
 };
 use serde::{Deserialize, Serialize};
