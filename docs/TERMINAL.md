@@ -97,3 +97,38 @@ frozen reference took 5.145 ms, above the 5 ms environment limit. These samples
 cover the native offline startup process with no provider or tool children.
 Variation between identical executables is measurement noise. Raw local
 results are in target/src-organization-ab/startup-final.json.
+
+## Managed history transfer regression
+
+Run the offline route fixture with both provider features so the production
+policy can select either provider. The fixture uses a private workspace in a
+child test process. It supplies picker decisions and the terminal geometry
+reading, then drives the production route preparation and durable text
+admission with the real Responses encoder and an offline transport.
+
+    cargo test --release --locked --offline --features chatgpt-plan,claude-api,self-update --bin ovvu managed_route_offline_ab -- --nocapture
+
+The same account can change model without another history prompt. A different
+account must show the exact destination and receive explicit confirmation.
+Consent followed by a geometry change is rejected. Rejections preserve the
+draft, selected account and original journal bytes, and never reach request
+preparation or transport.
+
+For a matched A/B, use the same test and feature configuration with the tests
+in place and after moving the module. Compare the four lines beginning with
+route-ab byte for byte. They contain the exact synthetic wire payload and the
+journal sequence, event kind and text, omitting wall clock timestamps. The
+fixture also asserts these observations against fixed expected values.
+
+The module extraction matched all four observations in separate release build
+directories. Both arms passed 51 binary tests. Raw synthetic traces and the
+test logs are stored locally under target/managed-route-ab. This fixture
+exercises the decision and geometry boundary through supplied modal outcomes.
+It does not drive native keys through the confirmation picker.
+
+The separate 100-round PTY startup checks compared fresh release binaries
+from before and after the change. Core passed at 2.295 ms against 2.283 ms
+before the change. The combined provider build passed on repetition at
+2.333 ms against 2.371 ms before the change. In the first combined run both
+new and old builds measured 2.444 ms, just above the 5% tolerance relative to
+the frozen reference. Both sets of raw readings are retained locally.

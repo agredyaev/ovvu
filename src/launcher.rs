@@ -713,6 +713,46 @@ impl Workspace {
             drafts: Vec::new(),
         })
     }
+    #[cfg(all(test, feature = "chatgpt-plan", feature = "claude-api"))]
+    pub(super) fn route_fixture(crossed: bool) -> io::Result<Self> {
+        let root = root()?;
+        let mut ws = Self::load(root.clone())?;
+        create_dir(&root.join("profiles"))?;
+        for provider in [Provider::ChatGpt, Provider::Claude] {
+            let path = default_profile(&root, provider);
+            create_dir(&path)?;
+            write_private(&path, provider.credential().unwrap(), b"offline fixture")?;
+            write_private(
+                &root,
+                &grant_name(provider),
+                path.as_os_str().as_encoded_bytes(),
+            )?;
+        }
+        let current = if crossed {
+            Provider::Claude
+        } else {
+            Provider::ChatGpt
+        };
+        ws.select(Some(Selection {
+            provider: current,
+            profile: default_profile(&root, current),
+            model: "fixture-a".into(),
+            effort: (current == Provider::ChatGpt).then(|| "auto".into()),
+        }))?;
+        ws.set_auto(true)?;
+        // Synthetic latency evidence is sufficient to prefer the same target
+        // in both cases; only the selected account differs.
+        write_private(
+            &root,
+            AUTO_EVIDENCE,
+            if crossed {
+                br#"[{"provider":"claude","model":"fixture-a","analysis":{"cases":12,"passed":12,"p50_ms":30}},{"provider":"chatgpt","model":"fixture-b","analysis":{"cases":12,"passed":12,"p50_ms":10}}]"#
+            } else {
+                br#"[{"provider":"chatgpt","model":"fixture-a","analysis":{"cases":12,"passed":12,"p50_ms":30}},{"provider":"chatgpt","model":"fixture-b","analysis":{"cases":12,"passed":12,"p50_ms":10}}]"#
+            },
+        )?;
+        Ok(ws)
+    }
     pub(super) fn name(&self) -> &str {
         &self.state.session
     }
