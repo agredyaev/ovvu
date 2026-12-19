@@ -1,0 +1,6 @@
+[book]
+title = "OVVU Engineering"
+src = "docs"
+
+[build]
+build-dir = "target/book"

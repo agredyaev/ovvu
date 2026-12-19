@@ -1,6 +1,6 @@
 //! Parent continuation for explicitly authorized local mock delegation.
 //! Only active delegations retain a child name; ordinary MockRun stays small.
-use super::{Decision, mock_run::MockRun};
+use super::{fixture_tui::Decision, mock_run::MockRun};
 use ovvu::{
     journal::Kind,
     provider::Model,

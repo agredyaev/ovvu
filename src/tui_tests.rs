@@ -41,10 +41,7 @@ fn incremental_projection_matches_replay_at_each_live_boundary() {
             let path = Temp::new();
             let mut r = Runtime::default();
             let id = r.create(&path.0).unwrap();
-            let mut shell = Shell {
-                detail,
-                ..Default::default()
-            };
+            let mut shell = Shell::with_detail(detail);
             shell.remember(id, "projection");
             let mut live = Screen::new(width, rows).unwrap();
             let mut replay = Screen::new(width, rows).unwrap();
@@ -110,10 +107,7 @@ fn drawer_pumps_selected_and_background_runs_without_permission() {
         Ok(())
     })
     .unwrap();
-    let mut shell = Shell {
-        detail: Detail::Compact,
-        ..Default::default()
-    };
+    let mut shell = Shell::with_detail(Detail::Compact);
     shell.remember(sa, "first");
     shell.remember(sb, "second");
     let mut screen = Screen::new(100, 24).unwrap();
@@ -167,10 +161,7 @@ fn projection_ab() {
     drop(journal);
     let mut r = Runtime::default();
     let id = r.open(&path.0).unwrap();
-    let mut shell = Shell {
-        detail: Detail::Compact,
-        ..Default::default()
-    };
+    let mut shell = Shell::with_detail(Detail::Compact);
     shell.remember(id, "benchmark");
     let mut live = Screen::new(120, 40).unwrap();
     let mut full = Screen::new(120, 40).unwrap();
@@ -453,10 +444,7 @@ fn bottom_modals_pump_the_shared_scheduler_without_approving_pending_work() {
         .unwrap();
         let mut screen = Screen::new(100, 24).unwrap();
         let mut transcript = Transcript::default();
-        let shell = Shell {
-            detail: Detail::Compact,
-            ..Default::default()
-        };
+        let shell = Shell::with_detail(Detail::Compact);
         editor_replay(&mut screen, &mut transcript, &mut r, selected, &shell).unwrap();
         let mut scratch = String::new();
         let mut out = Vec::new();
@@ -545,10 +533,7 @@ fn selected_progress_inside_path_modal_matches_replay() {
     let mut runs = ActiveRuns::default();
     let mut screen = Screen::new(40, 8).unwrap();
     let mut transcript = Transcript::default();
-    let shell = Shell {
-        detail: Detail::Compact,
-        ..Default::default()
-    };
+    let shell = Shell::with_detail(Detail::Compact);
     editor_replay(&mut screen, &mut transcript, &mut r, selected, &shell).unwrap();
     let region = conversation_region(&screen, shell.detail);
     runs.start(
@@ -643,10 +628,7 @@ fn pending_process_io_does_not_block_mock_scheduler_or_modal_input() {
     let mut endpoints = EndpointSlots::default();
     let mut screen = Screen::new(100, 24).unwrap();
     let mut transcript = Transcript::default();
-    let shell = Shell {
-        detail: Detail::Compact,
-        ..Default::default()
-    };
+    let shell = Shell::with_detail(Detail::Compact);
     editor_replay(&mut screen, &mut transcript, &mut r, selected, &shell).unwrap();
     let region = conversation_region(&screen, shell.detail);
     runs.start(

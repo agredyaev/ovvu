@@ -1,6 +1,6 @@
 //! Cooperative synthetic execution. A pulse commits at most one lifecycle
 //! event. The caller owns scheduling and Runtime; no thread or transport.
-use super::Decision;
+use super::fixture_tui::Decision;
 use ovvu::{
     catalog::Catalog,
     journal::Kind,
@@ -420,7 +420,7 @@ impl MockRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{mock_catalog, mock_exchange};
+    use crate::fixture_tui::{mock_catalog, mock_exchange};
     use ovvu::runtime::Phase;
     use std::{
         fs,

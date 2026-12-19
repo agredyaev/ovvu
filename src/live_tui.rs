@@ -1,16 +1,27 @@
-//! Explicit single-session live text TUI. The core owns the journal;
-//! the scoped transport worker owns one request and cannot mutate UI or core.
-//! No tools, implicit history import, fallback, detached inference or retries.
+//! Foreground conversation loop for native offline and connected terminals.
+//!
+//! The UI owns projection, routing and key handling. Runtime alone commits
+//! journal events. A scoped transport worker owns a request and reports data
+//! to the foreground loop; the worker cannot apply decisions or mutate Runtime.
 #[cfg(all(unix, feature = "chatgpt-plan", not(feature = "fixtures")))]
 #[path = "live_children.rs"]
 mod children;
+mod operations;
 use super::live_provider::TextConnection;
 #[cfg(unix)]
 use super::live_provider::TextRequest;
+use super::tui_view::{
+    Shell, conversation_region, editor_footer, editor_header, editor_history_at, editor_replay,
+    editor_replay_with,
+};
 use super::*;
 use keys::Key;
+use operations::inspect_operations;
+#[cfg(all(test, unix, feature = "chatgpt-plan"))]
+use operations::{operation_fields, operation_preview, recent_operations};
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use ovvu::chatgpt_plan::Role;
+use ovvu::transcript::HistoryPage;
 #[cfg(unix)]
 use ovvu::{
     journal::MAX_DELTA_BATCH,
@@ -1522,228 +1533,6 @@ enum Pick {
     Quit,
 }
 
-// An on-demand, bounded view of the existing Journal. Nothing is indexed
-// or allocated during ordinary conversation rendering.
-const RECENT_OPERATIONS: usize = 80;
-struct Operation {
-    sequence: u64,
-    label: String,
-    status: &'static str,
-}
-
-fn recent_operations(
-    runtime: &mut Runtime,
-    session: SessionId,
-) -> io::Result<std::collections::VecDeque<Operation>> {
-    let mut rows = std::collections::VecDeque::<Operation>::new();
-    runtime.visit(session, |event| {
-        match event.kind {
-            Kind::ToolRequested => {
-                if rows.len() == RECENT_OPERATIONS {
-                    rows.pop_front();
-                }
-                let name = event.text.split_once(": ").map_or("", |(name, _)| name);
-                let name = if !name.is_empty()
-                    && name.len() <= 48
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-                {
-                    name
-                } else {
-                    "Tool"
-                };
-                let label = match ovvu::runtime::spawn_request(event.text) {
-                    Ok(spec) => format!("Agent {}", spec.journal),
-                    Err(_) => name.to_owned(),
-                };
-                rows.push_back(Operation {
-                    sequence: event.sequence,
-                    label,
-                    status: "Requested",
-                });
-            }
-            Kind::ToolApproved => {
-                if let Some(row) = rows.back_mut() {
-                    row.status = "Approved";
-                }
-            }
-            Kind::ToolDenied => {
-                if let Some(row) = rows.back_mut() {
-                    row.status = "Denied";
-                }
-            }
-            Kind::ToolResult => {
-                if let Some(row) = rows.back_mut() {
-                    row.status = "Result recorded";
-                }
-            }
-            Kind::TurnAbandoned | Kind::TurnFailed | Kind::TurnCancelled | Kind::TurnCompleted => {
-                if let Some(row) = rows.back_mut()
-                    && matches!(row.status, "Requested" | "Approved")
-                {
-                    row.status = "Unresolved";
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    })?;
-    Ok(rows)
-}
-
-fn operation_preview(text: &str) -> String {
-    const LIMIT: usize = 16 * 1024;
-    if text.len() <= LIMIT {
-        return text.to_owned();
-    }
-    let mut end = LIMIT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n[Preview truncated; full record in Journal]",
-        &text[..end]
-    )
-}
-
-fn operation_fields(
-    runtime: &mut Runtime,
-    session: SessionId,
-    op: &Operation,
-) -> io::Result<Vec<(String, String)>> {
-    let mut fields = vec![("Status".into(), op.status.into())];
-    let mut selected = false;
-    runtime.visit(session, |event| {
-        if event.kind == Kind::ToolRequested {
-            selected = event.sequence == op.sequence;
-            if selected {
-                if event.text.len() <= 16 * 1024 {
-                    fields.extend(approval_action(event.text));
-                } else {
-                    fields.push(("Action preview".into(), operation_preview(event.text)));
-                }
-            }
-        } else if selected && event.kind == Kind::ToolResult {
-            fields.push(("Recorded result".into(), operation_preview(event.text)));
-            selected = false;
-        } else if selected
-            && matches!(
-                event.kind,
-                Kind::ToolDenied
-                    | Kind::TurnAbandoned
-                    | Kind::TurnFailed
-                    | Kind::TurnCancelled
-                    | Kind::TurnCompleted
-            )
-        {
-            selected = false;
-        }
-        Ok(())
-    })?;
-    Ok(fields)
-}
-
-fn inspect_operation(
-    screen: &mut Screen,
-    out: &mut impl Write,
-    scratch: &mut String,
-    fields: &[(String, String)],
-) -> io::Result<Pick> {
-    let (w, h) = screen.size();
-    let pad = composer::padding(w);
-    let room = w.saturating_sub(2 * pad);
-    if room < 8 || h < 5 {
-        return Ok(Pick::Back);
-    }
-    let values = fields
-        .iter()
-        .map(|(_, value)| value.split('\n').map(approval_text).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    let mut lines = Vec::new();
-    for ((label, _), value) in fields.iter().zip(&values) {
-        approval_lines(label, room, Style::Muted, &mut lines);
-        for part in value {
-            approval_lines(part, room, Style::Normal, &mut lines);
-        }
-    }
-    let per_page = h - 3;
-    let pages = lines.len().div_ceil(per_page);
-    let mut page = 0;
-    loop {
-        screen.clear();
-        screen.paint(0, pad, "Operation details (read only)", Style::Heading);
-        screen.paint(1, pad, &format!("{}/{}", page + 1, pages), Style::Muted);
-        for (i, (line, style)) in lines
-            .iter()
-            .skip(page * per_page)
-            .take(per_page)
-            .enumerate()
-        {
-            screen.paint_exact(i + 2, pad, line, *style)?;
-        }
-        editor_footer(screen, "PgUp/PgDn pages / Esc back", Style::Muted);
-        screen.draw(out)?;
-        if !terminal::Terminal::wait_idle((w, h), None)? {
-            return Ok(Pick::Back);
-        }
-        match keys::read_with(&mut terminal::Terminal::read_byte, scratch)? {
-            None | Some(Key::Quit) => return Ok(Pick::Quit),
-            Some(Key::Cancel | Key::Details) => return Ok(Pick::Back),
-            Some(Key::PageDown | Key::Down) if page + 1 < pages => page += 1,
-            Some(Key::PageUp | Key::Up) if page > 0 => page -= 1,
-            _ if terminal::Terminal::size()? != (w, h) => return Ok(Pick::Back),
-            _ => {}
-        }
-    }
-}
-
-fn inspect_operations(
-    runtime: &mut Runtime,
-    session: SessionId,
-    screen: &mut Screen,
-    out: &mut impl Write,
-    scratch: &mut String,
-) -> io::Result<Pick> {
-    let rows = recent_operations(runtime, session)?;
-    if rows.is_empty() {
-        return Ok(Pick::Select(0));
-    }
-    let labels = rows
-        .iter()
-        .rev()
-        .map(|row| format!("{}  -  {}", row.label, row.status))
-        .collect::<Vec<_>>();
-    let mut selected = 0;
-    loop {
-        screen.clear();
-        match pick(
-            screen,
-            out,
-            scratch,
-            "Recent operations (read only)",
-            (labels.len(), |i| labels[i].as_str()),
-            selected,
-            Key::Details,
-        )? {
-            Pick::Select(i) => {
-                selected = i;
-                let fields = operation_fields(runtime, session, &rows[rows.len() - 1 - i])?;
-                if matches!(
-                    inspect_operation(screen, out, scratch, &fields)?,
-                    Pick::Quit
-                ) {
-                    return Ok(Pick::Quit);
-                }
-                if terminal::Terminal::size()? != screen.size() {
-                    return Ok(Pick::Back);
-                }
-            }
-            other => return Ok(other),
-        }
-    }
-}
-
 fn pick<'a>(
     screen: &mut Screen,
     out: &mut impl Write,
@@ -1940,6 +1729,190 @@ fn local_command(text: &str) -> Option<Key> {
     }
 }
 
+#[cfg(all(unix, not(feature = "fixtures")))]
+enum SubmitRoute {
+    Ready { text_only: bool },
+    Stay,
+    Quit,
+}
+
+/// Prepare the provider for one managed submission. Entry is restricted to
+/// Idle. A cancelled or stale confirmation returns before request admission.
+/// The caller keeps the draft and owns the later durable submit and dispatch.
+#[cfg(all(unix, not(feature = "fixtures")))]
+fn prepare_managed_route<C: TextConnection>(
+    ws: &mut super::launcher::Workspace,
+    (runtime, session): (&mut Runtime, SessionId),
+    (view, out, scratch): (&mut View, &mut impl Write, &mut String),
+    (connection, history_allowed): (&mut Option<C>, &mut bool),
+    prompt_start: usize,
+) -> io::Result<SubmitRoute> {
+    let phase = Phase::Idle;
+    let auto_task = (prompt_start == 0 && ws.auto_enabled())
+        .then(|| super::auto_route::classify(view.editor.text()));
+    let mut auto_text = false;
+    if let Some(task) = auto_task {
+        use super::auto_route::AutoTurn;
+        let target = match ws.auto_target(task, view.editor.text(), || {
+            ovvu::chatgpt_plan::previous_answer_visible(|v| runtime.visit(session, v))
+        }) {
+            Ok(AutoTurn::Text) => {
+                auto_text = true;
+                None
+            }
+            Ok(AutoTurn::Standard(target)) => target,
+            Err(error) => {
+                view.failure = Some(
+                    match error.to_string().as_str() {
+                        "no qualified Auto route for tools" => "Auto: no qualified route for tools",
+                        "current Auto account grant unavailable" => {
+                            "Auto: current account grant unavailable"
+                        }
+                        _ => "Auto: configuration unavailable",
+                    }
+                    .into(),
+                );
+                view.draw(phase, None, out)?;
+                return Ok(SubmitRoute::Stay);
+            }
+        };
+        if let Some(target) = target {
+            let old = ws.selection().expect("selected route");
+            let crossed = old.provider != target.provider || old.profile != target.profile;
+            // Only a nonempty journal needs cross-account confirmation.
+            if crossed && runtime.visit(session, |_| Ok(()))? != 0 {
+                let destination = format!(
+                    "Send history to {} {} / {}",
+                    target.provider.label(),
+                    target.model,
+                    approval_text(target.profile.to_str().expect("validated profile")),
+                );
+                let width = view
+                    .screen
+                    .size()
+                    .0
+                    .saturating_sub(2 * composer::padding(view.screen.size().0) + 4);
+                if destination
+                    .chars()
+                    .map(Screen::display_cells)
+                    .sum::<usize>()
+                    > width
+                {
+                    view.draw(
+                        phase,
+                        Some("Auto: widen terminal to review exact destination"),
+                        out,
+                    )?;
+                    return Ok(SubmitRoute::Stay);
+                }
+                let geometry = view.screen.size();
+                let options = ["Cancel", destination.as_str()];
+                match pick(
+                    &mut view.screen,
+                    out,
+                    scratch,
+                    "Auto transfer",
+                    (options.len(), |i| options[i]),
+                    0,
+                    Key::Open,
+                )? {
+                    Pick::Select(1) if terminal::Terminal::size()? == geometry => {}
+                    Pick::Quit => return Ok(SubmitRoute::Quit),
+                    _ => {
+                        view.draw(phase, Some("History transfer not authorized"), out)?;
+                        return Ok(SubmitRoute::Stay);
+                    }
+                }
+            }
+            // Recheck the account binding and grant after the modal returns.
+            if !target.profile_current() || !ws.auto_allowed(&target).unwrap_or(false) {
+                view.draw(phase, Some("Auto: account binding or grant changed"), out)?;
+                return Ok(SubmitRoute::Stay);
+            }
+            connection.take();
+            let connecting = format!(
+                "Auto {} / {} / {}",
+                target.provider.name(),
+                target.model,
+                task.label()
+            );
+            view.draw(phase, Some(&connecting), out)?;
+            match C::restore_managed(target.provider, &target.profile, &target.model) {
+                Ok(c) => {
+                    view.model = Some(c.model());
+                    view.effort = target.requested_effort();
+                    ws.select(Some(target))?;
+                    *connection = Some(c);
+                    if crossed {
+                        *history_allowed = true;
+                    }
+                }
+                Err(error) => {
+                    view.failure = Some(failure_label("Auto connect", &error));
+                    view.draw(phase, None, out)?;
+                    return Ok(SubmitRoute::Stay);
+                }
+            }
+        }
+    }
+    let saved = ws.selection().expect("selected provider");
+    if connection.is_none() {
+        if !saved.profile_current() {
+            view.draw(phase, Some("Profile binding changed; Ctrl+O reselect"), out)?;
+            return Ok(SubmitRoute::Stay);
+        }
+        view.draw(phase, Some("Connecting..."), out)?;
+        match C::restore_managed(saved.provider, &saved.profile, &saved.model) {
+            Ok(c) => *connection = Some(c),
+            Err(error) => {
+                view.failure = Some(failure_label("Connect", &error));
+                view.draw(phase, None, out)?;
+                return Ok(SubmitRoute::Stay);
+            }
+        }
+    }
+    if !*history_allowed {
+        if runtime.visit(session, |_| Ok(()))? != 0 {
+            let title = match saved.provider {
+                super::launcher::Provider::ChatGpt => "Send existing history to ChatGPT?",
+                super::launcher::Provider::Claude => "Send existing history to Claude (metered)?",
+                _ => "Send existing history?",
+            };
+            let options = ["Cancel", "Authorize configured account for this session"];
+            match pick(
+                &mut view.screen,
+                out,
+                scratch,
+                title,
+                (options.len(), |i| options[i]),
+                0,
+                Key::Open,
+            )? {
+                Pick::Select(1) => {}
+                Pick::Quit => return Ok(SubmitRoute::Quit),
+                _ => {
+                    view.draw(phase, Some("History transfer not authorized"), out)?;
+                    return Ok(SubmitRoute::Stay);
+                }
+            }
+        }
+        *history_allowed = true;
+    }
+    if let Some(task) = auto_task {
+        let route = format!(
+            "Auto {} / {} / {}",
+            saved.provider.name(),
+            saved.model,
+            if auto_text { "text" } else { task.label() }
+        );
+        runtime.record_note(session, stamp()?, &route)?;
+        view.draw(phase, Some(&route), out)?;
+    }
+    Ok(SubmitRoute::Ready {
+        text_only: auto_text,
+    })
+}
+
 fn run_inner<C: TextConnection>(
     path: &Path,
     selection: Option<(&Path, &str)>,
@@ -1964,10 +1937,7 @@ fn run_inner<C: TextConnection>(
         screen: Screen::new(w, h)?,
         transcript: Transcript::default(),
         editor: Editor::default(),
-        shell: Shell {
-            detail: Detail::Compact,
-            ..Default::default()
-        },
+        shell: Shell::with_detail(Detail::Compact),
         failure: None,
         pending: None,
         history: 0,
@@ -2567,202 +2537,22 @@ fn run_inner<C: TextConnection>(
                 }
                 let prompt_start = explicit_text.map_or(0, |prompt| draft.len() - prompt.len());
                 #[cfg(all(unix, not(feature = "fixtures")))]
-                let auto_task = workspace
-                    .as_ref()
-                    .filter(|ws| prompt_start == 0 && ws.auto_enabled())
-                    .map(|_| super::auto_route::classify(view.editor.text()));
-                #[cfg(all(unix, not(feature = "fixtures")))]
-                let mut auto_text = false;
-                #[cfg(all(unix, not(feature = "fixtures")))]
-                if let Some(ws) = &mut workspace {
-                    if let Some(task) = auto_task {
-                        use super::auto_route::AutoTurn;
-                        let target = match ws.auto_target(task, view.editor.text(), || {
-                            ovvu::chatgpt_plan::previous_answer_visible(|v| {
-                                runtime.visit(session, v)
-                            })
-                        }) {
-                            Ok(AutoTurn::Text) => {
-                                auto_text = true;
-                                None
-                            }
-                            Ok(AutoTurn::Standard(target)) => target,
-                            Err(error) => {
-                                view.failure = Some(
-                                    match error.to_string().as_str() {
-                                        "no qualified Auto route for tools" => {
-                                            "Auto: no qualified route for tools"
-                                        }
-                                        "current Auto account grant unavailable" => {
-                                            "Auto: current account grant unavailable"
-                                        }
-                                        _ => "Auto: configuration unavailable",
-                                    }
-                                    .into(),
-                                );
-                                view.draw(phase, None, &mut out)?;
-                                continue;
-                            }
-                        };
-                        if let Some(target) = target {
-                            let old = ws.selection().expect("selected route");
-                            let crossed =
-                                old.provider != target.provider || old.profile != target.profile;
-                            if crossed && runtime.visit(session, |_| Ok(()))? != 0 {
-                                let destination = format!(
-                                    "Send history to {} {} / {}",
-                                    target.provider.label(),
-                                    target.model,
-                                    approval_text(
-                                        target.profile.to_str().expect("validated profile")
-                                    ),
-                                );
-                                let width = view.screen.size().0.saturating_sub(
-                                    2 * composer::padding(view.screen.size().0) + 4,
-                                );
-                                if destination
-                                    .chars()
-                                    .map(Screen::display_cells)
-                                    .sum::<usize>()
-                                    > width
-                                {
-                                    view.draw(
-                                        phase,
-                                        Some("Auto: widen terminal to review exact destination"),
-                                        &mut out,
-                                    )?;
-                                    continue;
-                                }
-                                let geometry = view.screen.size();
-                                let options = ["Cancel", destination.as_str()];
-                                match pick(
-                                    &mut view.screen,
-                                    &mut out,
-                                    &mut scratch,
-                                    "Auto transfer",
-                                    (options.len(), |i| options[i]),
-                                    0,
-                                    Key::Open,
-                                )? {
-                                    Pick::Select(1) if terminal::Terminal::size()? == geometry => {}
-                                    Pick::Quit => break,
-                                    _ => {
-                                        view.draw(
-                                            phase,
-                                            Some("History transfer not authorized"),
-                                            &mut out,
-                                        )?;
-                                        continue;
-                                    }
-                                }
-                            }
-                            if !target.profile_current()
-                                || !ws.auto_allowed(&target).unwrap_or(false)
-                            {
-                                view.draw(
-                                    phase,
-                                    Some("Auto: account binding or grant changed"),
-                                    &mut out,
-                                )?;
-                                continue;
-                            }
-                            connection.take();
-                            let connecting = format!(
-                                "Auto {} / {} / {}",
-                                target.provider.name(),
-                                target.model,
-                                task.label()
-                            );
-                            view.draw(phase, Some(&connecting), &mut out)?;
-                            match C::restore_managed(
-                                target.provider,
-                                &target.profile,
-                                &target.model,
-                            ) {
-                                Ok(c) => {
-                                    view.model = Some(c.model());
-                                    view.effort = target.requested_effort();
-                                    ws.select(Some(target))?;
-                                    connection = Some(c);
-                                    if crossed {
-                                        history_allowed = true;
-                                    }
-                                }
-                                Err(error) => {
-                                    view.failure = Some(failure_label("Auto connect", &error));
-                                    view.draw(phase, None, &mut out)?;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    let saved = ws.selection().expect("selected provider");
-                    if connection.is_none() {
-                        if !saved.profile_current() {
-                            view.draw(
-                                phase,
-                                Some("Profile binding changed; Ctrl+O reselect"),
-                                &mut out,
-                            )?;
-                            continue;
-                        }
-                        view.draw(phase, Some("Connecting..."), &mut out)?;
-                        match C::restore_managed(saved.provider, &saved.profile, &saved.model) {
-                            Ok(c) => connection = Some(c),
-                            Err(error) => {
-                                view.failure = Some(failure_label("Connect", &error));
-                                view.draw(phase, None, &mut out)?;
-                                continue;
-                            }
-                        }
-                    }
-                    if !history_allowed {
-                        if runtime.visit(session, |_| Ok(()))? != 0 {
-                            let title = match saved.provider {
-                                super::launcher::Provider::ChatGpt => {
-                                    "Send existing history to ChatGPT?"
-                                }
-                                super::launcher::Provider::Claude => {
-                                    "Send existing history to Claude (metered)?"
-                                }
-                                _ => "Send existing history?",
-                            };
-                            let options =
-                                ["Cancel", "Authorize configured account for this session"];
-                            match pick(
-                                &mut view.screen,
-                                &mut out,
-                                &mut scratch,
-                                title,
-                                (options.len(), |i| options[i]),
-                                0,
-                                Key::Open,
-                            )? {
-                                Pick::Select(1) => {}
-                                Pick::Quit => break,
-                                _ => {
-                                    view.draw(
-                                        phase,
-                                        Some("History transfer not authorized"),
-                                        &mut out,
-                                    )?;
-                                    continue;
-                                }
-                            }
-                        }
-                        history_allowed = true;
-                    }
-                    if let Some(task) = auto_task {
-                        let route = format!(
-                            "Auto {} / {} / {}",
-                            saved.provider.name(),
-                            saved.model,
-                            if auto_text { "text" } else { task.label() }
-                        );
-                        runtime.record_note(session, stamp()?, &route)?;
-                        view.draw(phase, Some(&route), &mut out)?;
-                    }
-                }
+                let text_only = match workspace.as_mut() {
+                    Some(ws) => match prepare_managed_route(
+                        ws,
+                        (&mut runtime, session),
+                        (&mut view, &mut out, &mut scratch),
+                        (&mut connection, &mut history_allowed),
+                        prompt_start,
+                    )? {
+                        SubmitRoute::Ready { text_only } => text_only,
+                        SubmitRoute::Stay => continue,
+                        SubmitRoute::Quit => break,
+                    },
+                    None => false,
+                };
+                #[cfg(all(unix, not(feature = "fixtures"), not(feature = "chatgpt-plan")))]
+                let _ = text_only;
                 let selected = match if let Some(c) = connection.as_mut() {
                     Ok(c)
                 } else {
@@ -2778,7 +2568,7 @@ fn run_inner<C: TextConnection>(
                 };
                 #[cfg(all(feature = "chatgpt-plan", not(feature = "fixtures")))]
                 if prompt_start == 0
-                    && !auto_text
+                    && !text_only
                     && (view.editor.text().starts_with("/memory ")
                         || view.editor.text().starts_with("/agent ")
                         || (workspace.is_some() && selected.memory_connection().is_some()))
@@ -2966,10 +2756,7 @@ mod tests {
             screen: Screen::new(100, 24).unwrap(),
             transcript: Transcript::default(),
             editor: Editor::default(),
-            shell: Shell {
-                detail: Detail::Compact,
-                ..Default::default()
-            },
+            shell: Shell::with_detail(Detail::Compact),
             failure: None,
             pending: None,
             history: 0,
@@ -3715,10 +3502,7 @@ mod tests {
             screen: Screen::new(size.0, size.1).unwrap(),
             transcript: Transcript::default(),
             editor: Editor::default(),
-            shell: Shell {
-                detail,
-                ..Default::default()
-            },
+            shell: Shell::with_detail(detail),
             failure: None,
             pending: None,
             history: 0,
@@ -3751,10 +3535,7 @@ mod tests {
             screen: Screen::new(size.0, size.1).unwrap(),
             transcript: Transcript::default(),
             editor: Editor::default(),
-            shell: Shell {
-                detail,
-                ..Default::default()
-            },
+            shell: Shell::with_detail(detail),
             failure: None,
             pending: None,
             history: 0,
@@ -3917,10 +3698,7 @@ mod tests {
             screen: Screen::new(120, 40).unwrap(),
             transcript: Transcript::default(),
             editor: Editor::default(),
-            shell: Shell {
-                detail: Detail::Compact,
-                ..Default::default()
-            },
+            shell: Shell::with_detail(Detail::Compact),
             failure: None,
             pending: None,
             history: 0,
@@ -4150,10 +3928,7 @@ mod tests {
             screen: Screen::new(size.0, size.1).unwrap(),
             transcript: Transcript::default(),
             editor: Editor::default(),
-            shell: Shell {
-                detail,
-                ..Default::default()
-            },
+            shell: Shell::with_detail(detail),
             failure: None,
             pending: None,
             history: 0,
@@ -4723,10 +4498,7 @@ mod tests {
             screen: Screen::new(size.0, size.1).unwrap(),
             transcript: Transcript::default(),
             editor: Editor::default(),
-            shell: Shell {
-                detail,
-                ..Default::default()
-            },
+            shell: Shell::with_detail(detail),
             failure: None,
             pending: None,
             history: 0,
@@ -4830,10 +4602,7 @@ mod tests {
                                 screen: Screen::new(100, 24).unwrap(),
                                 transcript: Transcript::default(),
                                 editor: Editor::default(),
-                                shell: Shell {
-                                    detail: Detail::Compact,
-                                    ..Default::default()
-                                },
+                                shell: Shell::with_detail(Detail::Compact),
                                 failure: None,
                                 pending: None,
                                 history: 0,
@@ -5535,10 +5304,7 @@ fn offline_startup_frame_matches_native_key_oracle() {
         screen: Screen::new(120, 40).unwrap(),
         transcript: Transcript::default(),
         editor: Editor::default(),
-        shell: Shell {
-            detail: Detail::Compact,
-            ..Default::default()
-        },
+        shell: Shell::with_detail(Detail::Compact),
         failure: None,
         pending: None,
         history: 0,
