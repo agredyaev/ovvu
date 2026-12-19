@@ -65,7 +65,13 @@ def sample(exe, launcher):
                 frame = Frame()
                 frame.feed(bytes(wire[raw_start:]))
                 assert frame.line(36).strip() == "❯ z"
-                assert "Help" in frame.line(39)
+                # The managed shell replaces its idle help hint with session
+                # navigation after the composer becomes nonempty. The direct
+                # offline TUI keeps the help hint. Check each visible state.
+                if launcher:
+                    assert "Ctrl+S Sessions / Ctrl+O Provider" in frame.line(39)
+                else:
+                    assert "Help" in frame.line(39)
                 tail = len(wire)
                 os.write(master, b"\x11")
                 wait(b"\x1b[?1049l", tail)
