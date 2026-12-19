@@ -7,7 +7,11 @@ on:
     branches: [master]
     paths:
       - "book.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "mermaid*.js"
       - "docs/**"
+      - "src/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -35,8 +39,16 @@ jobs:
       - uses: actions/configure-pages@v5
       - name: Install pinned mdBook
         run: cargo install mdbook --locked --version 0.5.2
+      - name: Install pinned Mermaid preprocessor
+        run: cargo install mdbook-mermaid --locked --version 0.17.1
       - name: Build documentation
         run: mdbook build
+      - name: Build Rust API reference
+        run: cargo doc --locked --no-deps --no-default-features --features chatgpt-plan,claude-api,copilot-direct,quick-ws,self-update --target-dir target/api-doc
+      - name: Add Rust API reference to the site
+        run: |
+          mkdir -p target/book/api
+          cp -R target/api-doc/doc/. target/book/api/
       - uses: actions/upload-pages-artifact@v4
         with:
           path: target/book

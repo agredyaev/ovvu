@@ -1,7 +1,5 @@
 # OVVU
 
-**One binary. One memory. Many models.**
-
 A native, data-oriented Rust agent shell. One Runtime owns session state, and an append-only binary Journal preserves conversation history, tool approvals and results. Independent child agents receive compact assignments rather than copies of the parent conversation.
 
 > Development preview. Native packages are published through this repository's GitHub Releases. The project is experimental and has no open-source license.
@@ -99,7 +97,8 @@ The recent provider context is capped at eight complete user/assistant pairs and
 Run `ovvu update` to install a newer native GitHub release. GitHub Actions builds know their release repository. For a local build, pass `ovvu update --repo OWNER/REPO`. A private repository requires an `OVVU_UPDATE_TOKEN` with read access to repository contents. The updater verifies the release asset's size and SHA-256, then replaces the user-owned executable atomically. Start OVVU again to use the new version.
 
 - [Workflow methodology](docs/WORKFLOWS.md)
-- [Architecture and component review](docs/ARCHITECTURE.md)
+- [Current architecture](docs/ARCHITECTURE.md) and [Rust API guide](docs/RUST_API.md)
+- [Historical architecture audit](docs/ARCHITECTURE_AUDIT.md)
 - [Changelog](CHANGELOG.md)
 - [Release procedure and validation limits](docs/RELEASING.md)
 - [Engineering constraints](AGENTS.md)

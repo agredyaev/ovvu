@@ -1,8 +1,26 @@
-# ovvu
+# OVVU development notes
 
-One binary. One memory. Many models.
+Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA session state, bounded MCP codecs and explicit feature-gated ChatGPT/Claude text adapters. The default executable contains no synthetic provider or mock command. Its single-session offline TUI supports draft editing and journal viewing, not inference. Provider TUI paths reuse the same editor, admission and journal; Claude live qualification, Quick authorized corporate chat, live tools and multi-session scheduling remain open. See the [maintained architecture](ARCHITECTURE.md) and [Rust API guide](RUST_API.md); [ARCHITECTURE_AUDIT.md](ARCHITECTURE_AUDIT.md) and earlier research entries below preserve snapshots of their original configurations.
 
-Experimental data-oriented agent runtime in Rust. Canonical binary journal, SoA session state, bounded MCP codecs and explicit feature-gated ChatGPT/Claude text adapters. The default executable contains no synthetic provider or mock command. Its single-session offline TUI supports draft editing and journal viewing, not inference. Provider TUI paths reuse the same editor, admission and journal; Claude live qualification, Quick authorized corporate chat, live tools and multi-session scheduling remain open. See [current C4 architecture and work-elimination review](ARCHITECTURE.md); earlier research entries below describe their original configurations.
+## Build the engineering book
+
+The book uses a pinned Mermaid preprocessor so diagrams render as SVG both
+locally and on GitHub Pages. Install the same versions used by Pages, then
+build from the repository root:
+
+```sh
+cargo install mdbook --locked --version 0.5.2
+cargo install mdbook-mermaid --locked --version 0.17.1
+mdbook build
+cargo doc --locked --no-deps --no-default-features \
+  --features chatgpt-plan,claude-api,copilot-direct,quick-ws,self-update \
+  --target-dir target/api-doc
+mkdir -p target/book/api
+cp -R target/api-doc/doc/. target/book/api/
+```
+
+`mermaid.min.js` in the repository root is the bundled Mermaid renderer; the preprocessor and
+renderer versions are pinned independently of the OVVU binary dependencies.
 
 [Workflow methodology and current child-assignment contract](WORKFLOWS.md). The latest implementation supersedes the older text-only child description in historical C/D evidence below; the live acceptance gates remain open.
 
@@ -2945,13 +2963,13 @@ Evidence target/dod-layout-ab/wide19-a1-ab.json, wide19-a2-ab.json, wide19-a3-ab
 
 ### C4 work-elimination review
 
-P0 TODO: [x] recover actual module/composition and owner boundaries; [x] inspect hot-path and durable ordering; [x] identify evidence-bound remaining opportunities; [x] record architecture decision. Current L1–L4 and ranked source-linked review: [ARCHITECTURE.md](ARCHITECTURE.md). No new runtime architecture layer proposed. Keep proven work elimination. Next shortest path: authorized live/native qualification and controlled blocked-reader/fatal-local-error cleanup gate; only then measured real-workload refinements. Do not equate completed source review with closed product qualification.
+P0 TODO: [x] recover actual module/composition and owner boundaries; [x] inspect hot-path and durable ordering; [x] identify evidence-bound remaining opportunities; [x] record architecture decision. Historical L1–L4 and ranked source-linked review: [ARCHITECTURE_AUDIT.md](ARCHITECTURE_AUDIT.md). The maintained source map is [ARCHITECTURE.md](ARCHITECTURE.md). No new runtime architecture layer proposed. Keep proven work elimination. Next shortest path: authorized live/native qualification and controlled blocked-reader/fatal-local-error cleanup gate; only then measured real-workload refinements. Do not equate completed source review with closed product qualification.
 
 Final sequential all-features release: 335 passed, 58 ignored, 0 failed. Strict all-target/all-features Clippy, cargo fmt --check and git diff --check pass; combined production build passed. Raw wide19-all-release.log. macOS xcrun cache writes denied in sandbox warnings; builds/tests succeeded. No real PTY, RSS, live provider, billing or protected data accessed in this step.
 
 ### Whole-system C4 audit (expanded scope)
 
-P0 TODO: [x] inventory all 39 tracked Rust modules and feature/CLI roots; [x] inspect four provider contracts and shared infrastructure; [x] map core, UI, MCP, memory, delegation and fixture boundaries; [x] inspect redundant work/ownership and prior evidence; [x] document full as-is C4 and evidence-bound candidate backlog; [x] build five no-fixtures feature configurations. The earlier C4 text-loop review was incomplete. Replaced ARCHITECTURE.md with L1–L4 whole-system maps, coverage ledger, retained data and actual CLI reachability, all four provider branches, and S1–S14 prioritized candidates. Source audit confirms remaining duplicated work (SSE line/frame, successful request-id allocation, immediate memory approval display scan, memory decode/serialization, leaf primitive coupling); no runtime refactors in this review. Keep previously measured monolith, journal and render decisions. Next S1 error cleanup, S2 shared SSE framing, S3 diagnostics, S4/S5 memory; parallel provider qualification where authorized. Feature matrix raw c4-full-feature-matrix.json: Core 901264 B/24 packages, Copilot 1829504/39, Quick 901280/41, ChatGPT+Claude 2278576/44, all four 2295152/59. Quick library not reachable in CLI, Copilot login only; not four live adapters or RSS measurements. Prior 335 tests not rerun for docs-only change. No secrets, live requests or protected data accessed.
+P0 TODO: [x] inventory all 39 tracked Rust modules and feature/CLI roots; [x] inspect four provider contracts and shared infrastructure; [x] map core, UI, MCP, memory, delegation and fixture boundaries; [x] inspect redundant work/ownership and prior evidence; [x] document full as-is C4 and evidence-bound candidate backlog; [x] build five no-fixtures feature configurations. This was a historical source snapshot and is preserved in [ARCHITECTURE_AUDIT.md](ARCHITECTURE_AUDIT.md). Its module count, reachability table, refactor backlog, and feature-size matrix apply to `dfb9630`, not the current tree. See the maintained [architecture](ARCHITECTURE.md) and [Rust API guide](RUST_API.md) for current composition and exports.
 
 ### Product completion iteration
 

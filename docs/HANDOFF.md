@@ -4,7 +4,7 @@
 
 Project `/Users/fingerbib/project/logvyr`, product OVVU, Rust, branch master. Code baseline `2b8f0d5` (whole-system C4 audit; last production-code commit `3c73835`, bounded wide CJK). Context before this handoff GEN 173; retrieve the latest Rivet project_context, HEAD, status and AGENTS.md first. Existing untracked .DS_Store is unrelated. Do not touch user changes. No push unless requested.
 
-Read `ARCHITECTURE.md` first: complete L1–L4 source audit, 39/39 modules, all four providers, actual CLI reachability, S1–S14 backlog and prior evidence. Use `README.md` selectively for named experiments and `PROVIDER_RESEARCH.md` only when resolving an actual provider contract. Do not restart architecture discovery or rerun established benchmarks without a concrete reason.
+Read `ARCHITECTURE.md` first for the maintained architecture and `RUST_API.md` for exported interfaces. `ARCHITECTURE_AUDIT.md` is a historical inventory/measurement snapshot at `dfb9630`; its source counts, feature reachability and backlog are not current. Use `README.md` and `DEVELOPMENT.md` for named experiments and `PROVIDER_RESEARCH.md` only when resolving an actual provider contract. Do not restart architecture discovery or rerun established benchmarks without a concrete reason.
 
 ## 1. User's next iteration goal
 
