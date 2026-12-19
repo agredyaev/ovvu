@@ -1,0 +1,45 @@
+name: Publish mdBook to GitHub Pages
+
+on:
+  # Publish documentation changes from the default branch and allow recovery
+  # through a manual run without changing the source tree.
+  push:
+    branches: [master]
+    paths:
+      - "book.toml"
+      - "docs/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+# The build only reads repository contents; deployment receives its narrower
+# permissions at the job level below.
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Install pinned mdBook
+        run: cargo install mdbook --locked --version 0.5.2
+      - name: Build documentation
+        run: mdbook build
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: target/book
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
