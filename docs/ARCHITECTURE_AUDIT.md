@@ -269,7 +269,7 @@ sequenceDiagram
   W-->>UI: bounded owned Delta
   UI->>R: receive group + writev + sync
   R-->>UI: durable receipt
-  UI->>UI: project directly into Screen; ANSI diff
+  UI->>UI: project directly into Screen and write ANSI diff
   P-->>W: terminal / error
   W-->>UI: join result
   UI->>R: durable terminal stats or Unresolved

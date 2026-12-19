@@ -13,30 +13,24 @@ dependencies enter the build only through Cargo features; the default build
 has no provider adapter.
 
 ```mermaid
-flowchart LR
-  U["User"] --> CLI["ovvu executable"]
-  subgraph PROC["Single native process"]
-    ENTRY["CLI / workspace launcher"] --> UI["TUI and command projections"]
-    UI --> RT["Runtime"]
-    RT --> J["Journal owner"]
-    UI --> PA["One selected provider adapter"]
-    PA --> UI
-    UI --> CAT["Catalog and explicitly scoped local tools"]
-    CAT --> UI
-    UI --> RENDER["Editor / Transcript / Screen"]
-  end
-  J --> FILE["One V1 journal per session"]
-  PA --> PROFILE["Provider-owned private profile"]
-  PA --> REMOTE["Selected provider endpoint"]
-  UI --> MCP["Loopback MCP boundary"]
-  MCP --> SERVER["Configured local MCP server"]
+C4Context
+title OVVU system context
+Person(user, "User", "Runs the native client and decides whether to approve local tool actions.")
+System(ovvu, "OVVU", "Native Rust client. Stores session history locally and calls only the selected provider route.")
+System_Ext(provider, "Selected AI provider", "Receives an explicitly submitted request. Authentication alone does not grant inference access.")
+SystemDb_Ext(journal, "Local session journals", "One validated V1 event journal per session.")
+System_Ext(mcp, "Configured MCP server", "Optional local tool endpoint. Discovery does not grant permission to invoke tools.")
+Rel(user, ovvu, "Uses")
+Rel(ovvu, provider, "Sends selected request; receives response")
+Rel(ovvu, journal, "Reads and commits session events")
+Rel(ovvu, mcp, "Calls after exact per-request approval")
 ```
 
 Arrows show calls or data flow. Provider authentication does not grant
 inference access. MCP discovery does not authorize a tool call. A library
 module may compile without being reachable from the executable.
 
-## Build-time architecture
+## Deployment view
 
 `src/main.rs` is a thin feature-aware command dispatcher. It references the
 `ovvu` library crate in the same package and selects a root such as `launcher`,
@@ -45,18 +39,21 @@ not selected by the current feature/target are removed by `cfg`; fixtures are
 explicitly opt-in and are excluded from release builds.
 
 ```mermaid
-flowchart TD
-  CARGO["Cargo features + target OS"] --> LIB["src/lib.rs: public library facade"]
-  CARGO --> BIN["src/main.rs: command roots"]
-  BIN --> CORE["Core: journal, runtime, catalog, MCP codecs"]
-  BIN --> TERM["Unix terminal shell"]
-  TERM --> GPT["chatgpt-plan adapter"]
-  TERM --> CLAUDE["claude-api adapter"]
-  CARGO -.-> FIX["fixtures: synthetic UI and mock flows"]
-  CARGO -.-> COP["copilot-direct: login and codec surfaces"]
-  CARGO -.-> QUICK["quick-codec / quick-ws library surfaces"]
-  QUICK -.-> QREMOTE["Caller-supplied Quick stream"]
-  CORE --> TESTS["unit, oracle, integration and benchmark tests"]
+C4Container
+title OVVU containers and external stores
+Person(user, "User", "Uses the CLI or terminal UI.")
+System_Boundary(ovvu, "OVVU on the user's machine") {
+  Container(app, "OVVU", "Native Rust process", "CLI, terminal UI, one Runtime, journal access, and at most one selected provider adapter.")
+  ContainerDb(journals, "Session journals", "V1 append-only files", "One canonical event history per session; replay does not execute effects.")
+  ContainerDb(profiles, "Provider profiles", "Private local files", "Provider-owned credentials; never written to event journals.")
+}
+System_Ext(provider, "Selected AI provider", "Only compiled and explicitly selected provider route.")
+System_Ext(mcp, "Configured MCP server", "Optional tool server; modern HTTP transport is loopback-only.")
+Rel(user, app, "Runs")
+Rel(app, journals, "Validates, appends, and replays")
+Rel(app, profiles, "Reads selected profile")
+Rel(app, provider, "Sends request and receives response when route is enabled")
+Rel(app, mcp, "Discovers or invokes tools after exact approval")
 ```
 
 Copilot and Quick are feature-gated library surfaces. Neither has a production
@@ -76,52 +73,30 @@ TUI route. See [feature gates and Rust modules](RUST_API.md#feature-gates-and-pr
 ## Runtime layers and ownership
 
 ```mermaid
-flowchart TB
-  subgraph PRESENT["Presentation and composition"]
-    MAIN["CLI and launcher"]
-    LIVE["live_tui"]
-    VIEW["tui_view"]
-    INPUT["terminal + keys"]
-    EDIT["composer::Editor"]
-    TRANS["transcript projection"]
-    SCREEN["matrix::Screen"]
-    MAIN --> LIVE
-    LIVE --> INPUT
-    LIVE --> VIEW
-    VIEW --> EDIT
-    VIEW --> TRANS
-    EDIT --> SCREEN
-    TRANS --> SCREEN
-  end
-  subgraph DOMAIN["Canonical domain state"]
-    RUNTIME["Runtime: phases and typed handles"]
-    JOURNAL["Journal: validated V1 event history"]
-    CATALOG["Catalog: bounded tool/skill metadata"]
-    TOOLS["LocalTools / memory Scope"]
-    CALLER["UI / adapter"]
-    RUNTIME --> JOURNAL
-    CALLER --> RUNTIME
-    CALLER --> CATALOG
-    CALLER --> TOOLS
-    TOOLS --> CALLER
-  end
-  subgraph ADAPTERS["Protocol adapters"]
-    GW["provider wire + selected history projection"]
-    GPT["ChatGPT Responses"]
-    CLAUDE["Claude Messages"]
-    COP["Copilot direct codec/login"]
-    MCP["MCP Rpc + loopback HTTP / stdio"]
-    QUICK["Quick event codec + optional WS"]
-    GW --> GPT
-    GW --> CLAUDE
-    GW --> COP
-  end
-  LIVE --> RUNTIME
-  LIVE --> GPT
-  LIVE --> CLAUDE
-  LIVE --> CATALOG
-  MCP --> CATALOG
-  MCP --> RUNTIME
+C4Component
+title OVVU application components
+Container_Boundary(app, "OVVU native process") {
+  Component(cli, "CLI and launcher", "main.rs / launcher.rs", "Selects command root and composes enabled modules.")
+  Component(ui, "Terminal UI", "live_tui / tui_view", "Collects input and projects the selected session.")
+  Component(runtime, "Runtime", "runtime.rs", "Owns session handles and lifecycle transitions.")
+  Component(journal, "Journal", "journal.rs", "Validates and durably commits the canonical event history.")
+  Component(catalog, "Catalog and local tools", "catalog.rs / agent_tools.rs", "Provides bounded metadata and explicitly scoped local operations.")
+  Component(provider, "Provider adapters", "feature-gated modules", "Encodes requests and decodes responses for the selected route.")
+  Component(mcp, "MCP boundary", "mcp.rs / mcp/", "Frames sequential RPC and gates external effects on committed approval.")
+  Component(view, "Screen projection", "composer / transcript / matrix", "Renders draft and committed history; it is not session authority.")
+}
+System_Ext(provider_service, "Selected provider", "External inference endpoint.")
+System_Ext(mcp_server, "Configured MCP server", "External tool endpoint; transport qualification is separate.")
+Rel(cli, ui, "Starts when terminal interaction is selected")
+Rel(ui, runtime, "Submits turns and records user decisions")
+Rel(runtime, journal, "Commits and replays lifecycle events")
+Rel(ui, catalog, "Reads available bounded metadata")
+Rel(ui, provider, "Uses the selected adapter")
+Rel(provider, provider_service, "Sends request and receives response")
+Rel(ui, mcp, "Requests discovery or approved tool operation")
+Rel(mcp, mcp_server, "Uses configured loopback or owned stdio transport")
+Rel(ui, view, "Projects draft and committed events")
+Rel(view, runtime, "Reads selected session projection")
 ```
 
 `Runtime` is the single mutable authority for open sessions and lifecycle
@@ -242,9 +217,9 @@ sequenceDiagram
   P->>R: ToolRequest(exact action)
   R->>J: append and sync ToolRequested
   R-->>UI: exact pending action and ToolCallId
-  UI->>UI: show the complete action; user decides
+  UI->>UI: show the complete action and wait for user decision
   UI->>R: approve exact displayed call
-  R->>J: revalidate history; append and sync ToolApproved
+  R->>J: revalidate history, then append and sync ToolApproved
   R-->>UI: committed admission for this call
   UI->>E: dispatch one-shot operation
   E-->>UI: result, denial, or delivery uncertainty
