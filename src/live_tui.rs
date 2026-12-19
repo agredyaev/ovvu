@@ -53,7 +53,7 @@ fn stamp() -> io::Result<u64> {
 }
 
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
-#[path = "../../tests/support/history_reference.rs"]
+#[path = "../tests/support/history_reference.rs"]
 mod history_reference;
 #[cfg(all(test, unix, feature = "chatgpt-plan"))]
 use history_reference::history_input;

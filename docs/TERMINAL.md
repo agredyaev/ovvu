@@ -1,9 +1,9 @@
 # Terminal application
 
 The binary chooses a command in main.rs. The native conversation loop lives in
-live_tui/mod.rs, alongside the terminal provider adapter and child-session
-support. The fixture_tui/mod.rs entry owns scripted and mock keyboard commands.
-Cargo compiles that directory only with the fixtures feature.
+live_tui.rs. Its terminal provider adapter and child-session support live in
+live_tui/. The fixture_tui.rs entry owns scripted and mock keyboard commands,
+with the fixture_tui/ directory compiled only with the fixtures feature.
 
 ## Ownership and replay
 

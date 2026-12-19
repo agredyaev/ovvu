@@ -185,17 +185,18 @@ Important as-is coupling: the generic capped-buffer primitive lives in `mcp.rs`,
 
 ### Source coverage ledger (39/39)
 
-Subsystem directories expose their entry in mod.rs. Child files divide
-responsibilities inside the subsystem. The library root reexports established
-public paths such as ovvu::mcp_http and ovvu::chatgpt_memory. Feature gates
-still define which adapters and transports are available.
+Each subsystem has a named entry file next to its directory, such as
+mcp.rs and mcp/. Child files divide responsibilities inside the subsystem.
+The library root reexports established public paths such as ovvu::mcp_http
+and ovvu::chatgpt_memory. Feature gates define which adapters and transports
+are available.
 
 | Module(s) | Responsibility and live/fixture roots | Disposition |
 |---|---|---|
 | main.rs, lib.rs | CLI dispatch, public exports and feature composition | Keep command dispatch thin |
 | tui_view.rs | Shared header, footer, transcript geometry and journal projection | Derive layout from one screen |
 | fixture_tui/ | Scripted fixture loop, mock continuations and their tests | Compile only with fixtures |
-| live_tui/mod.rs, live_tui/provider.rs, live_tui/children.rs | Native terminal loop, managed route admission and scoped worker handoff | Keep the foreground responsible for Runtime commits |
+| live_tui.rs, live_tui/provider.rs, live_tui/children.rs | Native terminal loop, managed route admission and scoped worker handoff | Keep the foreground responsible for Runtime commits |
 | live_tui/operations.rs | Bounded read-only inspection of committed tool events | Keep previews separate from approval |
 | terminal.rs, keys.rs | Unix modes/size/wait/input and normalized key decode | Keep; physical PTY gate |
 | composer.rs, matrix.rs, transcript.rs | bounded editor, cell plane renderer, streaming parser/window/count | Keep; no duplicate retained history; grapheme subset gate |
@@ -204,7 +205,7 @@ still define which adapters and transports are available.
 | catalog.rs, columns.rs, skills.rs | common metadata and lazy skill discovery/load | Keep; no provider-model registry |
 | acceptance.rs, fixture_tui/delegation.rs | independent receipt predicate in core, fixture delegation orchestration | Keep core semantic contract; fixture orchestration stays nonshipping |
 | memory.rs, chatgpt_plan/memory.rs | provider-independent local search and separate explicit Responses tool-round driver | Real active CLI path; audit redundant scans/parse/copy |
-| chatgpt_plan/mod.rs, chatgpt_plan/live.rs | Responses public facade/catalog, native auth/connection/transport, diagnostics | Keep; extract generic primitives only where proven |
+| chatgpt_plan.rs, chatgpt_plan/live.rs | Responses public facade/catalog, native auth/connection/transport, diagnostics | Keep; extract generic primitives only where proven |
 | claude_api.rs | explicit key profile, Messages and SSE lifecycle, TUI Connection | Keep; share admitted catalog UI and HTTP framing work |
 | copilot_direct.rs | own OAuth device grant/login, offline model policy and Responses codec | Keep; fill authorization and common adapter gap |
 | quick/codec.rs, quick/ws.rs | bounded binary envelope/EventStream and consuming RFC6455 connection candidate | Keep feature-gated; no forced SSE or hidden TLS stack |
