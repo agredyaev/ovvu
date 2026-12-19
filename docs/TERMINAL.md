@@ -132,3 +132,29 @@ before the change. The combined provider build passed on repetition at
 2.333 ms against 2.371 ms before the change. In the first combined run both
 new and old builds measured 2.444 ms, just above the 5% tolerance relative to
 the frozen reference. Both sets of raw readings are retained locally.
+
+## Native history transfer A/B
+
+Run this on a Unix host with a PTY, Python 3.12 or later, the locked Cargo dependencies
+available offline, and mdBook installed. Provide two committed revisions and
+a new directory for the evidence.
+
+    python3 tests/managed_route_ab.py compare <baseline> <candidate> --output target/route-ab-run
+
+The runner builds two clean Git snapshots in separate Cargo target directories
+and locates their test executables from Cargo artifact output. It compares
+the four offline receipts, drives both native pickers, and builds both
+books. Keep the output directory for the raw terminal streams, test logs and
+the normalized summary. When the baseline predates native fixture support,
+pass --baseline-offline-only. In that case the candidate PTY receipts are
+compared with the baseline offline receipts, and the summary records the
+absence of a baseline PTY run.
+
+The PTY driver waits for the destination and the selected row to appear in
+the actual terminal stream. It uses the native key decoder, picker
+and geometry reads. It hits Enter on the default Cancel row, presses Down
+then Enter to approve, and changes the kernel-reported width after selecting
+the destination and before sending Enter. A test-only fixture checks the
+exact request, journal and draft and verifies zero transport attempts on
+refusal. The runner verifies terminal attributes are restored. The transport
+is synthetic; the test uses no account credentials, network or tool effects.
